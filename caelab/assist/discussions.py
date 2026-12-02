@@ -888,7 +888,34 @@ def _segment_reply_claims(reply: str, request_id: str, verified_citations: list[
     return claims
 
 
+def _knowledge_entry_material(entry, origin: dict) -> dict:
+    chunk = entry.corpus_chunk
+    provenance = {
+        key: getattr(chunk, key)
+        for key in ("edition", "document_sha256", "line_start", "line_end", "char_start", "char_end",
+                    "page_start", "page_end")
+    } if chunk is not None else {}
+    return {
+        "source": "knowledge",
+        "citation_id": experts.citation_id(entry),
+        "source_kind": entry.source_kind,
+        "review_status": entry.review_status,
+        "topic": entry.topic,
+        "text": entry.text,
+        "text_sha256": hashlib.sha256(entry.text.encode("utf-8")).hexdigest(),
+        **provenance,
+        **origin,
+    }
+
+
 def _provider_capabilities_snapshot(provider, transport_mode: str) -> dict:
+    if transport_mode != "prompt_only" and hasattr(provider, "capabilities"):
+        try:
+            snap = provider.capabilities().to_dict()
+            snap["transport_mode"] = transport_mode
+            return snap
+        except Exception:
+            pass
     configured = False
     if provider.id == "openai_compatible":
         configured = bool(getattr(provider, "endpoint", "") and getattr(provider, "model", ""))
@@ -979,12 +1006,23 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         **{key: evidence.get(key) for key in ("solver_id", "run_id", "input_revision", "frame_index")},
                     }
 
+                from . import provider_steps, query_tools
+
                 provider = experts.get_provider(provider_id or document.get("provider_id"))
                 request_id = str(uuid.uuid4())
                 now = utc_now()
                 policy_id = document.get("tool_policy_id") or ROLE_POLICY_V2_ID
                 role_policy = build_role_read_policy(template.id, template.allowed_tools, policy_id=policy_id)
-                transport_mode = "prompt_only"
+                has_step = callable(getattr(provider, "step", None))
+                if isinstance(provider, experts.OpenScienceProvider) and not getattr(provider, "structured_action", False):
+                    has_step = False
+                if has_step and hasattr(provider, "capabilities"):
+                    caps_obj = provider.capabilities()
+                    transport_mode = caps_obj.transport_mode if caps_obj.transport_mode != "prompt_only" else "native_tools"
+                elif has_step:
+                    transport_mode = getattr(provider, "transport_mode", "native_tools")
+                else:
+                    transport_mode = "prompt_only"
                 provider_caps = _provider_capabilities_snapshot(provider, transport_mode)
                 profile_ref = (
                     copy.deepcopy(retrieval_assessment_profile_ref)
@@ -1000,6 +1038,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             raise DiscussionBusy("다른 창에서 대화를 저장하고 있습니다.") from error
 
         asset_root = path.parent / "assets"
+        initial_ctx_box = [None]
+        tool_results_box = [None]
 
         def persist_turn(prepared, *, terminal=None):
             pack = {
@@ -1016,10 +1056,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 document_to_save = copy.deepcopy(document)
                 request_context_ref = None
                 if terminal is None:
-                    request_context_payload = {
+                    base_context_payload = {
                         "schema": "caelab.expert_request.v1",
-                        **pack,
-                        "evidence_pack_hash": pack_sha,
                         "schema_version": 1,
                         "request_id": request_id,
                         "turn_id": request_id,
@@ -1038,10 +1076,31 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         **index_identity,
                         "created_at": now,
                     }
-                    request_context_ref = _write_immutable_request_json(
-                        asset_root, f"requests/{request_id}/request_context.json", f"request-context:{request_id}",
-                        "request_context", "cae-request-context-v1", request_context_payload,
-                    )
+                    if transport_mode == "prompt_only":
+                        request_context_payload = {
+                            **pack,
+                            "evidence_pack_hash": pack_sha,
+                            **base_context_payload,
+                        }
+                        request_context_ref = _write_immutable_request_json(
+                            asset_root, f"requests/{request_id}/request_context.json", f"request-context:{request_id}",
+                            "request_context", "cae-request-context-v1", request_context_payload,
+                        )
+                    else:
+                        initial_payload = {
+                            **base_context_payload,
+                            "tool_policy_id": query_tools.CAE_READ_POLICY_V1_ID,
+                            "tool_schema_sha256": query_tools.TOOL_SCHEMA_SHA256,
+                        }
+                        request_context_ref = _write_immutable_request_json(
+                            asset_root,
+                            f"requests/{request_id}/initial_request_context.json",
+                            f"initial-request-context:{request_id}",
+                            "request_context",
+                            "cae-request-context-v1",
+                            initial_payload,
+                        )
+                        initial_ctx_box[0] = (initial_payload, request_context_ref)
                 capability_limits = {
                     "read_policy_id": "cae-read-v1",
                     "role_policy_id": role_policy.policy_id,
@@ -1209,20 +1268,38 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 retrieval_decisions = []
                 if "knowledge" in template.allowed_tools and k_res is not None:
                     used_plan = getattr(k_res, "query_plan", None) or query_plan
-                    candidates = [
-                        entry.corpus_chunk or {
-                            "citation": experts.citation_id(entry),
-                            "text": entry.text,
-                            "coverage_facets": {"solver": entry.solver_scope},
-                        }
-                        for entry in k_res.entries
-                    ] or k_res.mismatched_candidates
-                    decision = build_retrieval_decision(
-                        used_plan,
-                        candidates,
-                        explicit_facets={"solver": k_res.solver} if k_res.solver else None,
-                    )
-                    retrieval_decisions.append(decision.to_dict())
+                    corpus_specs = [entry.corpus_chunk for entry in k_res.entries if entry.corpus_chunk is not None]
+                    facets_arg = {"solver": k_res.solver} if k_res.solver else None
+                    assessed = None
+                    if profile_ref is not None and corpus_specs:
+                        checkpoint("prep")
+                        assessed = provider_steps.evaluate_retrieval_profile(
+                            profile_ref,
+                            used_plan,
+                            corpus_specs,
+                            assessment_trace_root=asset_root,
+                            assessment_rel_path=f"requests/{request_id}/assessment_trace.json",
+                            explicit_facets=facets_arg,
+                        )
+                    if assessed is not None:
+                        retrieval_decisions.append(assessed.to_dict())
+                    else:
+                        candidates = [
+                            entry.corpus_chunk or {
+                                "citation": experts.citation_id(entry),
+                                "text": entry.text,
+                                "coverage_facets": {"solver": entry.solver_scope},
+                            }
+                            for entry in k_res.entries
+                        ] or k_res.mismatched_candidates
+                        decision = build_retrieval_decision(
+                            used_plan,
+                            candidates,
+                            explicit_facets=facets_arg,
+                            assessment_profile_id=profile_ref["profile_id"] if profile_ref else "unconfigured",
+                            assessment_profile_sha256=profile_ref["content_sha256"] if profile_ref else None,
+                        )
+                        retrieval_decisions.append(decision.to_dict())
                 context = {
                     "corpus_revision": index.corpus_revision if index is not None else None,
                     "index_sha256": index.index_digest if index is not None else None,
@@ -1257,13 +1334,55 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 provider_started.set()
                 checkpoint("provider")
 
-                if isinstance(provider, experts.OpenAICompatibleProvider):
-                    provider.timeout_seconds = provider_deadline_box[0] - provider_started_at
-                reply = provider.discuss(prompt)
-                if not isinstance(reply, str) or not reply.strip():
-                    raise ValueError("공급자가 비어 있는 답변을 반환했습니다.")
-                checkpoint("provider")
-                responses.put(("completed", reply, None))
+                if transport_mode == "prompt_only":
+                    if isinstance(provider, experts.OpenAICompatibleProvider):
+                        provider.timeout_seconds = provider_deadline_box[0] - provider_started_at
+                    reply = provider.discuss(prompt)
+                    if not isinstance(reply, str) or not reply.strip():
+                        raise ValueError("공급자가 비어 있는 답변을 반환했습니다.")
+                    checkpoint("provider")
+                    responses.put(("completed", reply, None))
+                else:
+                    init_ref_sha = (
+                        initial_ctx_box[0][1]["sha256"]
+                        if initial_ctx_box[0] is not None
+                        else ""
+                    )
+                    corpus_dir = getattr(index, "root_dir", None)
+                    dispatcher = query_tools.QueryToolDispatcher(
+                        question_scope=effective_scope,
+                        role_policy=role_policy,
+                        request_context_hash=init_ref_sha,
+                        evidence=evidence,
+                        asset_root=asset_root,
+                        corpus_root=corpus_dir,
+                        corpus_revision=context["corpus_revision"],
+                    )
+                    system_prompt = (
+                        f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
+                        "허용된 읽기 도구를 사용해 검증된 매뉴얼과 실행 근거만 조회하고, "
+                        "수치와 인용([근거: <자료>:<조각 id>])을 절대 지어내지 마세요. "
+                        f"질문 범위: {effective_scope}."
+                    )
+                    grounded = provider_steps.run_grounded_request(
+                        provider=provider,
+                        system_prompt=system_prompt,
+                        user_prompt=prompt,
+                        dispatcher=dispatcher,
+                        provider_budget_seconds=provider_budget,
+                        overall_deadline=overall_deadline,
+                        check_cancelled=lambda: checkpoint("provider"),
+                    )
+                    tool_results_box[0] = (grounded, dispatcher)
+                    checkpoint("provider")
+                    if grounded.status == "completed":
+                        responses.put(("completed", grounded.reply, None))
+                    elif grounded.status == "budget_exhausted":
+                        responses.put(("failed", "", grounded.error or "도구 호출 예산을 초과했습니다."))
+                    elif grounded.status in {"timed_out", "cancelled"}:
+                        responses.put((grounded.status, "", grounded.error))
+                    else:
+                        responses.put(("failed", "", grounded.error or "공급자 도구 실행이 실패했습니다."))
             except (Cancelled, TimeoutError) as error:
                 responses.put(("cancelled" if isinstance(error, Cancelled) else "timed_out", "", str(error)))
             except Exception as error:
@@ -1346,12 +1465,18 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         else:
             prep_elapsed = total_elapsed
             provider_elapsed = 0.0
+        tool_run_info = tool_results_box[0]
+        tool_call_count = tool_run_info[0].tool_call_count if tool_run_info is not None else 0
         budget_used = {
             "preparation_seconds": round(prep_elapsed, 6),
             "provider_seconds": round(provider_elapsed, 6),
             "total_seconds": round(total_elapsed, 6),
-            "tool_calls": 0,
-            "rounds": 1 if provider_started.is_set() else 0,
+            "tool_calls": tool_call_count,
+            "rounds": (
+                tool_run_info[0].rounds
+                if tool_run_info is not None
+                else (1 if provider_started.is_set() else 0)
+            ),
         }
         if pending_document is None:
             # An abandoned preparation never reached the frozen provider request.
@@ -1373,8 +1498,69 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 final_stage = "provider" if provider_started.is_set() else "preparation"
                 finished_at = utc_now()
                 final_turn.update(status=status, reply=reply, error=error_text, finished_at=finished_at, stage=final_stage)
+                asset_root = path.parent / "assets"
+                grounded_events = []
+                if tool_run_info is not None:
+                    grounded_res, dispatcher = tool_run_info
+                    grounded_events = list(grounded_res.events)
+                    final_turn["provider_capabilities"] = grounded_res.capabilities.to_dict()
+                    final_turn["capability_limits"]["verification_level"] = grounded_res.capabilities.verification_level
+                    if dispatcher.corpus_revision and not final_turn.get("corpus_revision"):
+                        final_turn["corpus_revision"] = dispatcher.corpus_revision
                 if status == "completed":
-                    shown = final_turn["citations"]["shown_ids"]
+                    shown = list(final_turn["citations"]["shown_ids"])
+                    materials_list = list(final_turn["provided_materials"])
+                    if tool_run_info is not None:
+                        _, dispatcher = tool_run_info
+                        existing_cites = set(shown)
+                        for cite_id, entry in dispatcher.collected_knowledge_entries.items():
+                            if cite_id not in existing_cites:
+                                existing_cites.add(cite_id)
+                                shown.append(cite_id)
+                                materials_list.append(_knowledge_entry_material(entry, origin))
+                        if dispatcher.collected_knowledge_entries and final_turn.get("knowledge_status") in {
+                            "not_requested", "no_material",
+                        }:
+                            final_turn["knowledge_status"] = "ok"
+                        if dispatcher.collected_decisions:
+                            existing_decisions = list(final_turn.get("retrieval_decisions") or [])
+                            for dec in dispatcher.collected_decisions:
+                                existing_decisions.append(dec.to_dict())
+                            final_turn["retrieval_decisions"] = existing_decisions
+                        if initial_ctx_box[0] is not None:
+                            init_payload, init_ref = initial_ctx_box[0]
+                            final_sources = list(dict.fromkeys(item["source"] for item in materials_list))
+                            final_pack = {
+                                "request_context_sha256": init_ref["sha256"],
+                                "evidence_sources": final_sources,
+                                "provided_materials": materials_list,
+                                "shown_ids": shown,
+                            }
+                            final_digest = canonical_sha256(final_pack)
+                            final_ctx_payload = {
+                                **init_payload,
+                                "initial_request_context_ref": init_ref,
+                                "evidence_sources": final_sources,
+                                "evidence_pack_sha256": final_digest,
+                            }
+                            final_ctx_ref = _write_immutable_request_json(
+                                asset_root,
+                                f"requests/{request_id}/request_context.json",
+                                f"request-context:{request_id}",
+                                "request_context",
+                                "cae-request-context-v1",
+                                final_ctx_payload,
+                            )
+                            request_context_ref = final_ctx_ref
+                            final_turn.update(
+                                evidence_sources=final_sources,
+                                provided_materials=materials_list,
+                                request_context_ref=final_ctx_ref,
+                                request_artifact_ref=final_ctx_ref,
+                                request_artifact_sha256=final_ctx_ref["sha256"],
+                                evidence_pack_hash=final_digest,
+                                evidence_pack_sha256=final_digest,
+                            )
                     unverified = verify_citations(reply, shown)
                     verified = [cid for cid in extract_citations(reply) if cid in shown]
                     final_turn["citations"] = {"shown_ids": shown, "unverified": unverified, "verified": verified}
@@ -1384,11 +1570,47 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     current["draft_question"] = ""
                     current["draft_context"].pop("native_analysis_framing", None)
                 else:
+                    if initial_ctx_box[0] is not None:
+                        init_payload, init_ref = initial_ctx_box[0]
+                        fail_shown = list(final_turn["citations"]["shown_ids"])
+                        fail_materials = list(final_turn["provided_materials"])
+                        fail_sources = list(dict.fromkeys(item["source"] for item in fail_materials))
+                        fail_pack = {
+                            "request_context_sha256": init_ref["sha256"],
+                            "evidence_sources": fail_sources,
+                            "provided_materials": fail_materials,
+                            "shown_ids": fail_shown,
+                        }
+                        fail_digest = canonical_sha256(fail_pack)
+                        fail_ctx_payload = {
+                            **init_payload,
+                            "initial_request_context_ref": init_ref,
+                            "evidence_sources": fail_sources,
+                            "evidence_pack_sha256": fail_digest,
+                        }
+                        fail_ctx_ref = _write_immutable_request_json(
+                            asset_root,
+                            f"requests/{request_id}/request_context.json",
+                            f"request-context:{request_id}",
+                            "request_context",
+                            "cae-request-context-v1",
+                            fail_ctx_payload,
+                        )
+                        request_context_ref = fail_ctx_ref
+                        final_turn.update(
+                            evidence_sources=fail_sources,
+                            provided_materials=fail_materials,
+                            request_context_ref=fail_ctx_ref,
+                            request_artifact_ref=fail_ctx_ref,
+                            request_artifact_sha256=fail_ctx_ref["sha256"],
+                            evidence_pack_hash=fail_digest,
+                            evidence_pack_sha256=fail_digest,
+                        )
                     current["failures"].append({"request_id": request_id, "reason": error_text,
                                                 "evidence_sources": list(template.allowed_tools), **origin})
                 final_turn["budget_used"] = budget_used
                 # Record chained immutable trace events + terminal trace.json
-                asset_root = path.parent / "assets"
+                event_refs = []
                 ev1_ref = _write_immutable_request_json(
                     asset_root,
                     f"requests/{request_id}/events/0001.json",
@@ -1403,21 +1625,42 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "request_context_sha256": request_context_ref["sha256"],
                     },
                 )
-                ev2_ref = _write_immutable_request_json(
+                event_refs.append(ev1_ref)
+                prev_sha = ev1_ref["sha256"]
+                seq_num = 2
+                for step_event in grounded_events:
+                    ev_ref = _write_immutable_request_json(
+                        asset_root,
+                        f"requests/{request_id}/events/{seq_num:04d}.json",
+                        f"trace-event:{request_id}:{seq_num}",
+                        "trace_event",
+                        "cae-trace-event-v1",
+                        {
+                            **step_event,
+                            "seq": seq_num,
+                            "previous_event_sha256": prev_sha,
+                            "request_id": request_id,
+                        },
+                    )
+                    event_refs.append(ev_ref)
+                    prev_sha = ev_ref["sha256"]
+                    seq_num += 1
+                terminal_ev_ref = _write_immutable_request_json(
                     asset_root,
-                    f"requests/{request_id}/events/0002.json",
-                    f"trace-event:{request_id}:2",
+                    f"requests/{request_id}/events/{seq_num:04d}.json",
+                    f"trace-event:{request_id}:{seq_num}",
                     "trace_event",
                     "cae-trace-event-v1",
                     {
-                        "seq": 2,
-                        "previous_event_sha256": ev1_ref["sha256"],
+                        "seq": seq_num,
+                        "previous_event_sha256": prev_sha,
                         "request_id": request_id,
                         "stage": final_stage,
                         "status": status,
                         "finished_at": finished_at,
                     },
                 )
+                event_refs.append(terminal_ev_ref)
                 chunk_refs = []
                 retrieved = [item for item in final_turn["provided_materials"] if item["source"] == "knowledge"]
                 if retrieved:
@@ -1435,9 +1678,9 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "schema_version": 1,
                         "request_id": request_id,
                         "request_context_ref": request_context_ref,
-                        "events": [ev1_ref, ev2_ref],
+                        "events": event_refs,
                         "chunks": chunk_refs,
-                        "tool_call_count": 0,
+                        "tool_call_count": tool_call_count,
                         "status": status,
                         "budget_used": final_turn["budget_used"],
                     },

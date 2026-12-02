@@ -1,0 +1,1147 @@
+"""Bounded read-only CAE query tools (cae-read-v1) for grounded expert tool-calling."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+from ..artifact_refs import NumericResultV1, canonical_json_bytes, canonical_sha256
+from ..native import operations, result_adapters
+from ..native.operations import ResultError
+from ..native.run_store import RunStore
+from . import corpus as corpus_mod
+from . import knowledge
+from .contracts import (
+    CorpusChunkSpec,
+    QueryPlan,
+    RetrievalDecisionV1,
+    RoleReadPolicyV1,
+)
+from .query_language import normalize_solver
+
+TOOL_SCHEMA_VERSION = "cae-read-v1"
+CAE_READ_POLICY_V1_ID = TOOL_SCHEMA_VERSION
+
+PREP_BUDGET_SECONDS = 20.0
+PROVIDER_BUDGET_SECONDS = 60.0
+OVERALL_BUDGET_SECONDS = 85.0
+
+AUTO_REVIEW_OVERALL_SECONDS = 170.0
+AUTO_REVIEW_PROVIDER_SECONDS = 120.0
+AUTO_REVIEW_MAX_CALLS = 12
+
+MAX_TOOL_ROUNDS = 4
+MAX_TOOL_CALLS_TOTAL = 6
+MAX_TOOL_CALLS_PER_ROUND = 3
+
+MAX_PROMPT_CHARS = 60_000
+MAX_RESULT_CHARS = 20_000
+MAX_VALUES_LIMIT = 1000
+MAX_ACTION_MESSAGE_BYTES = 32 * 1024
+
+CANONICAL_TOOL_NAMES = (
+    "knowledge.search",
+    "evidence.describe",
+    "evidence.query_field",
+)
+
+TOOL_ALIASES: dict[str, str] = {
+    "knowledge.search": "knowledge.search",
+    "knowledge_search": "knowledge.search",
+    "evidence.describe": "evidence.describe",
+    "evidence_describe": "evidence.describe",
+    "evidence.query_field": "evidence.query_field",
+    "evidence_query_field": "evidence.query_field",
+}
+
+WIRE_TOOL_NAMES: dict[str, str] = {
+    "knowledge.search": "knowledge_search",
+    "evidence.describe": "evidence_describe",
+    "evidence.query_field": "evidence_query_field",
+}
+
+_DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "knowledge_search",
+            "description": (
+                "Search the verified offline CAE manual and theory corpus. "
+                "Returns grounded chunks with exact citation IDs and source hashes."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Technical search query in Korean or English.",
+                    },
+                    "solver": {
+                        "type": "string",
+                        "description": "Optional solver filter (calculix, code_aster, opencourant, fenicsx).",
+                    },
+                    "edition": {
+                        "type": "string",
+                        "description": "Optional manual edition filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Maximum chunks to return (1-10, default 5).",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "evidence_describe",
+            "description": (
+                "Describe attached analysis evidence metadata, units, files, "
+                "role-allowed excerpts, and derived RunStore datasets."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": ["overview", "summary", "model", "log", "datasets", "files"],
+                        "description": "Section of attached evidence to inspect.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "evidence_query_field",
+            "description": (
+                "Read verified quantitative values from a RunStore derived dataset "
+                "(OC-ANIM-1, VTU-1, OC-TH4-1) using pinned ResultRefV1 semantics."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dataset_id": {
+                        "type": "string",
+                        "description": "Derived operation or dataset identifier returned by evidence_describe.",
+                    },
+                    "field_id": {
+                        "type": "string",
+                        "description": "Physical field identifier present in the dataset.",
+                    },
+                    "frame_id": {
+                        "type": "string",
+                        "description": "Optional frame identifier (e.g. 'frame-0001').",
+                    },
+                    "component": {
+                        "type": "string",
+                        "description": "Optional tensor/vector component (e.g. 'magnitude', 'x', 'mises').",
+                    },
+                    "operator": {
+                        "type": "string",
+                        "enum": ["values", "identity", "norm", "max", "min", "mean", "curve_extract"],
+                        "description": "Validated query operator (default 'values' or 'curve_extract').",
+                    },
+                    "selection": {
+                        "type": "object",
+                        "description": "Optional node/element selection mapping.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum numeric values to serialize (1-1000).",
+                    },
+                },
+                "required": ["dataset_id", "field_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+
+TOOL_DECLARATIONS_V1: list[dict[str, Any]] = [dict(item) for item in _DECLARED_TOOLS]
+TOOL_SCHEMA_SHA256: str = canonical_sha256(
+    {"schema_version": TOOL_SCHEMA_VERSION, "tools": TOOL_DECLARATIONS_V1},
+    exclude_keys=(),
+)
+
+
+def normalize_tool_name(name: Any) -> str | None:
+    """Resolve canonical dotted tool name from dotted or wire underscore aliases."""
+    if not isinstance(name, str):
+        return None
+    return TOOL_ALIASES.get(name.strip())
+
+
+def _is_plain_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _sanitize_json_value(value: Any, *, context: str = "value") -> Any:
+    """Reject NaN/Inf floats and normalize mappings/sequences cleanly."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float rejected in {context}")
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Mapping key must be str in {context}")
+            out[k] = _sanitize_json_value(v, context=f"{context}.{k}")
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item, context=f"{context}[]") for item in value]
+    raise ValueError(f"Unsupported JSON type {type(value).__name__} in {context}")
+
+
+def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    suffix = "\n... [절단됨]"
+    keep = max(0, limit - len(suffix))
+    return text[:keep] + suffix, True
+
+
+def _check_deadline(
+    *,
+    deadline: float | None = None,
+    check_cancelled: Callable[[], Any] | None = None,
+) -> None:
+    if check_cancelled is not None:
+        if check_cancelled() is True:
+            raise RuntimeError("cancelled")
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutError("deadline elapsed")
+
+
+@dataclass(frozen=True)
+class ToolCallV1:
+    """Normalized bounded tool invocation matching ToolCallV1."""
+
+    call_id: str
+    tool_name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.call_id, str) or not self.call_id.strip():
+            raise ValueError("ToolCallV1.call_id must be a nonempty string")
+        if not isinstance(self.tool_name, str) or not self.tool_name.strip():
+            raise ValueError("ToolCallV1.tool_name must be a nonempty string")
+        if not isinstance(self.arguments, Mapping):
+            raise ValueError("ToolCallV1.arguments must be a mapping")
+        sanitized = _sanitize_json_value(dict(self.arguments), context="ToolCallV1.arguments")
+        object.__setattr__(self, "arguments", sanitized)
+
+    @property
+    def canonical_name(self) -> str | None:
+        return normalize_tool_name(self.tool_name)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "tool_name": self.tool_name,
+            "arguments": dict(self.arguments),
+        }
+
+    @classmethod
+    def from_wire(
+        cls,
+        *,
+        call_id: str,
+        name: str,
+        raw_arguments: str | Mapping[str, Any] | None,
+    ) -> ToolCallV1:
+        """Parse OpenAI/structured tool call payload safely without trusting JSON blindly."""
+        if isinstance(raw_arguments, Mapping):
+            args = dict(raw_arguments)
+        elif raw_arguments is None or (isinstance(raw_arguments, str) and not raw_arguments.strip()):
+            args = {}
+        elif isinstance(raw_arguments, str):
+            def _reject_const(c: str) -> Any:
+                raise ValueError(f"Non-finite constant in tool arguments: {c!r}")
+            def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError(f"Duplicate JSON key in tool arguments: {k!r}")
+                    out[k] = v
+                return out
+            parsed = json.loads(raw_arguments, object_pairs_hook=_no_dups, parse_constant=_reject_const)
+            if not isinstance(parsed, dict):
+                raise ValueError("Tool arguments JSON must decode to an object")
+            args = parsed
+        else:
+            raise ValueError("Tool arguments must be string or mapping")
+        return cls(call_id=call_id, tool_name=name, arguments=args)
+
+
+@dataclass(frozen=True)
+class ToolResultV1:
+    """Host-executed tool output bound to provenance, error envelope, and size limits."""
+
+    call_id: str
+    status: str
+    data: Any
+    error: dict[str, Any] | None
+    evidence_refs: list[dict[str, Any]]
+    provenance: dict[str, Any]
+    limits: dict[str, Any]
+    elapsed_ms: float
+
+    def __post_init__(self) -> None:
+        if self.status not in {"ok", "partial", "error"}:
+            raise ValueError(f"Invalid ToolResultV1.status: {self.status!r}")
+        if self.error is not None:
+            if not isinstance(self.error, Mapping):
+                raise ValueError("ToolResultV1.error must be mapping or None")
+            code = self.error.get("code")
+            msg = self.error.get("message")
+            retryable = self.error.get("retryable")
+            if not isinstance(code, str) or not code:
+                raise ValueError("ToolResultV1.error.code must be nonempty str")
+            if not isinstance(msg, str):
+                raise ValueError("ToolResultV1.error.message must be str")
+            if type(retryable) is not bool:
+                raise ValueError("ToolResultV1.error.retryable must be bool")
+        _sanitize_json_value(self.data, context="ToolResultV1.data")
+        _sanitize_json_value(self.provenance, context="ToolResultV1.provenance")
+        _sanitize_json_value(self.limits, context="ToolResultV1.limits")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "status": self.status,
+            "data": self.data,
+            "error": dict(self.error) if self.error is not None else None,
+            "evidence_refs": list(self.evidence_refs),
+            "provenance": dict(self.provenance),
+            "limits": dict(self.limits),
+            "elapsed_ms": round(float(self.elapsed_ms), 3),
+        }
+
+    def to_bounded_json(self, max_chars: int = MAX_RESULT_CHARS) -> tuple[str, bool]:
+        """Serialize strictly without NaN/Inf, bounding to max_chars."""
+        payload = self.to_dict()
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        if len(raw) <= max_chars:
+            return raw, False
+        # Shrink chunk texts / value arrays proportionally before failing.
+        shrunk = dict(payload)
+        limits = dict(shrunk["limits"])
+        limits["truncated"] = True
+        shrunk["limits"] = limits
+        data = shrunk.get("data")
+        if isinstance(data, dict):
+            data = dict(data)
+            if isinstance(data.get("values"), list) and len(data["values"]) > 50:
+                data["values"] = data["values"][:50]
+                if isinstance(data.get("sample_coordinates"), list):
+                    data["sample_coordinates"] = data["sample_coordinates"][:50]
+            if isinstance(data.get("hits"), list):
+                trimmed_hits = []
+                for hit in data["hits"]:
+                    item = dict(hit)
+                    if isinstance(item.get("text"), str) and len(item["text"]) > 400:
+                        item["text"], _ = _truncate_text(item["text"], 400)
+                    trimmed_hits.append(item)
+                data["hits"] = trimmed_hits
+            if isinstance(data.get("excerpt"), str) and len(data["excerpt"]) > 1000:
+                data["excerpt"], _ = _truncate_text(data["excerpt"], 1000)
+            shrunk["data"] = data
+            raw = json.dumps(shrunk, ensure_ascii=False, allow_nan=False)
+            if len(raw) <= max_chars:
+                return raw, True
+        fallback = {
+            "call_id": self.call_id,
+            "status": "partial" if self.status == "ok" else self.status,
+            "data": {"notice": "도구 응답 크기가 cae-read-v1 상한(20000자)을 초과하여 요약만 반환합니다."},
+            "error": self.error,
+            "evidence_refs": list(self.evidence_refs)[:10],
+            "provenance": dict(self.provenance),
+            "limits": {**limits, "truncated": True},
+            "elapsed_ms": round(float(self.elapsed_ms), 3),
+        }
+        return json.dumps(fallback, ensure_ascii=False, allow_nan=False)[:max_chars], True
+
+
+def filter_tool_declarations(
+    *,
+    question_scope: str,
+    role_policy: RoleReadPolicyV1,
+    has_evidence: bool,
+) -> list[dict[str, Any]]:
+    """Return ONLY wire tool schemas authorized by question_scope and role_policy."""
+    allowed_wire: set[str] = set()
+    allowed_tools = set(role_policy.allowed_query_tools)
+    allowed_sources = set(role_policy.allowed_evidence_sources)
+    if "knowledge.search" in allowed_tools and "knowledge" in allowed_sources:
+        allowed_wire.add(WIRE_TOOL_NAMES["knowledge.search"])
+    if question_scope == "case_analysis" and has_evidence:
+        if "evidence.describe" in allowed_tools and (
+            {"model_summary", "result_summary", "solver_log"} & allowed_sources
+        ):
+            allowed_wire.add(WIRE_TOOL_NAMES["evidence.describe"])
+        if "evidence.query_field" in allowed_tools and "result_summary" in allowed_sources:
+            allowed_wire.add(WIRE_TOOL_NAMES["evidence.query_field"])
+    return [
+        dict(decl)
+        for decl in _DECLARED_TOOLS
+        if decl["function"]["name"] in allowed_wire
+    ]
+
+
+class QueryToolDispatcher:
+    """Policy-enforcing, provenance-preserving host dispatcher for cae-read-v1 tools."""
+
+    def __init__(
+        self,
+        *,
+        question_scope: str,
+        role_policy: RoleReadPolicyV1,
+        request_context_hash: str,
+        evidence: Mapping[str, Any] | None = None,
+        asset_root: Path | None = None,
+        corpus_root: Path | str | None = None,
+        run_store: RunStore | None = None,
+        corpus_revision: str | None = None,
+    ) -> None:
+        self.question_scope = question_scope
+        self.role_policy = role_policy
+        self.request_context_hash = request_context_hash
+        self.evidence = dict(evidence) if evidence is not None else None
+        self.asset_root = Path(asset_root) if asset_root is not None else None
+        self.corpus_root = Path(corpus_root) if corpus_root is not None else None
+        self.run_store = run_store
+        self.corpus_revision = corpus_revision
+
+        # Collected artifacts from actual host executions during this request
+        self.collected_knowledge_entries: dict[str, knowledge.KnowledgeEntry] = {}
+        self.collected_corpus_specs: dict[str, CorpusChunkSpec] = {}
+        self.collected_query_plans: list[QueryPlan] = []
+        self.collected_decisions: list[RetrievalDecisionV1] = []
+        self.collected_material_labels: list[str] = []
+        self.collected_tool_chunks: list[dict[str, Any]] = []
+
+    def available_tool_declarations(self) -> list[dict[str, Any]]:
+        """Return OpenAI tool schema entries allowed before calling provider."""
+        return filter_tool_declarations(
+            question_scope=self.question_scope,
+            role_policy=self.role_policy,
+            has_evidence=self.evidence is not None,
+        )
+
+    def _base_provenance(self) -> dict[str, Any]:
+        ev = self.evidence or {}
+        source_hashes: dict[str, str] = {}
+        for item in ev.get("files", ()):
+            if isinstance(item, Mapping) and item.get("stored_path") and item.get("sha256"):
+                source_hashes[str(item["stored_path"])] = str(item["sha256"])
+        return {
+            "request_context_hash": self.request_context_hash,
+            "corpus_revision": self.corpus_revision,
+            "source_hashes": source_hashes,
+            "run_id": ev.get("run_id"),
+            "frame_index": ev.get("frame_index"),
+            "units": dict(ev.get("units", {})) if isinstance(ev.get("units"), Mapping) else {},
+            "basis": None,
+            "measure": None,
+        }
+
+    def _deny(
+        self,
+        call_id: str,
+        message: str,
+        started: float,
+    ) -> ToolResultV1:
+        # Zero reads and zero provider calls happen when returning POLICY_DENIED.
+        return ToolResultV1(
+            call_id=call_id,
+            status="error",
+            data=None,
+            error={"code": "POLICY_DENIED", "message": message, "retryable": False},
+            evidence_refs=[],
+            provenance=self._base_provenance(),
+            limits={"truncated": False, "valid_count": None, "total_count": None},
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        )
+
+    def _error(
+        self,
+        call_id: str,
+        code: str,
+        message: str,
+        started: float,
+        *,
+        retryable: bool = False,
+        provenance: dict[str, Any] | None = None,
+    ) -> ToolResultV1:
+        return ToolResultV1(
+            call_id=call_id,
+            status="error",
+            data=None,
+            error={"code": code, "message": message, "retryable": retryable},
+            evidence_refs=[],
+            provenance=provenance or self._base_provenance(),
+            limits={"truncated": False, "valid_count": None, "total_count": None},
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        )
+
+    def dispatch(
+        self,
+        call: ToolCallV1,
+        *,
+        deadline: float | None = None,
+        check_cancelled: Callable[[], Any] | None = None,
+    ) -> ToolResultV1:
+        """Validate permissions, args, and budgets before reading any source."""
+        started = time.monotonic()
+        canonical = call.canonical_name
+        if canonical is None:
+            return self._error(
+                call.call_id,
+                "UNKNOWN_TOOL",
+                f"등록되지 않은 읽기 도구입니다: {call.tool_name}",
+                started,
+            )
+
+        # Gate 1: Role / Scope policy check BEFORE any IO or provider interaction
+        if canonical not in self.role_policy.allowed_query_tools:
+            return self._deny(
+                call.call_id,
+                f"현재 역할 정책({self.role_policy.policy_id})은 도구({canonical})를 허용하지 않습니다.",
+                started,
+            )
+        if canonical == "knowledge.search":
+            if "knowledge" not in self.role_policy.allowed_evidence_sources:
+                return self._deny(
+                    call.call_id,
+                    f"현재 역할 정책({self.role_policy.policy_id})은 매뉴얼 검색을 허용하지 않습니다.",
+                    started,
+                )
+        elif canonical == "evidence.describe":
+            if self.question_scope != "case_analysis" or self.evidence is None:
+                return self._deny(
+                    call.call_id,
+                    "현재 질문 범위에는 첨부된 실행·파일 근거가 없어 조회할 수 없습니다.",
+                    started,
+                )
+            section = call.arguments.get("section", "overview")
+            if section == "model" and "model_summary" not in self.role_policy.allowed_evidence_sources:
+                return self._deny(
+                    call.call_id,
+                    "현재 역할 정책에서는 입력 파일 원문(model) 열람이 금지되어 있습니다.",
+                    started,
+                )
+            if section == "log" and "solver_log" not in self.role_policy.allowed_evidence_sources:
+                return self._deny(
+                    call.call_id,
+                    "현재 역할 정책에서는 해석 로그(log) 열람이 금지되어 있습니다.",
+                    started,
+                )
+            if section == "summary" and not (
+                {"model_summary", "result_summary"} & set(self.role_policy.allowed_evidence_sources)
+            ):
+                return self._deny(
+                    call.call_id,
+                    "현재 역할 정책에서는 요약 정보 열람이 금지되어 있습니다.",
+                    started,
+                )
+        elif canonical == "evidence.query_field":
+            if (
+                self.question_scope != "case_analysis"
+                or self.evidence is None
+                or "result_summary" not in self.role_policy.allowed_evidence_sources
+            ):
+                return self._deny(
+                    call.call_id,
+                    "현재 역할 또는 질문 범위에서는 정밀 수치 필드 조회가 허용되지 않습니다.",
+                    started,
+                )
+
+        # Gate 2: Check budget/cancellation before executing host I/O
+        _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+
+        try:
+            if canonical == "knowledge.search":
+                return self._exec_knowledge_search(
+                    call, started, deadline=deadline, check_cancelled=check_cancelled
+                )
+            if canonical == "evidence.describe":
+                return self._exec_evidence_describe(call, started)
+            return self._exec_evidence_query_field(
+                call, started, deadline=deadline, check_cancelled=check_cancelled
+            )
+        except (TimeoutError, RuntimeError):
+            raise
+        except ResultError as exc:
+            return self._error(call.call_id, exc.code, str(exc), started)
+        except ValueError as exc:
+            return self._error(call.call_id, "INVALID_ARGUMENTS", str(exc), started)
+        except Exception as exc:
+            return self._error(
+                call.call_id,
+                "TOOL_EXECUTION_FAILED",
+                f"도구 실행 중 오류({type(exc).__name__}): {exc}",
+                started,
+            )
+
+    def _exec_knowledge_search(
+        self,
+        call: ToolCallV1,
+        started: float,
+        *,
+        deadline: float | None,
+        check_cancelled: Callable[[], Any] | None,
+    ) -> ToolResultV1:
+        args = call.arguments
+        allowed_keys = {"query", "solver", "edition", "limit"}
+        extra = set(args) - allowed_keys
+        if extra:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                f"허용되지 않은 인자입니다: {sorted(extra)}",
+                started,
+            )
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 500:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                "query는 1~500자의 비어 있지 않은 문자열이어야 합니다.",
+                started,
+            )
+        raw_limit = args.get("limit", 5)
+        if not _is_plain_int(raw_limit) or raw_limit < 1:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                "limit은 1 이상의 정수여야 합니다.",
+                started,
+            )
+        limit = min(raw_limit, 10)
+        truncated = raw_limit > 10
+
+        solver = args.get("solver")
+        if solver is not None and (not isinstance(solver, str) or not solver.strip()):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "solver는 비어 있지 않은 문자열이어야 합니다.", started)
+        edition = args.get("edition")
+        if edition is not None and (not isinstance(edition, str) or not edition.strip()):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "edition은 비어 있지 않은 문자열이어야 합니다.", started)
+
+        if solver is None and self.evidence is not None:
+            ev_solver = self.evidence.get("solver_id")
+            if isinstance(ev_solver, str) and ev_solver.strip():
+                solver = ev_solver
+
+        corpus_dir = self._resolve_corpus_dir()
+        hits_payload: list[dict[str, Any]] = []
+        evidence_refs: list[dict[str, Any]] = []
+        source_hashes: dict[str, str] = {}
+        prov = self._base_provenance()
+
+        if corpus_dir is not None:
+            _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+            plan, specs, decision = corpus_mod.search_corpus(
+                corpus_dir,
+                query.strip(),
+                limit=limit,
+                solver=solver,
+                edition=edition,
+            )
+            _, pointer_meta = corpus_mod.load_corpus_bundle(
+                corpus_dir, check_cancelled=check_cancelled
+            )
+            revision = pointer_meta.get("revision") or pointer_meta.get("corpus_revision")
+            if revision:
+                self.corpus_revision = str(revision)
+                prov["corpus_revision"] = self.corpus_revision
+            self.collected_query_plans.append(plan)
+            self.collected_decisions.append(decision)
+            for spec in specs:
+                self.collected_corpus_specs[spec.citation] = spec
+                source_hashes[spec.source_id] = spec.document_sha256
+                entry = knowledge.KnowledgeEntry(
+                    id=spec.chunk_id,
+                    topic=" / ".join(spec.section_path),
+                    keywords=tuple(spec.coverage_facets.get("topics", ())),
+                    text=spec.text,
+                    source_id=spec.source_id,
+                    solver=normalize_solver(solver) or "",
+                    corpus_chunk=spec,
+                    source_kind=spec.source_kind or "solver_manual",
+                    review_status=spec.review_status or "unreviewed",
+                )
+                cite_id = f"{entry.source_id}:{entry.id}"
+                self.collected_knowledge_entries[cite_id] = entry
+                text_excerpt, text_cut = _truncate_text(spec.text, 2500)
+                truncated = truncated or text_cut
+                hits_payload.append({
+                    "citation": cite_id,
+                    "citation_tag": f"[근거: {cite_id}]",
+                    "source_id": spec.source_id,
+                    "chunk_id": spec.chunk_id,
+                    "edition": spec.edition,
+                    "section_path": list(spec.section_path),
+                    "line_start": spec.line_start,
+                    "line_end": spec.line_end,
+                    "page_start": spec.page_start,
+                    "page_end": spec.page_end,
+                    "document_sha256": spec.document_sha256,
+                    "text_sha256": spec.text_sha256,
+                    "review_status": spec.review_status,
+                    "text": text_excerpt,
+                })
+                evidence_refs.append({
+                    "kind": "corpus_chunk",
+                    "citation": cite_id,
+                    "document_sha256": spec.document_sha256,
+                    "text_sha256": spec.text_sha256,
+                })
+                self.collected_tool_chunks.append({
+                    "citation": cite_id,
+                    "source_id": spec.source_id,
+                    "chunk_id": spec.chunk_id,
+                    "text_sha256": spec.text_sha256,
+                    "document_sha256": spec.document_sha256,
+                    "line_start": spec.line_start,
+                    "line_end": spec.line_end,
+                    "page_start": spec.page_start,
+                    "page_end": spec.page_end,
+                    "retrieval_mode": "tool_knowledge_search",
+                })
+        else:
+            _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+            res = knowledge.search_knowledge_result(
+                query.strip(),
+                solver=solver or "",
+                limit=limit,
+                check_cancelled=check_cancelled,
+                deadline=deadline,
+            )
+            if res.status == "error":
+                return self._error(
+                    call.call_id,
+                    "KNOWLEDGE_SEARCH_FAILED",
+                    res.error or "지식 색인 검색에 실패했습니다.",
+                    started,
+                )
+            for entry in res.entries:
+                cite_id = f"{entry.source_id}:{entry.id}"
+                chunk = entry.corpus_chunk
+                self.collected_knowledge_entries[cite_id] = entry
+                doc_sha = chunk.document_sha256 if chunk is not None else None
+                txt_sha = chunk.text_sha256 if chunk is not None else hashlib.sha256(entry.text.encode("utf-8")).hexdigest()
+                if doc_sha:
+                    source_hashes[entry.source_id] = doc_sha
+                text_excerpt, text_cut = _truncate_text(entry.text, 2500)
+                truncated = truncated or text_cut
+                hits_payload.append({
+                    "citation": cite_id,
+                    "citation_tag": f"[근거: {cite_id}]",
+                    "source_id": entry.source_id,
+                    "chunk_id": entry.id,
+                    "title": entry.topic,
+                    "section_path": list(chunk.section_path) if chunk is not None else [entry.topic],
+                    "line_start": chunk.line_start if chunk is not None else None,
+                    "line_end": chunk.line_end if chunk is not None else None,
+                    "page_start": chunk.page_start if chunk is not None else None,
+                    "page_end": chunk.page_end if chunk is not None else None,
+                    "document_sha256": doc_sha,
+                    "text_sha256": txt_sha,
+                    "text": text_excerpt,
+                })
+                evidence_refs.append({
+                    "kind": "knowledge_entry",
+                    "citation": cite_id,
+                    "document_sha256": doc_sha,
+                    "text_sha256": txt_sha,
+                })
+                self.collected_tool_chunks.append({
+                    "citation": cite_id,
+                    "source_id": entry.source_id,
+                    "chunk_id": entry.id,
+                    "text_sha256": txt_sha,
+                    "document_sha256": doc_sha,
+                    "retrieval_mode": "tool_knowledge_search",
+                })
+
+        prov["source_hashes"] = {**prov["source_hashes"], **source_hashes}
+        return ToolResultV1(
+            call_id=call.call_id,
+            status="ok",
+            data={
+                "query": query.strip(),
+                "solver": solver,
+                "hit_count": len(hits_payload),
+                "hits": hits_payload,
+                "citation_instruction": (
+                    "Only cite chunks listed in hits using [근거: <source_id>:<chunk_id>]."
+                ),
+            },
+            error=None,
+            evidence_refs=evidence_refs,
+            provenance=prov,
+            limits={
+                "truncated": truncated,
+                "valid_count": len(hits_payload),
+                "total_count": len(hits_payload),
+            },
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        )
+
+    def _exec_evidence_describe(self, call: ToolCallV1, started: float) -> ToolResultV1:
+        args = call.arguments
+        extra = set(args) - {"section"}
+        if extra:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                f"허용되지 않은 인자입니다: {sorted(extra)}",
+                started,
+            )
+        section = args.get("section", "overview")
+        if section not in {"overview", "summary", "model", "log", "datasets", "files"}:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                "section은 overview/summary/model/log/datasets/files 중 하나여야 합니다.",
+                started,
+            )
+        ev = self.evidence or {}
+        allowed_sources = set(self.role_policy.allowed_evidence_sources)
+        prov = self._base_provenance()
+        truncated = False
+        data: dict[str, Any] = {
+            "evidence_id": ev.get("id"),
+            "source_kind": ev.get("source_kind", "run"),
+            "solver_id": ev.get("solver_id"),
+            "run_id": ev.get("run_id"),
+            "frame_index": ev.get("frame_index"),
+            "process_state": ev.get("process_state"),
+            "parse_state": ev.get("parse_state"),
+            "units": dict(ev.get("units", {})) if isinstance(ev.get("units"), Mapping) else {},
+            "unit_source": ev.get("unit_source"),
+            "warnings": list(ev.get("warnings", ())),
+            "query_field_supported": ev.get("source_kind") in {"native_run", "run"} and bool(ev.get("run_id")),
+        }
+        if not data["query_field_supported"]:
+            data["query_field_reason"] = (
+                "수동 첨부 파일 또는 실행 ID가 없는 근거는 정밀 필드 조회(evidence.query_field)를 지원하지 않습니다."
+            )
+
+        if section in {"overview", "files"}:
+            files_view = []
+            for item in ev.get("files", ()):
+                if not isinstance(item, Mapping):
+                    continue
+                files_view.append({
+                    "role": item.get("role"),
+                    "source_path": item.get("source_path"),
+                    "stored_path": item.get("stored_path"),
+                    "sha256": item.get("sha256"),
+                    "size": item.get("size"),
+                    "verification": item.get("verification"),
+                })
+            data["files"] = files_view
+
+        if section in {"overview", "summary"} and ({"model_summary", "result_summary"} & allowed_sources):
+            excerpt, cut = _truncate_text(str(ev.get("summary_text", "")), 6000)
+            truncated = truncated or cut
+            data["summary_text"] = excerpt
+
+        if section == "model" and "model_summary" in allowed_sources:
+            excerpt, cut = _truncate_text(str(ev.get("model_text", "")), 12000)
+            truncated = truncated or cut
+            data["model_text"] = excerpt
+
+        if section == "log" and "solver_log" in allowed_sources:
+            excerpt, cut = _truncate_text(str(ev.get("log_text", "")), 10000)
+            truncated = truncated or cut
+            data["log_tail"] = excerpt
+
+        if section in {"overview", "datasets"} and "result_summary" in allowed_sources:
+            datasets = self._list_derived_datasets()
+            data["derived_datasets"] = datasets
+            if not datasets and data["query_field_supported"]:
+                data["derived_datasets_notice"] = "완료된 RunStore 파생 결과(.derived)가 아직 없습니다."
+
+        evidence_refs = [
+            {
+                "kind": "evidence",
+                "evidence_id": ev.get("id"),
+                "source_kind": ev.get("source_kind", "run"),
+                "run_id": ev.get("run_id"),
+            }
+        ]
+        return ToolResultV1(
+            call_id=call.call_id,
+            status="ok",
+            data=data,
+            error=None,
+            evidence_refs=evidence_refs,
+            provenance=prov,
+            limits={"truncated": truncated, "valid_count": None, "total_count": None},
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        )
+
+    def _exec_evidence_query_field(
+        self,
+        call: ToolCallV1,
+        started: float,
+        *,
+        deadline: float | None,
+        check_cancelled: Callable[[], Any] | None,
+    ) -> ToolResultV1:
+        args = call.arguments
+        allowed_keys = {"dataset_id", "field_id", "frame_id", "component", "operator", "selection", "limit"}
+        extra = set(args) - allowed_keys
+        if extra:
+            return self._error(
+                call.call_id,
+                "INVALID_ARGUMENTS",
+                f"허용되지 않은 인자입니다: {sorted(extra)}",
+                started,
+            )
+        ev = self.evidence or {}
+        if ev.get("source_kind") not in {"native_run", "run"} or not ev.get("run_id"):
+            return self._error(
+                call.call_id,
+                "UNSUPPORTED_CAPABILITY",
+                "수동 첨부 파일 또는 미연결 근거에서는 evidence.query_field를 사용할 수 없습니다.",
+                started,
+            )
+        store = self._resolve_run_store()
+        if store is None:
+            return self._error(
+                call.call_id,
+                "UNSUPPORTED_CAPABILITY",
+                "연결된 RunStore 저장소가 없어 정밀 필드 조회를 수행할 수 없습니다.",
+                started,
+            )
+
+        dataset_id = args.get("dataset_id")
+        field_id = args.get("field_id")
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "dataset_id가 필요합니다.", started)
+        if not isinstance(field_id, str) or not field_id.strip():
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "field_id가 필요합니다.", started)
+
+        frame_id = args.get("frame_id")
+        if frame_id is not None and (not isinstance(frame_id, str) or not frame_id.strip()):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "frame_id는 비어 있지 않은 문자열이어야 합니다.", started)
+
+        component = args.get("component")
+        if component is not None and (not isinstance(component, str) or not component.strip()):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "component는 비어 있지 않은 문자열이어야 합니다.", started)
+
+        operator = args.get("operator", "values")
+        if not isinstance(operator, str) or operator not in {
+            "values", "identity", "norm", "max", "min", "mean", "curve_extract",
+        }:
+            return self._error(call.call_id, "INVALID_ARGUMENTS", f"지원하지 않는 operator입니다: {operator!r}", started)
+
+        selection = args.get("selection")
+        if selection is not None and not isinstance(selection, Mapping):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "selection은 JSON 객체여야 합니다.", started)
+
+        raw_limit = args.get("limit", 200)
+        if not _is_plain_int(raw_limit) or raw_limit < 1:
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "limit은 1 이상의 정수여야 합니다.", started)
+        cap = min(raw_limit, MAX_VALUES_LIMIT)
+
+        run_id = str(ev["run_id"])
+        op_id = self._find_operation_id(store, run_id, dataset_id.strip())
+        if op_id is None:
+            return self._error(
+                call.call_id,
+                "MISSING_DATASET",
+                f"실행({run_id})에서 파생 데이터셋({dataset_id})을 찾을 수 없습니다.",
+                started,
+            )
+
+        manifest = result_adapters.inspect_dataset(
+            store,
+            op_id,
+            source_run_id=run_id,
+            check_cancelled=lambda: _check_deadline(deadline=deadline, check_cancelled=check_cancelled),
+        )
+        chosen_frame_id = frame_id
+        if chosen_frame_id is None:
+            if manifest.dataset_kind == "history" and manifest.series:
+                chosen_frame_id = manifest.series[0].series_id
+            elif manifest.frames:
+                ev_frame_idx = ev.get("frame_index")
+                if isinstance(ev_frame_idx, int) and 0 <= ev_frame_idx < len(manifest.frames):
+                    chosen_frame_id = manifest.frames[ev_frame_idx].get("frame_id")
+                else:
+                    chosen_frame_id = manifest.frames[0].get("frame_id")
+        if manifest.dataset_kind == "history" and operator == "values":
+            operator = "curve_extract"
+        op_spec = {"id": "identity" if operator == "values" else operator, "version": "1", "params": {}}
+
+        ref = result_adapters.make_result_ref(
+            store,
+            run_id,
+            op_id,
+            chosen_frame_id,
+            field_id.strip(),
+            component=component,
+            selection=dict(selection) if selection is not None else None,
+            operator=op_spec,
+        )
+        numeric: NumericResultV1 = result_adapters.read_result(
+            store,
+            ref,
+            check_cancelled=lambda: _check_deadline(deadline=deadline, check_cancelled=check_cancelled),
+        )
+        values = list(numeric.values or ())
+        coords = list(numeric.sample_coordinates)
+        total_vals = len(values)
+        truncated = raw_limit > MAX_VALUES_LIMIT or total_vals > cap
+        bounded_values = values[:cap]
+        bounded_coords = coords[:cap] if coords else []
+
+        prov = self._base_provenance()
+        prov["units"] = dict(numeric.ref.units)
+        prov["basis"] = dict(numeric.ref.basis)
+        prov["measure"] = numeric.ref.measure
+
+        ref_hash = canonical_sha256(numeric.ref.to_dict(), exclude_keys=())
+        data = {
+            "dataset_id": manifest.dataset_id,
+            "dataset_kind": manifest.dataset_kind,
+            "operation_id": op_id,
+            "frame_id": numeric.ref.frame_id,
+            "field_id": numeric.ref.field_id,
+            "component": numeric.ref.component,
+            "operator": operator,
+            "status": numeric.status,
+            "reason_codes": list(numeric.reason_codes),
+            "warnings": list(numeric.warnings),
+            "units": dict(numeric.ref.units),
+            "basis": dict(numeric.ref.basis),
+            "measure": numeric.ref.measure,
+            "counts": dict(numeric.counts),
+            "values": bounded_values,
+            "sample_coordinates": bounded_coords,
+            "result_ref_sha256": ref_hash,
+        }
+        return ToolResultV1(
+            call_id=call.call_id,
+            status="partial" if truncated else "ok",
+            data=data,
+            error=None,
+            evidence_refs=[
+                {
+                    "kind": "result_ref",
+                    "result_ref_sha256": ref_hash,
+                    "operation_id": op_id,
+                    "dataset_id": manifest.dataset_id,
+                    "frame_id": numeric.ref.frame_id,
+                    "field_id": numeric.ref.field_id,
+                }
+            ],
+            provenance=prov,
+            limits={
+                "truncated": truncated,
+                "valid_count": numeric.counts.get("valid"),
+                "total_count": numeric.counts.get("total", total_vals),
+            },
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        )
+
+    def _resolve_corpus_dir(self) -> Path | None:
+        if self.corpus_root is not None:
+            candidate = Path(self.corpus_root).expanduser().resolve()
+            if (candidate / "current.json").is_file() or (candidate / "chunks.json").is_file():
+                return candidate
+        for env_key in ("CAELAB_CORPUS_INDEX_DIR", "CAELAB_RAG_INDEX_DIR"):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                candidate = Path(raw).expanduser().resolve()
+                if (candidate / "current.json").is_file() or (candidate / "chunks.json").is_file():
+                    return candidate
+        return None
+
+    def _resolve_run_store(self) -> RunStore | None:
+        if self.run_store is not None:
+            return self.run_store
+        if self.asset_root is None or self.evidence is None:
+            return None
+        run_id = self.evidence.get("run_id")
+        if not run_id:
+            return None
+        # Typical layout: <project_run_store>/discussions/<topic>/assets
+        for parent in self.asset_root.parents:
+            if (parent / str(run_id)).is_dir() or (parent / ".derived" / str(run_id)).is_dir():
+                return RunStore(parent)
+        return None
+
+    def _list_derived_datasets(self) -> list[dict[str, Any]]:
+        ev = self.evidence or {}
+        if ev.get("source_kind") not in {"native_run", "run"} or not ev.get("run_id"):
+            return []
+        store = self._resolve_run_store()
+        if store is None:
+            return []
+        run_id = str(ev["run_id"])
+        out: list[dict[str, Any]] = []
+        try:
+            for _, receipt in operations._operation_receipts(store, strict=False):
+                if receipt.get("source_run_id") != run_id or receipt.get("state") != "completed":
+                    continue
+                op_id = receipt.get("id")
+                adapter_id = receipt.get("adapter_id") or (receipt.get("adapter") or {}).get("id")
+                try:
+                    manifest = result_adapters.inspect_dataset(store, op_id, source_run_id=run_id)
+                    out.append({
+                        "operation_id": op_id,
+                        "adapter_id": adapter_id,
+                        "dataset_id": manifest.dataset_id,
+                        "dataset_kind": manifest.dataset_kind,
+                        "frame_ids": [f.get("frame_id") for f in manifest.frames if f.get("frame_id")],
+                        "series": [
+                            {"series_id": s.series_id, "field_ids": list(s.field_ids), "row_count": s.row_count}
+                            for s in manifest.series
+                        ],
+                    })
+                except Exception:
+                    continue
+        except Exception:
+            return []
+        return out
+
+    def _find_operation_id(self, store: RunStore, run_id: str, target: str) -> str | None:
+        for _, receipt in operations._operation_receipts(store, strict=False):
+            if receipt.get("source_run_id") != run_id or receipt.get("state") != "completed":
+                continue
+            op_id = str(receipt.get("id"))
+            adapter_id = receipt.get("adapter_id") or (receipt.get("adapter") or {}).get("id")
+            if op_id == target or adapter_id == target:
+                return op_id
+            try:
+                manifest = result_adapters.inspect_dataset(store, op_id, source_run_id=run_id)
+                if manifest.dataset_id == target:
+                    return op_id
+            except Exception:
+                continue
+        return None
