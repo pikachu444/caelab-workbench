@@ -1223,7 +1223,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             question_scope=effective_scope,
         )
 
-        class Cancelled(Exception):
+        class Cancelled(RuntimeError):
             pass
 
         def checkpoint(stage="prep"):
@@ -1524,8 +1524,33 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             final_turn["knowledge_status"] = "ok"
                         if dispatcher.collected_decisions:
                             existing_decisions = list(final_turn.get("retrieval_decisions") or [])
-                            for dec in dispatcher.collected_decisions:
-                                existing_decisions.append(dec.to_dict())
+                            if profile_ref is not None and dispatcher.collected_corpus_specs:
+                                tool_specs = list(dispatcher.collected_corpus_specs.values())
+                                tool_plan = (
+                                    dispatcher.collected_query_plans[-1]
+                                    if dispatcher.collected_query_plans
+                                    else query_plan
+                                )
+                                tool_assessed = provider_steps.evaluate_retrieval_profile(
+                                    profile_ref,
+                                    tool_plan,
+                                    tool_specs,
+                                    assessment_trace_root=asset_root,
+                                    assessment_rel_path=f"requests/{request_id}/assessment_trace_tools.json",
+                                    explicit_facets={"solver": origin["solver_id"]} if origin.get("solver_id") else None,
+                                )
+                                if tool_assessed is not None:
+                                    existing_decisions = [
+                                        d for d in existing_decisions
+                                        if d.get("assessment_profile_id") != "unconfigured"
+                                    ]
+                                    existing_decisions.append(tool_assessed.to_dict())
+                                else:
+                                    for dec in dispatcher.collected_decisions:
+                                        existing_decisions.append(dec.to_dict())
+                            elif profile_ref is None:
+                                for dec in dispatcher.collected_decisions:
+                                    existing_decisions.append(dec.to_dict())
                             final_turn["retrieval_decisions"] = existing_decisions
                         if initial_ctx_box[0] is not None:
                             init_payload, init_ref = initial_ctx_box[0]

@@ -98,7 +98,7 @@ def _safe_child(root: Path, candidate: Path) -> Path:
 def _classify_rp_role(path: Path) -> str | None:
     name = path.name
     suffix = path.suffix.lower()
-    if suffix == ".vtk" or _ANIM_VTK_RE.match(name):
+    if suffix in {".vtk", ".vtu", ".pvd"} or _ANIM_VTK_RE.match(name):
         return "vtk"
     if _HISTORY_RE.search(name):
         return "history"
@@ -113,7 +113,8 @@ def opencourant_rp_status(rp_exe: str | Path | None = None) -> dict[str, Any]:
     """Return honest OpenCourantRP availability without guessing or claiming unverified installs."""
     if rp_exe is not None and str(rp_exe).strip():
         candidate = Path(rp_exe).expanduser()
-        if candidate.is_file():
+        invalid_reason = connections._executable_reason(candidate, connections.host_platform())
+        if not invalid_reason:
             return {
                 "program_id": "opencourant_rp",
                 "available": True,
@@ -126,7 +127,7 @@ def opencourant_rp_status(rp_exe: str | Path | None = None) -> dict[str, Any]:
             "available": False,
             "status": "미설치",
             "executable": None,
-            "reason": f"OpenCourantRP 실행 파일을 찾을 수 없습니다: {candidate}",
+            "reason": invalid_reason,
         }
 
     for item in connections.program_statuses():
@@ -259,9 +260,11 @@ def prepare_rp_handoff(
         )
 
     launch_dir = (out_root / ".post" / lid).resolve()
+    if launch_dir.exists():
+        raise ValueError(f"이미 존재하는 launch_id 전달 폴더입니다(덮어쓰기 금지): {lid!r}")
     handoff_dir = launch_dir / "handoff"
     artifacts_dir = handoff_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir.mkdir(parents=True, exist_ok=False)
 
     copied_entries: list[dict[str, Any]] = []
     seen_names: dict[str, int] = {}
@@ -273,8 +276,8 @@ def prepare_rp_handoff(
         dest = (artifacts_dir / target_name).resolve()
         _safe_child(artifacts_dir, dest)
         shutil.copy2(src_path, dest)
-        rel_posix = f"artifacts/{target_name}"
-        validate_relative_artifact_path(rel_posix, root=handoff_dir)
+        rel_posix = f"handoff/artifacts/{target_name}"
+        validate_relative_artifact_path(rel_posix, root=launch_dir)
         copied_entries.append({
             "role": role,
             "source_name": src_path.name,

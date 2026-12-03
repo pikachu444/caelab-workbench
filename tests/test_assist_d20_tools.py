@@ -346,7 +346,7 @@ def test_provider_adapters_secrets_and_two_post_probe(monkeypatch):
     assert anth_calls[0]["headers"]["x-api-key"] == "sk-ant-test"
     assert a_step.tool_calls[0].canonical_name == "knowledge.search"
 
-    # Gemini adapter passes key via header (NOT query string)
+    # Gemini adapter passes key via header (NOT query string) and emits distinct multi-round IDs
     gem_calls: list[dict] = []
     def fake_gem_urlopen(req, timeout=30.0):
         headers = {k.lower(): v for k, v in req.header_items()}
@@ -356,9 +356,11 @@ def test_provider_adapters_secrets_and_two_post_probe(monkeypatch):
         })
     gem = provider_steps.GeminiGenerateContentAdapter(model="gemini-2.5-flash", api_key="gem-key-123", urlopen=fake_gem_urlopen)
     g_step = gem.step([{"role": "user", "content": "hi"}], tools=query_tools.TOOL_DECLARATIONS_V1[:1])
+    g_step2 = gem.step([{"role": "user", "content": "next"}], tools=query_tools.TOOL_DECLARATIONS_V1[:1])
     assert "gem-key-123" not in gem_calls[0]["url"]
     assert gem_calls[0]["headers"]["x-goog-api-key"] == "gem-key-123"
     assert g_step.tool_calls[0].canonical_name == "knowledge.search"
+    assert g_step.tool_calls[0].call_id != g_step2.tool_calls[0].call_id
 
     # OpenScience structured_action enforces 32 KiB cap
     oversized = provider_steps.OpenScienceStructuredAdapter(lambda _p: "A" * (query_tools.MAX_ACTION_MESSAGE_BYTES + 10))
@@ -415,7 +417,8 @@ def test_grounded_discussion_roundtrip_and_budget_enforcement(tmp_path, monkeypa
     assert turn["budget_used"]["rounds"] == 2
     assert turn["citations"]["unverified"] == []
     assert real_cite in turn["citations"]["verified"]
-    assert turn["retrieval_decisions"][0]["assessment_profile_id"] == profile_ref["profile_id"]
+    assert turn["retrieval_decisions"]
+    assert all(dec["assessment_profile_id"] == profile_ref["profile_id"] for dec in turn["retrieval_decisions"])
     assert discussions.discussion_issues(disc_path) == []
 
     # Secret must never be persisted to discussion or trace files
@@ -449,6 +452,109 @@ def test_grounded_discussion_roundtrip_and_budget_enforcement(tmp_path, monkeypa
     assert failed_turn["status"] == "failed"
     assert failed_turn["budget_used"]["tool_calls"] == 0
     assert "예산" in failed_turn["error"]
+    assert discussions.discussion_issues(disc_path) == []
+
+
+def test_retrieval_profile_never_fabricates_unrelated_citation_and_propagates_mid_tool_cancel(tmp_path, monkeypatch):
+    from caelab.artifact_refs import ArtifactRefV1, ProducerIdentity
+    from caelab.assist.query_language import prepare_query
+
+    corpus_dir, _ = _make_sample_corpus(tmp_path)
+    idx, _ = corpus.load_corpus_bundle(corpus_dir)
+    specs = [chunk.corpus_chunk for chunk in idx.chunks if chunk.corpus_chunk is not None]
+    assert specs
+
+    review = ArtifactRefV1(
+        id="rev-1",
+        role="source_review",
+        path="rev.json",
+        sha256="f" * 64,
+        size=10,
+        format_id="cae-source-review-v1",
+        producer=ProducerIdentity("pytest", "1"),
+    )
+    approved = {specs[0].document_sha256: review}
+    profile_ref = provider_steps.list_retrieval_profiles()[1]["ref"]
+
+    # Unrelated topic must never produce relevant check or fabricated citations even under approved review
+    unrelated_plan = prepare_query("eigenvalue buckling critical load factor")
+    decision = provider_steps.evaluate_retrieval_profile(
+        profile_ref,
+        unrelated_plan,
+        specs,
+        source_review_refs=[review],
+        approved_source_reviews=approved,
+        assessment_trace_root=tmp_path,
+        assessment_rel_path="assess_unrelated.json",
+    )
+    assert decision is not None
+    assert decision.status == "insufficient"
+    assert "RETRIEVAL_REQUIREMENTS_UNVERIFIED" in decision.missing_evidence
+    assert all(req.status != "verified" for req in decision.requirements)
+    assert all(chk.relation != "relevant" and not chk.quoted_spans for chk in decision.candidate_checks)
+    trace_payload = json.loads((tmp_path / "assess_unrelated.json").read_text(encoding="utf-8"))
+    assert trace_payload["events"][0]["response"]["citations"] == []
+
+    # Matched topic genuinely binds a relevant candidate check & quoted span (unlike unrelated topic above)
+    matched_plan = prepare_query("penalty stiffness convergence")
+    matched_dec = provider_steps.evaluate_retrieval_profile(
+        profile_ref,
+        matched_plan,
+        specs,
+        source_review_refs=[review],
+        approved_source_reviews=approved,
+        assessment_trace_root=tmp_path,
+        assessment_rel_path="assess_matched.json",
+    )
+    assert matched_dec is not None
+    assert any(chk.relation == "relevant" and chk.quoted_spans for chk in matched_dec.candidate_checks)
+
+    # Mid-tool Cancelled inside search_corpus must abort cleanly with status == "cancelled" (never "failed")
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(corpus_dir))
+    disc_path = tmp_path / "cancel_disc.json"
+    doc = discussions.create_discussion(disc_path)
+    cancel_flag = {"set": False}
+
+    def check_cancelled():
+        if cancel_flag["set"]:
+            raise RuntimeError("cancelled during tool dispatch")
+
+    orig_search = corpus.search_corpus
+
+    def trigger_check_during_search(*args, **kwargs):
+        cancel_flag["set"] = True
+        return orig_search(*args, **kwargs)
+
+    monkeypatch.setattr(corpus, "search_corpus", trigger_check_during_search)
+    provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "tc-c1",
+                    "type": "function",
+                    "function": {"name": "knowledge_search", "arguments": '{"query": "penalty stiffness"}'},
+                }],
+            },
+            tool_calls=(query_tools.ToolCallV1("tc-c1", "knowledge_search", {"query": "penalty stiffness"}),),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "Late"},
+            final_text="Late",
+        ),
+    ])
+    monkeypatch.setattr(experts, "get_provider", lambda _pid=None: provider)
+    doc = discussions.ask_discussion(
+        disc_path,
+        "Cancel mid tool call",
+        template_id="theory",
+        question_scope="theory",
+        expected_revision=doc["revision"],
+        check_cancelled=check_cancelled,
+    )
+    cancelled_turn = doc["turns"][-1]
+    assert cancelled_turn["status"] == "cancelled"
     assert discussions.discussion_issues(disc_path) == []
 
 
@@ -501,7 +607,8 @@ def test_expert_window_d20_profile_provider_and_trace_dialog(tmp_path, monkeypat
         assert captured_probe_labels and "계약 검증" in captured_probe_labels[0]
         assert "sk-ephemeral-secret" not in disc_path.read_text(encoding="utf-8")
 
-        # 2) Retrieval assessment profile combo syncs to draft_context & passes into ask_expert_discussion
+        # 2) Retrieval assessment profile combo is compact and passes into ask_expert_discussion
+        assert win.minimumSizeHint().width() <= 860
         profile_combo = win.retrieval_profile_combo
         assert profile_combo.count() >= 3
         profile_combo.setCurrentIndex(1)

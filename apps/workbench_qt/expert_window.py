@@ -226,10 +226,13 @@ class ExpertWindow(QMainWindow):
         self.retrieval_profile_combo = QComboBox()
         self.retrieval_profile_combo.setObjectName('retrieval_profile_combo')
         self.retrieval_profile_combo.setAccessibleName('근거 관련성 판정 프로필')
-        self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.retrieval_profile_combo.setMinimumContentsLength(14)
         self.retrieval_profile_combo.setToolTip('문헌 검색 후보에 적용할 검증 프로필(retrieval_assessment_profile_ref)을 선택합니다.')
-        for entry in provider_steps.list_retrieval_profiles():
+        for idx, entry in enumerate(provider_steps.list_retrieval_profiles()):
             self.retrieval_profile_combo.addItem(entry['label'], entry['ref'])
+            if entry.get('tooltip'):
+                self.retrieval_profile_combo.setItemData(idx, entry['tooltip'], Qt.ToolTipRole)
         self.retrieval_profile_combo.currentIndexChanged.connect(self._on_retrieval_profile_changed)
         options_line.addWidget(self.retrieval_profile_combo)
         options_line.addStretch(1)

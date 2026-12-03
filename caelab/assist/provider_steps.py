@@ -497,6 +497,7 @@ class GeminiGenerateContentAdapter:
         self.model = model
         self.api_key = api_key
         self.urlopen = urlopen
+        self._call_seq = 0
 
     def step(
         self,
@@ -506,6 +507,8 @@ class GeminiGenerateContentAdapter:
         deadline: float | None = None,
         cancel: Callable[[], Any] | None = None,
     ) -> ProviderStep:
+        self._call_seq += 1
+        step_seq = self._call_seq
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
         call_name_by_id: dict[str, str] = {}
@@ -616,7 +619,7 @@ class GeminiGenerateContentAdapter:
                         assistant_message={"role": "assistant", "content": "\n".join(texts)},
                         protocol_error=f"Gemini functionCall[{idx}].args가 객체가 아닙니다.",
                     )
-                cid = f"gemini-call-{idx + 1}"
+                cid = f"gemini-call-{step_seq}-{idx + 1}"
                 parsed_calls.append(ToolCallV1(call_id=cid, tool_name=fc["name"], arguments=args))
                 wire_calls.append({
                     "id": cid,
@@ -1082,6 +1085,19 @@ def run_grounded_request(
             )
         except Exception as exc:
             provider_elapsed += max(0.0, time.monotonic() - call_started)
+            if type(exc).__name__ == "Cancelled" or "cancel" in type(exc).__name__.lower():
+                return GroundedRunResult(
+                    status="cancelled",
+                    reply="",
+                    error=str(exc) or "cancelled",
+                    rounds=rounds,
+                    tool_call_count=calls_used,
+                    provider_seconds=provider_elapsed,
+                    events=events,
+                    structured_claims=[],
+                    unverified_claims=[],
+                    capabilities=caps,
+                )
             events.append({
                 "stage": "provider",
                 "status": "failed",
@@ -1244,12 +1260,12 @@ def _profile_record(profile_id: str, title: str, strict_solver: bool) -> dict[st
 BUILTIN_RETRIEVAL_PROFILES: dict[str, dict[str, Any]] = {
     "cae-lexical-grounding-v1": _profile_record(
         "cae-lexical-grounding-v1",
-        "기본 근거 대조 프로필 (cae-lexical-grounding-v1)",
+        "기본 근거 대조",
         strict_solver=False,
     ),
     "cae-strict-solver-scope-v1": _profile_record(
         "cae-strict-solver-scope-v1",
-        "엄격 솔버·판본 대조 프로필 (cae-strict-solver-scope-v1)",
+        "엄격 솔버·판본 대조",
         strict_solver=True,
     ),
 }
@@ -1258,11 +1274,16 @@ BUILTIN_RETRIEVAL_PROFILES: dict[str, dict[str, Any]] = {
 def list_retrieval_profiles() -> list[dict[str, Any]]:
     """Return selectable UI descriptors for built-in retrieval assessment profiles."""
     out: list[dict[str, Any]] = [
-        {"label": "선택 안 함 (미평가)", "ref": None},
+        {
+            "label": "미평가 (선택 안 함)",
+            "tooltip": "관련성 판정 프로필을 적용하지 않습니다 (unconfigured).",
+            "ref": None,
+        },
     ]
     for rec in BUILTIN_RETRIEVAL_PROFILES.values():
         out.append({
             "label": rec["title"],
+            "tooltip": f"{rec['title']} ({rec['profile_id']})",
             "ref": {
                 "profile_id": rec["profile_id"],
                 "content_sha256": rec["content_sha256"],
@@ -1323,10 +1344,14 @@ def evaluate_retrieval_profile(
                 if spec.edition.removeprefix("v") == req.expected.removeprefix("v"):
                     matched_specs.append(spec)
             else:
-                if req.expected.casefold() in spec.text.casefold():
+                expected_cf = req.expected.casefold()
+                text_cf = spec.text.casefold()
+                tokens = [
+                    tok for tok in expected_cf.replace("/", " ").replace("-", " ").replace("_", " ").split()
+                    if len(tok) >= 2
+                ]
+                if expected_cf in text_cf or (tokens and all(tok in text_cf for tok in tokens)):
                     matched_specs.append(spec)
-        if not matched_specs and not strict_solver and req.facet == "topic":
-            matched_specs = list(candidates[:1])
 
         spans = []
         for spec in matched_specs:

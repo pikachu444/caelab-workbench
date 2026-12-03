@@ -596,6 +596,8 @@ class QueryToolDispatcher:
         except ValueError as exc:
             return self._error(call.call_id, "INVALID_ARGUMENTS", str(exc), started)
         except Exception as exc:
+            if type(exc).__name__ == "Cancelled" or "cancel" in type(exc).__name__.lower():
+                raise
             return self._error(
                 call.call_id,
                 "TOOL_EXECUTION_FAILED",

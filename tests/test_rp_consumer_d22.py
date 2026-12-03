@@ -79,6 +79,11 @@ def test_prepare_rp_handoff_from_run_and_manual_folder_and_poll_receipt(tmp_path
     assert manifest["schema"] == "caelab.rp_handoff.v1"
     assert manifest["source_kind"] == "run"
     assert all(not Path(item["relative_path"]).is_absolute() for item in manifest["files"])
+    assert all((handoff_json.parent / item["relative_path"]).is_file() for item in manifest["files"])
+
+    # Duplicate launch_id must be rejected cleanly (no silent overwrite)
+    with pytest.raises(ValueError, match="launch_id"):
+        rp_consumer.prepare_rp_handoff(run, store.root, launch_id="rp-run-1", frame_index=0)
 
     # Launch reports missing exe honestly without raising
     launch_res = rp_consumer.launch_rp_handoff(res)
@@ -86,16 +91,24 @@ def test_prepare_rp_handoff_from_run_and_manual_folder_and_poll_receipt(tmp_path
     assert launch_res["status"] == "unavailable"
     assert launch_res["rp_status"] == "미설치"
 
-    # Manual staging folder + fake exe readiness + receipt polling
+    # Manual staging folder + .vtu/.pvd discovery + executable_reason check + receipt polling
     manual_dir = tmp_path / "manual_stage"
     manual_dir.mkdir()
     (manual_dir / "partA001.vtk").write_text("# vtk DataFile Version 3.0\nx\n", encoding="utf-8")
+    (manual_dir / "frame0001.vtu").write_text('<VTKFile type="UnstructuredGrid"/>', encoding="utf-8")
+    (manual_dir / "series.pvd").write_text('<VTKFile type="Collection"/>', encoding="utf-8")
+    bad_exe = tmp_path / "wrapper.bat"
+    bad_exe.write_text("@echo off\n", encoding="utf-8")
+    assert rp_consumer.opencourant_rp_status(bad_exe)["available"] is False
     fake_exe = tmp_path / "OpenCourantRP.exe"
     fake_exe.write_text("stub", encoding="utf-8")
 
     manual_res = rp_consumer.prepare_rp_handoff(manual_dir, tmp_path / "out", rp_exe=fake_exe, launch_id="rp-manual-1")
     assert manual_res["rp_available"] is True
     assert manual_res["manifest"]["source_kind"] == "manual"
+    staged_names = {item["source_name"] for item in manual_res["manifest"]["files"]}
+    assert {"partA001.vtk", "frame0001.vtu", "series.pvd"} <= staged_names
+    assert all((Path(manual_res["handoff_file"]).parent / item["relative_path"]).is_file() for item in manual_res["manifest"]["files"])
     cmd_res = rp_consumer.launch_rp_handoff(manual_res, rp_exe=fake_exe, spawn=False)
     assert cmd_res["status"] == "ready"
     assert "--post-only" in cmd_res["command"]
