@@ -729,6 +729,89 @@ def _integrate_strain_history(
     return stress
 
 
+_PRONY_CONDITIONS_SCHEMA: dict[str, Any] = {
+    "schema_version": 1,
+    "fields": [
+        {
+            "id": "temperature",
+            "canonical_key": "temperature_K",
+            "label": "시험 온도",
+            "kind": "scalar",
+            "quantity_kind": "absolute_temperature",
+            "canonical_unit": "K",
+            "allowed_units": ["K", "degC"],
+            "default_value": 293.15,
+            "default_unit": "K",
+            "required": True,
+        },
+        {
+            "id": "temperature_history",
+            "canonical_key": "temperature_history_K",
+            "label": "온도 이력 (선택)",
+            "kind": "array",
+            "quantity_kind": "absolute_temperature",
+            "canonical_unit": "K",
+            "allowed_units": ["K", "degC"],
+            "required": False,
+        },
+        {
+            "id": "strain_history",
+            "canonical_key": "strain_history",
+            "label": "변형률 이력 (선택)",
+            "kind": "array",
+            "quantity_kind": "strain",
+            "canonical_unit": "",
+            "allowed_units": ["", "mm/mm"],
+            "required": False,
+        },
+    ],
+    "channel_presets": [
+        {
+            "id": "dma",
+            "label": "동적 기계 분석 (DMA: 저장/손실 탄성계수)",
+            "independent_units": [["Hz", "frequency", "Hz (주파수)"], ["rad/s", "angular_frequency", "rad/s (각주파수)"]],
+            "dependent_units": ["MPa", "Pa", "kPa", "GPa"],
+            "default_weight_policy": "log10_trapezoidal",
+            "channels": [
+                {
+                    "observable_id": "E_storage",
+                    "label": "저장탄성계수 열",
+                    "quantity_kind": "storage_modulus",
+                    "measure": "viscoelastic",
+                    "required": True,
+                    "column_hints": ["storage_mpa", "e_storage", "storage"],
+                },
+                {
+                    "observable_id": "E_loss",
+                    "label": "손실탄성계수 열",
+                    "quantity_kind": "loss_modulus",
+                    "measure": "viscoelastic",
+                    "required": False,
+                    "column_hints": ["loss_mpa", "e_loss", "loss"],
+                },
+            ],
+        },
+        {
+            "id": "relax",
+            "label": "응력 완화 시험 (Relaxation)",
+            "independent_units": [["s", "time", "s (초)"], ["ms", "time", "ms (밀리초)"]],
+            "dependent_units": ["MPa", "Pa", "kPa", "GPa"],
+            "default_weight_policy": "trapezoidal",
+            "channels": [
+                {
+                    "observable_id": "E_relax",
+                    "label": "완화탄성계수 열",
+                    "quantity_kind": "relaxation_modulus",
+                    "measure": "viscoelastic",
+                    "required": True,
+                    "column_hints": ["relaxation_modulus_mpa", "e_relax_mpa", "e_relax"],
+                },
+            ],
+        },
+    ],
+}
+
+
 class PronyTRSAdapter:
     """B-VIS-TRS-1 2-term Maxwell Prony + fixed WLF viscoelasticity adapter using pyvisco==2.1.3."""
 
@@ -757,9 +840,12 @@ class PronyTRSAdapter:
             name="점탄성 2항 Prony + WLF (시간-온도 중첩)",
             parameter_specs=_default_b3_parameters(),
             observable_capabilities=_observable_capabilities(),
+            conditions_schema=_PRONY_CONDITIONS_SCHEMA,
             level="material_library",
             supports_export=True,
             supports_apply=False,
+            supports_report_export=True,
+            supports_native_card=False,
         )
 
     def capabilities(
@@ -785,6 +871,8 @@ class PronyTRSAdapter:
             optimizer_constraints=_optimizer_constraints(),
             supports_export=True,
             supports_apply=False,
+            supports_report_export=True,
+            supports_native_card=False,
             reason_codes=tuple(reasons),
         )
 

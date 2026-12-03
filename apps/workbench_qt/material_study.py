@@ -23,6 +23,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -64,12 +65,21 @@ from caelab.artifact_refs import ArtifactRefV1, validate_relative_artifact_path
 from caelab.materials.contracts import (
     ComparisonSpec,
     ExperimentChannelSpec,
+    ModelDescriptorV1,
     ObservableSpec,
     ParameterSpec,
 )
 from caelab.materials.evaluator import build_variable_space, resolve_parameter_values
 from caelab.materials.experiments import load_experiment_channel_arrays, preview_csv_rows
-from caelab.materials.registry import CalibrationEvaluationArtifact, MaterialStudyError, default_registry
+from caelab.materials.prep_live import PrepLiveClient
+from caelab.materials.registry import (
+    AdapterRegistry,
+    ApplyPlan,
+    ApplyReceipt,
+    CalibrationEvaluationArtifact,
+    MaterialStudyError,
+    default_registry,
+)
 from caelab.materials.residuals import _verify_and_read_channel_ref
 from caelab.materials.service import CalibrationStudyService
 from caelab.materials.units import QuantityUnitSpec, convert_frequency_angular, convert_values
@@ -85,7 +95,14 @@ from apps.workbench_qt.theme import (
     toggle_theme_mode,
 )
 
-__all__ = ["ExperimentImportDialog", "MaterialStudyWindow", "load_korean_font", "main"]
+__all__ = [
+    "ExperimentImportDialog",
+    "MaterialStudyWindow",
+    "NewStudyDialog",
+    "PrepMaterialApplyDialog",
+    "load_korean_font",
+    "main",
+]
 
 _MALGUN_FONT_PATH = Path("C:/Windows/Fonts/malgun.ttf")
 
@@ -135,6 +152,8 @@ _OBSERVABLE_KO = {
     "E_relax": "완화탄성계수 E(t)",
     "stress_xx": "축 응력",
     "axial_stress": "축 응력",
+    "transverse_strain": "횡방향 변형률",
+    "shear_stress": "전단 응력",
 }
 
 
@@ -184,6 +203,9 @@ _INDEPENDENT_KO = {
     "time_s": "시간",
     "time_ms": "시간",
     "strain": "변형률",
+    "axial_strain": "변형률",
+    "shear_strain": "전단변형률",
+    "gamma": "전단변형률",
     "temperature": "온도",
     "temperature_k": "온도",
     "temperature_c": "온도",
@@ -346,14 +368,79 @@ def _configure_combo(combo: QComboBox) -> QComboBox:
     return combo
 
 
-class ExperimentImportDialog(QDialog):
-    """Real CSV preview (<=100 rows) + explicit column/unit/split/condition dialog (C9)."""
+def _synthesize_presets_from_descriptor(descriptor: ModelDescriptorV1) -> list[dict[str, Any]]:
+    schema = descriptor.conditions_schema or {}
+    raw_presets = schema.get("channel_presets") if isinstance(schema, Mapping) else None
+    if isinstance(raw_presets, Sequence) and not isinstance(raw_presets, (str, bytes, Mapping)) and raw_presets:
+        return [dict(item) for item in raw_presets if isinstance(item, Mapping)]
+    presets: list[dict[str, Any]] = []
+    for cap in descriptor.observable_capabilities:
+        sup_units = list(cap.supported_units) if cap.supported_units else ["MPa", "Pa", ""]
+        is_stress = any(u in ("MPa", "Pa", "kPa", "GPa") for u in sup_units)
+        presets.append(
+            {
+                "id": f"obs_{cap.observable_id}",
+                "label": f"{_ko_observable(cap.observable_id)} 시험",
+                "independent_units": [
+                    ["", "strain", "무차원 변형률 (-)"],
+                    ["mm/mm", "strain", "mm/mm (변형률)"],
+                    ["s", "time", "s (초)"],
+                    ["1", "dimensionless", "무차원 (1)"],
+                ],
+                "dependent_units": sup_units,
+                "default_weight_policy": "trapezoidal",
+                "channels": [
+                    {
+                        "observable_id": cap.observable_id,
+                        "label": f"{_ko_observable(cap.observable_id)} 열",
+                        "quantity_kind": "stress" if is_stress else "dimensionless",
+                        "measure": "cauchy" if is_stress else "scalar",
+                        "required": True,
+                        "column_hints": [cap.observable_id.lower()],
+                    }
+                ],
+            }
+        )
+    return presets
 
-    def __init__(self, csv_path: Path, parent: QWidget | None = None) -> None:
+
+_ENUM_CHOICE_KO = {
+    "uniaxial_tension": "단축 인장 (Uniaxial Tension)",
+    "uniaxial_compression": "단축 압축 (Uniaxial Compression)",
+    "pure_shear": "순수 전단 (Pure Shear)",
+    "equibiaxial_tension": "등이축 인장 (Equibiaxial Tension)",
+    "planar_tension": "평면 인장 (Planar Tension)",
+}
+
+
+class ExperimentImportDialog(QDialog):
+    """Schema-driven real CSV preview (<=100 rows) + explicit column/unit/split/condition dialog (C9/D18)."""
+
+    def __init__(
+        self,
+        csv_path: Path,
+        parent: QWidget | None = None,
+        *,
+        model_descriptor: ModelDescriptorV1 | None = None,
+    ) -> None:
         super().__init__(parent)
         self.csv_path = csv_path
+        if model_descriptor is not None:
+            self._descriptor = model_descriptor
+        elif parent is not None and hasattr(parent, "service") and hasattr(parent.service, "_descriptor"):
+            self._descriptor = parent.service._descriptor()
+        else:
+            self._descriptor = default_registry().get("B-VIS-TRS-1", None).descriptor()
+
+        self._presets = _synthesize_presets_from_descriptor(self._descriptor)
+        cond_schema = self._descriptor.conditions_schema or {}
+        raw_fields = cond_schema.get("fields", ()) if isinstance(cond_schema, Mapping) else ()
+        self._cond_fields = [
+            dict(f) for f in raw_fields if isinstance(f, Mapping) and str(f.get("id", "")).strip()
+        ]
+
         self.setWindowTitle("실험 CSV 불러오기")
-        self.resize(840, 620)
+        self.resize(860, 650)
         headers, rows, total_rows = preview_csv_rows(csv_path, max_rows=100)
         self._headers = headers
 
@@ -378,8 +465,8 @@ class ExperimentImportDialog(QDialog):
         grid = QGridLayout(form_box)
 
         self.kind_combo = _configure_combo(QComboBox())
-        self.kind_combo.addItem("동적 기계 분석 (DMA: 저장/손실 탄성계수)", "dma")
-        self.kind_combo.addItem("응력 완화 시험 (Relaxation)", "relax")
+        for preset in self._presets:
+            self.kind_combo.addItem(str(preset["label"]), str(preset["id"]))
         self.kind_combo.currentIndexChanged.connect(self._on_kind_changed)
 
         self.split_combo = _configure_combo(QComboBox())
@@ -389,13 +476,26 @@ class ExperimentImportDialog(QDialog):
         self.exp_name_edit = QLineEdit(csv_path.stem)
         self.rep_group_edit = QLineEdit("시편-1")
 
+        temp_field = next((f for f in self._cond_fields if f.get("id") == "temperature"), None)
+        self._temp_required = bool(temp_field.get("required", False)) if temp_field is not None else False
+        self._has_temp_field = temp_field is not None or not self._cond_fields
+        self.temp_enable_check = QCheckBox("지정")
+        self.temp_enable_check.setChecked(True if self._temp_required or temp_field is None else False)
+        self.temp_enable_check.setEnabled(not self._temp_required)
         self.temp_spin = QDoubleSpinBox()
-        self.temp_spin.setRange(-200.0, 2000.0)
+        self.temp_spin.setRange(-200.0, 2500.0)
         self.temp_spin.setDecimals(2)
-        self.temp_spin.setValue(293.15)
+        default_temp = float(temp_field.get("default_value", 293.15)) if temp_field is not None else 293.15
+        self.temp_spin.setValue(default_temp)
         self.temp_unit_combo = _configure_combo(QComboBox())
-        self.temp_unit_combo.addItem("K", "K")
-        self.temp_unit_combo.addItem("degC", "degC")
+        allowed_temp_units = list(temp_field.get("allowed_units") or ("K", "degC")) if temp_field is not None else ["K", "degC"]
+        for tu in allowed_temp_units:
+            self.temp_unit_combo.addItem(str(tu), str(tu))
+        if not self._temp_required and temp_field is not None:
+            self.temp_spin.setEnabled(self.temp_enable_check.isChecked())
+            self.temp_unit_combo.setEnabled(self.temp_enable_check.isChecked())
+            self.temp_enable_check.toggled.connect(self.temp_spin.setEnabled)
+            self.temp_enable_check.toggled.connect(self.temp_unit_combo.setEnabled)
 
         self.ind_col_combo = _configure_combo(QComboBox())
         self.ind_col_combo.addItems(headers)
@@ -407,8 +507,6 @@ class ExperimentImportDialog(QDialog):
         self.val2_col_combo.addItem("(사용 안 함)", "")
         self.val2_col_combo.addItems(headers)
         self.dep_unit_combo = _configure_combo(QComboBox())
-        for u in ("MPa", "Pa", "kPa", "GPa"):
-            self.dep_unit_combo.addItem(u, u)
 
         self.scale_spin = QDoubleSpinBox()
         self.scale_spin.setRange(1e-6, 1e9)
@@ -425,8 +523,11 @@ class ExperimentImportDialog(QDialog):
         grid.addWidget(QLabel("반복 시편 그룹"), 1, 2)
         grid.addWidget(self.rep_group_edit, 1, 3)
 
-        grid.addWidget(QLabel("시험 온도"), 2, 0)
+        temp_lbl_txt = str(temp_field.get("label", "시험 온도")) if temp_field is not None else "시험 온도"
+        grid.addWidget(QLabel(temp_lbl_txt), 2, 0)
         temp_row = QHBoxLayout()
+        if not self._temp_required and temp_field is not None:
+            temp_row.addWidget(self.temp_enable_check)
         temp_row.addWidget(self.temp_spin, 1)
         temp_row.addWidget(self.temp_unit_combo)
         grid.addLayout(temp_row, 2, 1)
@@ -438,14 +539,15 @@ class ExperimentImportDialog(QDialog):
         grid.addWidget(QLabel("독립축 단위"), 3, 2)
         grid.addWidget(self.ind_unit_combo, 3, 3)
 
-        self.val1_label = QLabel("저장탄성계수 열")
+        self.val1_label = QLabel("주 관측량 열")
         grid.addWidget(self.val1_label, 4, 0)
         grid.addWidget(self.val1_col_combo, 4, 1)
-        self.val2_label = QLabel("손실탄성계수 열")
+        self.val2_label = QLabel("보조 관측량 열")
         grid.addWidget(self.val2_label, 4, 2)
         grid.addWidget(self.val2_col_combo, 4, 3)
 
-        grid.addWidget(QLabel("탄성계수 단위"), 5, 0)
+        self.dep_unit_label = QLabel("종속 관측량 단위")
+        grid.addWidget(self.dep_unit_label, 5, 0)
         grid.addWidget(self.dep_unit_combo, 5, 1)
         self.weight_policy_combo = _configure_combo(QComboBox())
         self.weight_policy_combo.addItem("자동", "")
@@ -458,6 +560,85 @@ class ExperimentImportDialog(QDialog):
         grid.addWidget(QLabel("허용 오차 한계"), 6, 0)
         grid.addWidget(self.acceptance_limit_edit, 6, 1)
 
+        # Render additional schema-driven scalar / enum / array-history condition controls
+        self._extra_condition_widgets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        extra_fields = [f for f in self._cond_fields if f.get("id") != "temperature"]
+        row_cursor = 6
+        col_slot = 2
+        for fspec in extra_fields:
+            fid = str(fspec["id"])
+            flabel = str(fspec.get("label") or fid)
+            fkind = str(fspec.get("kind", "scalar"))
+            freq = bool(fspec.get("required", False))
+
+            if col_slot >= 4:
+                row_cursor += 1
+                col_slot = 0
+
+            grid.addWidget(QLabel(flabel), row_cursor, col_slot)
+            cell_layout = QHBoxLayout()
+            w_info: dict[str, Any] = {"kind": fkind}
+
+            if fkind == "enum":
+                combo = _configure_combo(QComboBox())
+                choices = list(fspec.get("choices") or ())
+                default_choice = fspec.get("default")
+                if not freq and default_choice is None:
+                    combo.addItem("(지정 안 함)", "")
+                for ch_val in choices:
+                    ch_str = str(ch_val)
+                    combo.addItem(_ENUM_CHOICE_KO.get(ch_str, ch_str), ch_str)
+                if default_choice is not None:
+                    idx = combo.findData(str(default_choice))
+                    if idx >= 0:
+                        combo.setCurrentIndex(idx)
+                cell_layout.addWidget(combo, 1)
+                w_info["combo"] = combo
+            elif fkind == "array":
+                col_combo = _configure_combo(QComboBox())
+                if not freq:
+                    col_combo.addItem("(사용 안 함)", "")
+                for h in headers:
+                    col_combo.addItem(h, h)
+                unit_combo = _configure_combo(QComboBox())
+                units_list = list(fspec.get("allowed_units") or [str(fspec.get("canonical_unit", ""))])
+                for u in units_list:
+                    u_str = str(u)
+                    unit_combo.addItem(u_str if u_str else "-", u_str)
+                cell_layout.addWidget(col_combo, 1)
+                cell_layout.addWidget(unit_combo)
+                w_info["col_combo"] = col_combo
+                w_info["unit_combo"] = unit_combo
+            else:
+                chk = None
+                if not freq:
+                    chk = QCheckBox("지정")
+                    chk.setChecked(False)
+                    cell_layout.addWidget(chk)
+                spin = QDoubleSpinBox()
+                spin.setRange(-1e9, 1e9)
+                spin.setDecimals(4)
+                spin.setValue(float(fspec.get("default_value", 0.0)))
+                unit_combo = _configure_combo(QComboBox())
+                units_list = list(fspec.get("allowed_units") or [str(fspec.get("canonical_unit", ""))])
+                for u in units_list:
+                    u_str = str(u)
+                    unit_combo.addItem(u_str if u_str else "-", u_str)
+                if chk is not None:
+                    spin.setEnabled(False)
+                    unit_combo.setEnabled(False)
+                    chk.toggled.connect(spin.setEnabled)
+                    chk.toggled.connect(unit_combo.setEnabled)
+                cell_layout.addWidget(spin, 1)
+                cell_layout.addWidget(unit_combo)
+                w_info["check"] = chk
+                w_info["spin"] = spin
+                w_info["unit_combo"] = unit_combo
+
+            grid.addLayout(cell_layout, row_cursor, col_slot + 1)
+            self._extra_condition_widgets.append((fspec, w_info))
+            col_slot += 2
+
         layout.addWidget(form_box)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -469,117 +650,165 @@ class ExperimentImportDialog(QDialog):
 
         self._guess_defaults()
 
+    def _current_preset(self) -> dict[str, Any]:
+        kind = self.kind_combo.currentData()
+        for p in self._presets:
+            if p.get("id") == kind:
+                return p
+        return self._presets[0]
+
     def _guess_defaults(self) -> None:
+        lower_headers = [h.lower() for h in self._headers]
         lower_map = {h.lower(): h for h in self._headers}
-        if any("time" in h.lower() or "relax" in h.lower() for h in self._headers):
-            self.kind_combo.setCurrentIndex(1)
-        else:
-            self.kind_combo.setCurrentIndex(0)
+
+        best_idx = 0
+        best_score = -1
+        for idx, preset in enumerate(self._presets):
+            score = 0
+            pid = str(preset.get("id", ""))
+            if pid == "relax" and any("time" in h or "relax" in h for h in lower_headers):
+                score += 5
+            elif pid == "dma" and any("freq" in h or "storage" in h for h in lower_headers):
+                score += 5
+            elif pid == "shear" and any("shear" in h or "gamma" in h or "tau" in h for h in lower_headers):
+                score += 5
+            for ch_meta in preset.get("channels", ()):
+                for hint in ch_meta.get("column_hints", ()):
+                    if str(hint).lower() in lower_map:
+                        score += 3
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+        self.kind_combo.setCurrentIndex(best_idx)
         self._on_kind_changed()
 
-        for cand in ("frequency_hz", "freq_hz", "frequency", "time_s", "time"):
+        for cand in (
+            "frequency_hz", "freq_hz", "frequency", "time_s", "time_ms", "time",
+            "strain", "axial_strain", "shear_strain", "gamma", "x",
+        ):
             if cand in lower_map:
                 self.ind_col_combo.setCurrentText(lower_map[cand])
                 break
-        for cand in ("storage_mpa", "e_storage", "storage", "relaxation_modulus_mpa", "e_relax_mpa", "e_relax"):
-            if cand in lower_map:
-                self.val1_col_combo.setCurrentText(lower_map[cand])
-                break
-        for cand in ("loss_mpa", "e_loss", "loss"):
-            if cand in lower_map:
-                self.val2_col_combo.setCurrentText(lower_map[cand])
-                break
+
+        preset = self._current_preset()
+        ch_defs = list(preset.get("channels", ()))
+        if ch_defs:
+            matched1 = False
+            for cand in ch_defs[0].get("column_hints", ()):
+                if str(cand).lower() in lower_map:
+                    self.val1_col_combo.setCurrentText(lower_map[str(cand).lower()])
+                    matched1 = True
+                    break
+            if not matched1 and len(self._headers) >= 2:
+                self.val1_col_combo.setCurrentIndex(1)
+        if len(ch_defs) >= 2:
+            for cand in ch_defs[1].get("column_hints", ()):
+                if str(cand).lower() in lower_map:
+                    self.val2_col_combo.setCurrentText(lower_map[str(cand).lower()])
+                    break
 
     def _on_kind_changed(self) -> None:
-        kind = self.kind_combo.currentData()
+        preset = self._current_preset()
         self.ind_unit_combo.clear()
-        if kind == "dma":
-            self.ind_unit_combo.addItem("Hz (주파수)", ("Hz", "frequency"))
-            self.ind_unit_combo.addItem("rad/s (각주파수)", ("rad/s", "angular_frequency"))
-            self.val1_label.setText("저장탄성계수 열")
-            self.val2_label.setText("손실탄성계수 열")
+        for entry in preset.get("independent_units", ()):
+            u_str, qkind = str(entry[0]), str(entry[1])
+            lbl = str(entry[2]) if len(entry) >= 3 else (f"{u_str} ({qkind})" if u_str else qkind)
+            self.ind_unit_combo.addItem(lbl, (u_str, qkind))
+
+        prev_dep = self.dep_unit_combo.currentData()
+        self.dep_unit_combo.clear()
+        for u in preset.get("dependent_units", ("MPa", "Pa", "kPa", "GPa")):
+            u_str = str(u)
+            self.dep_unit_combo.addItem(u_str if u_str else "-", u_str)
+        if prev_dep is not None:
+            idx = self.dep_unit_combo.findData(prev_dep)
+            if idx >= 0:
+                self.dep_unit_combo.setCurrentIndex(idx)
+
+        ch_defs = list(preset.get("channels", ()))
+        if ch_defs:
+            self.val1_label.setText(str(ch_defs[0].get("label") or _ko_observable(str(ch_defs[0]["observable_id"]))))
+        if len(ch_defs) >= 2:
+            self.val2_label.setText(str(ch_defs[1].get("label") or _ko_observable(str(ch_defs[1]["observable_id"]))))
             self.val2_col_combo.setEnabled(True)
         else:
-            self.ind_unit_combo.addItem("s (초)", ("s", "time"))
-            self.ind_unit_combo.addItem("ms (밀리초)", ("ms", "time"))
-            self.val1_label.setText("완화탄성계수 열")
             self.val2_label.setText("(단일 채널)")
             self.val2_col_combo.setCurrentIndex(0)
             self.val2_col_combo.setEnabled(False)
 
     def build_import_kwargs(self) -> dict[str, Any]:
-        kind = self.kind_combo.currentData()
+        preset = self._current_preset()
         split = str(self.split_combo.currentData())
         ind_col = self.ind_col_combo.currentText()
         ind_unit, ind_qkind = self.ind_unit_combo.currentData()
         dep_unit = str(self.dep_unit_combo.currentData())
-        temp_val = float(self.temp_spin.value())
-        temp_unit = str(self.temp_unit_combo.currentData())
-        temp_k = temp_val if temp_unit == "K" else temp_val + 273.15
 
         channels: list[ExperimentChannelSpec] = []
         unit_specs: dict[str, QuantityUnitSpec] = {ind_col: QuantityUnitSpec(ind_unit, ind_qkind)}
 
-        if kind == "dma":
-            col1 = self.val1_col_combo.currentText()
-            obs1 = ObservableSpec(
-                id="E_storage",
-                quantity_kind="storage_modulus",
-                unit=dep_unit,
-                measure="viscoelastic",
-                component_order=("E_storage",),
-            )
-            channels.append(
-                ExperimentChannelSpec(
-                    observable_id="E_storage",
-                    observable=obs1,
-                    column_name=col1,
-                    source_unit=dep_unit,
-                    independent_column=ind_col,
-                    independent_unit=ind_unit,
-                )
-            )
-            unit_specs[col1] = QuantityUnitSpec(dep_unit, "storage_modulus")
+        ch_defs = list(preset.get("channels", ()))
+        selected_cols = [self.val1_col_combo.currentText()]
+        if len(ch_defs) >= 2:
             col2 = str(self.val2_col_combo.currentText())
-            if col2 and col2 != "(사용 안 함)":
-                obs2 = ObservableSpec(
-                    id="E_loss",
-                    quantity_kind="loss_modulus",
-                    unit=dep_unit,
-                    measure="viscoelastic",
-                    component_order=("E_loss",),
-                )
-                channels.append(
-                    ExperimentChannelSpec(
-                        observable_id="E_loss",
-                        observable=obs2,
-                        column_name=col2,
-                        source_unit=dep_unit,
-                        independent_column=ind_col,
-                        independent_unit=ind_unit,
-                    )
-                )
-                unit_specs[col2] = QuantityUnitSpec(dep_unit, "loss_modulus")
-        else:
-            col1 = self.val1_col_combo.currentText()
-            obs_rel = ObservableSpec(
-                id="E_relax",
-                quantity_kind="relaxation_modulus",
-                unit=dep_unit,
-                measure="viscoelastic",
-                component_order=("E_relax",),
-            )
+            selected_cols.append(col2 if col2 and col2 != "(사용 안 함)" else "")
+
+        for idx, ch_meta in enumerate(ch_defs):
+            if idx >= len(selected_cols) or not selected_cols[idx]:
+                continue
+            col_name = selected_cols[idx]
+            obs_id = str(ch_meta["observable_id"])
+            qkind = str(ch_meta.get("quantity_kind", "stress"))
+            measure = str(ch_meta.get("measure", "cauchy"))
+            ch_unit = str(ch_meta["fixed_unit"]) if "fixed_unit" in ch_meta else dep_unit
+            shear_conv = ch_meta.get("shear_convention")
+            obs_kwargs: dict[str, Any] = {
+                "id": obs_id,
+                "quantity_kind": qkind,
+                "unit": ch_unit,
+                "measure": measure,
+                "component_order": (obs_id,),
+            }
+            if shear_conv is not None:
+                obs_kwargs["shear_convention"] = str(shear_conv)
+            obs_spec = ObservableSpec(**obs_kwargs)
             channels.append(
                 ExperimentChannelSpec(
-                    observable_id="E_relax",
-                    observable=obs_rel,
-                    column_name=col1,
-                    source_unit=dep_unit,
+                    observable_id=obs_id,
+                    observable=obs_spec,
+                    column_name=col_name,
+                    source_unit=ch_unit,
                     independent_column=ind_col,
                     independent_unit=ind_unit,
                 )
             )
-            unit_specs[col1] = QuantityUnitSpec(dep_unit, "relaxation_modulus")
+            unit_specs[col_name] = QuantityUnitSpec(ch_unit, qkind)
+
+        conditions: dict[str, Any] = {}
+        if self._has_temp_field and (self._temp_required or self.temp_enable_check.isChecked()):
+            temp_val = float(self.temp_spin.value())
+            temp_unit = str(self.temp_unit_combo.currentData())
+            conditions["temperature_K"] = temp_val if temp_unit == "K" else temp_val + 273.15
+
+        for fspec, w_info in self._extra_condition_widgets:
+            fid = str(fspec["id"])
+            fkind = w_info["kind"]
+            if fkind == "enum":
+                val = str(w_info["combo"].currentData() or "").strip()
+                if val:
+                    conditions[fid] = val
+            elif fkind == "array":
+                col_sel = str(w_info["col_combo"].currentData() or "").strip()
+                if col_sel:
+                    conditions[f"{fid}_column"] = col_sel
+                    conditions[f"{fid}_unit"] = str(w_info["unit_combo"].currentData() or "")
+            else:
+                chk = w_info.get("check")
+                if chk is None or chk.isChecked():
+                    conditions[fid] = {
+                        "value": float(w_info["spin"].value()),
+                        "unit": str(w_info["unit_combo"].currentData() or ""),
+                    }
 
         limit_text = self.acceptance_limit_edit.text().strip()
         try:
@@ -591,9 +820,12 @@ class ExperimentImportDialog(QDialog):
                 "INVALID_CONFIGURATION", "import_csv",
                 {"reason": "허용 오차 한계는 0 이상의 유한한 수이거나 빈칸이어야 합니다."},
             ) from exc
-        sample_policy = self.weight_policy_combo.currentData() or (
-            "trapezoidal" if ind_qkind == "time" else "log10_trapezoidal"
-        )
+        default_policy = str(preset.get("default_weight_policy") or "")
+        if not default_policy:
+            default_policy = "trapezoidal" if ind_qkind in ("time", "strain", "shear_strain") else "log10_trapezoidal"
+        if preset.get("id") == "relax" or ind_qkind == "time":
+            default_policy = "trapezoidal"
+        sample_policy = self.weight_policy_combo.currentData() or default_policy
 
         return {
             "source": self.csv_path,
@@ -602,13 +834,238 @@ class ExperimentImportDialog(QDialog):
             "column_mapping": {"independent_quantity_kind": ind_qkind},
             "unit_specs": unit_specs,
             "sequence": (),
-            "conditions": {"temperature_K": temp_k},
+            "conditions": conditions,
             "split": split,
             "replicate_group": self.rep_group_edit.text().strip(),
             "scale": float(self.scale_spin.value()),
             "sample_weights_policy": sample_policy,
             "acceptance_limit": limit,
         }
+
+
+class NewStudyDialog(QDialog):
+    """Registry-driven study creation dialog listing all registered and entry-point material models."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        registry: AdapterRegistry | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("새 재료 보정 연구")
+        self.setMinimumWidth(460)
+        self._registry = registry or default_registry()
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+
+        self.name_edit = QLineEdit("새 재료 보정 연구")
+        self.model_combo = _configure_combo(QComboBox())
+        for desc in self._registry.list_models():
+            self.model_combo.addItem(f"{desc.name} ({desc.model_id})", desc.model_id)
+
+        form.addRow("연구 이름", self.name_edit)
+        form.addRow("재료 모델", self.model_combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("다음 (저장 위치 선택)")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_study_spec(self) -> tuple[str, str]:
+        return self.name_edit.text().strip(), str(self.model_combo.currentData())
+
+
+class PrepMaterialApplyDialog(QDialog):
+    """Preview unified diff and atomically commit calibrated material card to an open CAELab Prep session (D18)."""
+
+    def __init__(
+        self,
+        service: CalibrationStudyService,
+        evaluation_id: str,
+        parent: QWidget | None = None,
+        *,
+        connection: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.evaluation_id = evaluation_id
+        self._injected_connection = connection
+        self.prepared_plan: ApplyPlan | None = None
+        self.apply_receipt: ApplyReceipt | None = None
+        self._current_handle: dict[str, Any] | None = None
+
+        self.setWindowTitle("열린 전처리 문서에 물성 적용")
+        self.resize(760, 560)
+
+        layout = QVBoxLayout(self)
+        conn_group = QGroupBox("CAELab Prep 실시간 연결 · 대상 물성 카드")
+        conn_form = QGridLayout(conn_group)
+
+        self.descriptor_edit = QLineEdit(os.environ.get("CAELAB_PREP_LIVE_DESCRIPTOR", ""))
+        self.descriptor_edit.setPlaceholderText("열린 CAELab Prep 세션 연결 파일(.json)")
+        self.btn_browse = QPushButton("연결 파일 선택…")
+        self.btn_browse.clicked.connect(self._on_browse_descriptor)
+        self.btn_load_cards = QPushButton("물성 카드 불러오기")
+        self.btn_load_cards.clicked.connect(self.load_material_cards)
+
+        if self._injected_connection is not None and not isinstance(self._injected_connection, (str, Path)):
+            self.descriptor_edit.setText("(연결된 실시간 세션)")
+            self.descriptor_edit.setReadOnly(True)
+            self.btn_browse.setEnabled(False)
+
+        self.card_combo = _configure_combo(QComboBox())
+        self.card_combo.currentIndexChanged.connect(self._clear_prepared_plan)
+
+        conn_form.addWidget(QLabel("세션 연결"), 0, 0)
+        conn_form.addWidget(self.descriptor_edit, 0, 1)
+        conn_form.addWidget(self.btn_browse, 0, 2)
+        conn_form.addWidget(self.btn_load_cards, 0, 3)
+
+        conn_form.addWidget(QLabel("대상 물성 카드"), 1, 0)
+        conn_form.addWidget(self.card_combo, 1, 1, 1, 3)
+        layout.addWidget(conn_group)
+
+        preview_group = QGroupBox("단위 변환 · 카드 변경 미리보기 (Unified Diff)")
+        preview_layout = QVBoxLayout(preview_group)
+        self.unit_summary_label = QLabel("먼저 물성 카드를 불러온 뒤 '변경 미리보기 생성'을 누르세요.")
+        self.unit_summary_label.setWordWrap(True)
+        preview_layout.addWidget(self.unit_summary_label)
+
+        self.preview_edit = QPlainTextEdit()
+        self.preview_edit.setReadOnly(True)
+        self.preview_edit.setPlaceholderText("카드 변경 내역 미리보기가 여기에 표시됩니다.")
+        preview_layout.addWidget(self.preview_edit, 1)
+        layout.addWidget(preview_group, 1)
+
+        btn_row = QHBoxLayout()
+        self.btn_prepare = QPushButton("변경 미리보기 생성")
+        self.btn_prepare.clicked.connect(self.prepare_preview)
+        self.btn_commit = QPushButton("문서에 원자 적용")
+        self.btn_commit.setObjectName("primary")
+        self.btn_commit.setEnabled(False)
+        self.btn_commit.clicked.connect(self.commit_prepared)
+        self.btn_close = QPushButton("닫기")
+        self.btn_close.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.btn_prepare)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_commit)
+        btn_row.addWidget(self.btn_close)
+        layout.addLayout(btn_row)
+
+        if self._injected_connection is not None or self.descriptor_edit.text().strip():
+            try:
+                self.load_material_cards()
+            except Exception:
+                pass
+
+    def _resolve_connection(self) -> Any:
+        if self._injected_connection is not None:
+            return self._injected_connection
+        text = self.descriptor_edit.text().strip()
+        if not text:
+            raise MaterialStudyError("INVALID_CONFIGURATION", "prep_live", {"reason": "세션 연결 파일을 선택하세요."})
+        return Path(text)
+
+    def _on_browse_descriptor(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "CAELab Prep 실시간 연결 파일 선택", self.descriptor_edit.text(), "JSON 파일 (*.json);;모든 파일 (*)"
+        )
+        if chosen:
+            self.descriptor_edit.setText(chosen)
+            self.load_material_cards()
+
+    def _clear_prepared_plan(self) -> None:
+        self.prepared_plan = None
+        self.btn_commit.setEnabled(False)
+
+    def load_material_cards(self) -> bool:
+        try:
+            conn = self._resolve_connection()
+            client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
+            handle, cards = client.list_material_cards()
+        except Exception as exc:
+            QMessageBox.warning(self, "전처리 세션 연결 실패", _human_error(exc))
+            return False
+
+        self._current_handle = handle
+        self.card_combo.blockSignals(True)
+        self.card_combo.clear()
+        for item in cards:
+            kw = str(item.get("keyword") or "")
+            lbl = str(item.get("label") or kw)
+            display = lbl if kw in lbl else f"{lbl} ({kw})"
+            self.card_combo.addItem(display, dict(item["ref"]))
+        self.card_combo.blockSignals(False)
+        self._clear_prepared_plan()
+
+        if not cards:
+            self.unit_summary_label.setText("열린 전처리 문서에서 적용 가능한 물성 카드(/MAT/...)를 찾지 못했습니다.")
+            self.btn_prepare.setEnabled(False)
+            return False
+
+        self.btn_prepare.setEnabled(True)
+        self.unit_summary_label.setText(
+            f"물성 카드 {len(cards)}개를 확인했습니다. 대상을 선택하고 '변경 미리보기 생성'을 누르세요."
+        )
+        return True
+
+    def prepare_preview(self) -> bool:
+        ref = self.card_combo.currentData()
+        if not isinstance(ref, Mapping):
+            QMessageBox.warning(self, "대상 카드 선택 필요", "적용할 전처리 물성 카드를 먼저 선택하세요.")
+            return False
+        try:
+            conn = self._resolve_connection()
+            target_payload: dict[str, Any] = {"target": dict(ref)}
+            if self._current_handle is not None:
+                target_payload["handle"] = dict(self._current_handle)
+            plan = self.service.prepare_apply(
+                self.evaluation_id,
+                target_payload,
+                expected_revision=self.service.snapshot().document_revision,
+                connection=conn,
+            )
+        except Exception as exc:
+            self._clear_prepared_plan()
+            QMessageBox.warning(self, "적용 미리보기 실패", _human_error(exc))
+            return False
+
+        self.prepared_plan = plan
+        diffs = [str(ch.get("diff") or "") for ch in plan.changes_preview]
+        diff_text = "\n".join(d for d in diffs if d).strip()
+        self.preview_edit.setPlainText(diff_text if diff_text else "(기존 카드 값과 동일합니다 — 변경 사항 없음)")
+        units_txt = ", ".join(f"{k}: {v}" for k, v in plan.work_units.items())
+        self.unit_summary_label.setText(
+            f"프로파일: {plan.profile_id} (v{plan.profile_revision})"
+            + (f" · 작업 문서 단위: {units_txt}" if units_txt else "")
+        )
+        self.btn_commit.setEnabled(plan.supported)
+        return True
+
+    def commit_prepared(self) -> bool:
+        if self.prepared_plan is None:
+            return False
+        try:
+            conn = self._resolve_connection()
+            receipt = self.service.commit_apply(
+                self.prepared_plan,
+                expected_revision=self.service.snapshot().document_revision,
+                connection=conn,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "전처리 문서 적용 실패", _human_error(exc))
+            return False
+
+        self.apply_receipt = receipt
+        self.accept()
+        return True
 
 
 class MaterialStudyWindow(QMainWindow):
@@ -2345,12 +2802,24 @@ class MaterialStudyWindow(QMainWindow):
         descriptor = self.service._descriptor()
         adapter = self.service._adapter_or_none()
         cap = adapter.capabilities(descriptor, None) if adapter else None
-        models = {"B-VIS-TRS-1": "B-VIS-TRS-1 (점탄성 2항 Prony + WLF)"}
+        models = {
+            "B-VIS-TRS-1": "B-VIS-TRS-1 (점탄성 2항 Prony + WLF)",
+            "A-ELA-ISO-1": "A-ELA-ISO-1 (등방성 선형탄성 /MAT/LAW1 · *ELASTIC)",
+        }
+        report_ok = bool(
+            cap
+            and (
+                cap.supports_report_export
+                if cap.supports_report_export is not None
+                else cap.supports_export
+            )
+        )
         rows = {
             "연구 폴더명": Path(snap.path).name,
             "재료 모델": models.get(descriptor.model_id, descriptor.model_id),
             "계산 엔진": f"{cap.adapter.id} v{cap.adapter.version}" if cap else "미등록",
-            "솔버 카드 내보내기": "지원" if cap and cap.supports_export else "미지원",
+            "보고서 내보내기": "지원" if report_ok else "미지원",
+            "솔버 카드 내보내기": "지원" if cap and cap.supports_native_card else "미지원",
             "열린 문서 적용": "지원" if cap and cap.supports_apply else "미지원",
         }
         for label, value in rows.items():

@@ -45,9 +45,12 @@ __all__ = [
     "EvaluationPlan",
     "ExportReceipt",
     "MaterialAdapter",
+    "MaterialApplyPayload",
     "MaterialEvaluationRequest",
     "MaterialExportPlan",
     "MaterialStudyError",
+    "NativeRunContext",
+    "NativeRunRunner",
     "ReconcileReport",
     "RecoveryReceipt",
     "RecoveryReport",
@@ -659,6 +662,60 @@ class ExportReceipt:
 
 
 @dataclass(frozen=True)
+class MaterialApplyPayload:
+    """Adapter-emitted payload for Prep Live IPC prepare_apply (D18/D19 seam)."""
+
+    profile_id: str
+    profile_revision: int
+    parameters: Mapping[str, Mapping[str, Any]]
+    curves: tuple[Mapping[str, Any], ...] = ()
+    axes: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        _require_schema_version_v1(self.schema_version)
+        _require_nonempty_str(self.profile_id, "MaterialApplyPayload.profile_id")
+        rev = _require_int(self.profile_revision, "MaterialApplyPayload.profile_revision", minimum=1)
+        object.__setattr__(self, "profile_revision", rev)
+        object.__setattr__(
+            self, "parameters", _freeze_mapping(self.parameters, context="MaterialApplyPayload.parameters")
+        )
+        if isinstance(self.curves, (str, bytes, Mapping)) or not isinstance(self.curves, Sequence):
+            raise ValueError("MaterialApplyPayload.curves must be a sequence")
+        object.__setattr__(
+            self,
+            "curves",
+            tuple(_freeze_mapping(c, context=f"MaterialApplyPayload.curves[{i}]") for i, c in enumerate(self.curves)),
+        )
+        object.__setattr__(self, "axes", _freeze_mapping(self.axes, context="MaterialApplyPayload.axes"))
+
+
+@dataclass(frozen=True)
+class NativeRunContext:
+    """Pure execution context passed to NativeRunRunner for solver-in-the-loop adapters (D13/D15 seam)."""
+
+    study_id: str
+    evaluation_id: str
+    request_id: str
+    data_root: Path
+    run_store_root: Path
+    cancel_event: threading.Event | None = None
+
+
+@runtime_checkable
+class NativeRunRunner(Protocol):
+    """Host-owned JobManager/RunStore execution seam for EvaluationPlan(kind='native_run')."""
+
+    def __call__(
+        self,
+        plan: EvaluationPlan,
+        request: MaterialEvaluationRequest,
+        *,
+        context: NativeRunContext,
+    ) -> Mapping[str, Any]: ...
+
+
+@dataclass(frozen=True)
 class ApplyPlan:
     """Prepared atomic apply plan for an open Prep document (C7/C10)."""
 
@@ -669,6 +726,18 @@ class ApplyPlan:
     reason_codes: tuple[str, ...] = ()
     changes_preview: tuple[Mapping[str, Any], ...] = ()
     expires_at: str | None = None
+    profile_id: str = ""
+    profile_revision: int = 1
+    handle: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    baseline_hashes: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    candidate_hashes: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    evaluation_digest: str | None = None
+    provenance: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    parameters: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    curves: tuple[Mapping[str, Any], ...] = ()
+    axes: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    work_units: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    connection: Any = field(default=None, repr=False, compare=False)
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -686,6 +755,24 @@ class ApplyPlan:
             tuple(_freeze_mapping(c, context=f"ApplyPlan.changes_preview[{i}]") for i, c in enumerate(self.changes_preview)),
         )
         _require_optional_nonempty_str(self.expires_at, "ApplyPlan.expires_at")
+        if not isinstance(self.profile_id, str):
+            raise ValueError("ApplyPlan.profile_id must be a str")
+        object.__setattr__(
+            self, "profile_revision", _require_int(self.profile_revision, "ApplyPlan.profile_revision", minimum=1)
+        )
+        for map_attr in ("handle", "baseline_hashes", "candidate_hashes", "provenance", "parameters", "axes", "work_units"):
+            object.__setattr__(
+                self, map_attr, _freeze_mapping(getattr(self, map_attr), context=f"ApplyPlan.{map_attr}")
+            )
+        if self.evaluation_digest is not None:
+            _require_sha256(self.evaluation_digest, "ApplyPlan.evaluation_digest")
+        if isinstance(self.curves, (str, bytes, Mapping)) or not isinstance(self.curves, Sequence):
+            raise ValueError("ApplyPlan.curves must be a sequence")
+        object.__setattr__(
+            self,
+            "curves",
+            tuple(_freeze_mapping(c, context=f"ApplyPlan.curves[{i}]") for i, c in enumerate(self.curves)),
+        )
 
 
 @dataclass(frozen=True)
@@ -697,6 +784,10 @@ class ApplyReceipt:
     status: str
     reason_codes: tuple[str, ...] = ()
     applied_hashes: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    handle_after: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    command_id: str | None = None
+    evaluation_digest: str | None = None
+    provenance: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -707,6 +798,15 @@ class ApplyReceipt:
         object.__setattr__(self, "reason_codes", _require_str_tuple(self.reason_codes, "ApplyReceipt.reason_codes"))
         object.__setattr__(
             self, "applied_hashes", _freeze_mapping(self.applied_hashes, context="ApplyReceipt.applied_hashes")
+        )
+        object.__setattr__(
+            self, "handle_after", _freeze_mapping(self.handle_after, context="ApplyReceipt.handle_after")
+        )
+        _require_optional_nonempty_str(self.command_id, "ApplyReceipt.command_id")
+        if self.evaluation_digest is not None:
+            _require_sha256(self.evaluation_digest, "ApplyReceipt.evaluation_digest")
+        object.__setattr__(
+            self, "provenance", _freeze_mapping(self.provenance, context="ApplyReceipt.provenance")
         )
 
 
@@ -851,19 +951,46 @@ class AdapterRegistry:
                 for (model_id, version), adapter in sorted(self._adapters.items())
             )
 
+    def discover_entry_points(
+        self,
+        group: str = "caelab.material_adapters",
+        *,
+        replace: bool = False,
+    ) -> tuple[str, ...]:
+        """Discover and register 3rd-party / extension MaterialAdapter plugins via importlib.metadata."""
+        import importlib.metadata
+
+        loaded: list[str] = []
+        for ep in importlib.metadata.entry_points(group=group):
+            target = ep.load()
+            plugin = target() if callable(target) and not isinstance(target, MaterialAdapter) else target
+            if not isinstance(plugin, MaterialAdapter):
+                raise ValueError(f"Entry point {ep.name!r} in group {group!r} did not yield a MaterialAdapter")
+            desc = plugin.descriptor()
+            ident = plugin.identity
+            with self._lock:
+                if (desc.model_id, ident.version) in self._adapters and not replace:
+                    continue
+                self.register(plugin, default=desc.model_id not in self._defaults, replace=replace)
+            loaded.append(f"{desc.model_id}:{ident.version}")
+        return tuple(loaded)
+
 
 _DEFAULT_REGISTRY_LOCK = threading.Lock()
 _DEFAULT_REGISTRY: AdapterRegistry | None = None
 
 
 def default_registry() -> AdapterRegistry:
-    """Return the process-wide default AdapterRegistry with built-in adapters registered."""
+    """Return the process-wide default AdapterRegistry with built-in and entry-point adapters registered."""
     global _DEFAULT_REGISTRY
     with _DEFAULT_REGISTRY_LOCK:
         if _DEFAULT_REGISTRY is None:
             reg = AdapterRegistry()
+            from caelab.materials.adapters.linear_elastic import LinearElasticAdapter
             from caelab.materials.adapters.prony_trs import PronyTRSAdapter
 
             reg.register(PronyTRSAdapter(), default=True)
+            reg.register(LinearElasticAdapter(), default=True)
+            reg.discover_entry_points()
             _DEFAULT_REGISTRY = reg
         return _DEFAULT_REGISTRY
