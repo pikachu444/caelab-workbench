@@ -761,6 +761,28 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
         assert row_map["보고서 내보내기"] == "지원"
         assert row_map["솔버 카드 내보내기"] == "지원"
         assert row_map["열린 문서 적용"] == "지원"
+        assert win.btn_apply_prep.isEnabled() is True
+        assert win.btn_export.text() == "물성 카드 · 보고서 내보내기…"
+
+        # Triggering act_apply_prep opens PrepMaterialApplyDialog cleanly
+        opened_apply_dialogs: list[PrepMaterialApplyDialog] = []
+        monkeypatch.setattr(
+            QDialog,
+            "exec",
+            lambda dialog: (opened_apply_dialogs.append(dialog) or QDialog.DialogCode.Rejected)
+            if isinstance(dialog, PrepMaterialApplyDialog)
+            else QDialog.DialogCode.Rejected,
+        )
+        win.act_apply_prep.trigger()
+        assert len(opened_apply_dialogs) == 1
+
+        # Prony TRS window disables direct Prep apply
+        prony_win = MaterialStudyWindow()
+        try:
+            assert prony_win.btn_apply_prep.isEnabled() is False
+            assert prony_win.btn_export.text() == "보고서 내보내기…"
+        finally:
+            prony_win.close()
 
         srv = _LoopbackPrepServer(tmp_path)
         try:

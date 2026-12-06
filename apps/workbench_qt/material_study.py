@@ -1168,6 +1168,7 @@ class MaterialStudyWindow(QMainWindow):
         study_menu.addSeparator()
         self.act_confirm_holdout = _add(study_menu, "보류 시험 최종 확인(Confirm Holdout)", self.on_confirm_holdout, None, "result", True)
         self.act_export = _add(study_menu, "보고서 내보내기…", self.on_export_report, None, "result")
+        self.act_apply_prep = _add(study_menu, "전처리 문서 적용…", self.on_apply_to_prep, None, "material")
 
         self.act_provenance = _add(tools_menu, "상세 출처 · 라이브러리 정보…", self.on_show_provenance)
         self.act_theme = _add(view_menu, theme_toggle_label(self._theme_mode), toggle_theme_mode)
@@ -1253,12 +1254,15 @@ class MaterialStudyWindow(QMainWindow):
         self.btn_confirm.clicked.connect(self.on_confirm_holdout)
         self.btn_export = QPushButton("보고서 내보내기…")
         self.btn_export.clicked.connect(self.on_export_report)
+        self.btn_apply_prep = QPushButton("전처리 문서 적용…")
+        self.btn_apply_prep.clicked.connect(self.on_apply_to_prep)
 
         for btn in (self.btn_import, self.btn_eval, self.btn_opt):
             ctrl_layout.addWidget(btn)
         ctrl_layout.addLayout(stop_row)
         ctrl_layout.addWidget(self.btn_confirm)
         ctrl_layout.addWidget(self.btn_export)
+        ctrl_layout.addWidget(self.btn_apply_prep)
         dock_layout.addWidget(ctrl_group)
 
         # C9 study hierarchy tree
@@ -1552,9 +1556,33 @@ class MaterialStudyWindow(QMainWindow):
         self.act_confirm_holdout.setEnabled(conf_ok)
         self.btn_confirm.setEnabled(conf_ok)
 
-        exp_ok = (not busy) and (not ro) and has_eval
+        desc = self.service._descriptor()
+        adapter = self.service._adapter_or_none()
+        cap = adapter.capabilities(desc, None) if adapter else None
+        supports_export = bool(
+            cap and (cap.supports_report_export or cap.supports_native_card or cap.supports_export)
+        )
+        supports_card = bool(cap and cap.supports_native_card)
+        supports_apply = bool(cap and cap.supports_apply)
+
+        export_label = "물성 카드 · 보고서 내보내기…" if supports_card else "보고서 내보내기…"
+        self.act_export.setText(export_label)
+        self.btn_export.setText(export_label)
+
+        exp_ok = (not busy) and (not ro) and has_eval and supports_export
         self.act_export.setEnabled(exp_ok)
         self.btn_export.setEnabled(exp_ok)
+
+        apply_ok = (not busy) and (not ro) and has_eval and supports_apply
+        self.act_apply_prep.setEnabled(apply_ok)
+        self.btn_apply_prep.setEnabled(apply_ok)
+        apply_tip = (
+            "보정된 물성 값을 열린 CAELab Prep 문서 카드에 미리보기 후 원자적으로 적용합니다."
+            if supports_apply
+            else "현재 재료 모델은 열린 전처리 문서 직접 적용을 지원하지 않습니다."
+        )
+        self.act_apply_prep.setToolTip(apply_tip)
+        self.btn_apply_prep.setToolTip(apply_tip)
 
         self.act_save.setEnabled((not busy) and (not ro))
         self.act_save_as.setEnabled(not busy)
@@ -1562,8 +1590,8 @@ class MaterialStudyWindow(QMainWindow):
         self.act_open.setEnabled(not busy)
         self.btn_apply_params.setEnabled(not busy and not ro)
         self.btn_apply_comparisons.setEnabled(not busy and not ro)
-        self.btn_wlf_provenance.setEnabled(not busy and not ro and self.service._descriptor().model_id == "B-VIS-TRS-1")
-        self.btn_wlf_provenance.setVisible(self.service._descriptor().model_id == "B-VIS-TRS-1")
+        self.btn_wlf_provenance.setEnabled(not busy and not ro and desc.model_id == "B-VIS-TRS-1")
+        self.btn_wlf_provenance.setVisible(desc.model_id == "B-VIS-TRS-1")
         self.param_table.setEnabled(not busy)
         self.comparison_table.setEnabled(not busy)
 
@@ -2457,12 +2485,22 @@ class MaterialStudyWindow(QMainWindow):
                 elif op_name == "보고서 내보내기":
                     self.status_bar.showMessage(f"보고서를 저장했습니다: {val.manifest_ref.path}")
                     if not self._close_after:
-                        QMessageBox.information(
-                            self,
-                            "보고서 내보내기 완료",
-                            "매개변수 · 정식화 · 평가 요약 보고서(JSON)를 저장했습니다.\n"
-                            "(현재 모델은 솔버 고유 카드 내보내기 및 Prep 문서 직접 적용을 지원하지 않습니다.)",
-                        )
+                        desc_now = self.service._descriptor()
+                        ad_now = self.service._adapter_or_none()
+                        cap_now = ad_now.capabilities(desc_now, None) if ad_now else None
+                        if cap_now and cap_now.supports_native_card:
+                            QMessageBox.information(
+                                self,
+                                "물성 카드 · 보고서 내보내기 완료",
+                                "보정된 솔버 물성 카드 및 출처 요약 파일을 저장했습니다.",
+                            )
+                        else:
+                            QMessageBox.information(
+                                self,
+                                "보고서 내보내기 완료",
+                                "매개변수 · 정식화 · 평가 요약 보고서(JSON)를 저장했습니다.\n"
+                                "(현재 모델은 솔버 고유 카드 내보내기 및 Prep 문서 직접 적용을 지원하지 않습니다.)",
+                            )
                 else:
                     self.status_bar.showMessage(f"{op_name} 완료")
             self._refresh_all()
@@ -2779,7 +2817,18 @@ class MaterialStudyWindow(QMainWindow):
     def on_export_report(self) -> None:
         if self._busy_op is not None or self._active_eval_artifact is None:
             return
-        dest, _ = QFileDialog.getSaveFileName(self, "보고서 내보내기", "material_report.json", "JSON 보고서 (*.json)")
+        desc = self.service._descriptor()
+        adapter = self.service._adapter_or_none()
+        cap = adapter.capabilities(desc, None) if adapter else None
+        if cap and cap.supports_native_card:
+            title_txt = "물성 카드 · 보고서 내보내기"
+            default_name = "material_card.rad"
+            flt = "Radioss 물성 카드 (*.rad);;CalculiX 물성 카드 (*.inp);;JSON 보고서 (*.json)"
+        else:
+            title_txt = "보고서 내보내기"
+            default_name = "material_report.json"
+            flt = "JSON 보고서 (*.json)"
+        dest, _ = QFileDialog.getSaveFileName(self, title_txt, default_name, flt)
         if not dest:
             return
         svc = self.service
@@ -2789,6 +2838,26 @@ class MaterialStudyWindow(QMainWindow):
             "보고서 내보내기",
             lambda _on_prog: svc.export(eval_id, dest, expected_revision=expected_rev),
         )
+
+    def on_apply_to_prep(self) -> None:
+        if self._busy_op is not None or self._active_eval_artifact is None:
+            return
+        desc = self.service._descriptor()
+        adapter = self.service._adapter_or_none()
+        cap = adapter.capabilities(desc, None) if adapter else None
+        if not (cap and cap.supports_apply):
+            QMessageBox.information(
+                self,
+                "열린 문서 적용 미지원",
+                "현재 재료 모델은 열린 CAELab Prep 문서 직접 적용을 지원하지 않습니다.",
+            )
+            return
+        dlg = PrepMaterialApplyDialog(self.service, self._active_eval_artifact.evaluation_id, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            cmd = dlg.apply_receipt.command_id if dlg.apply_receipt is not None else None
+            msg = f"열린 전처리 문서에 보정 물성을 적용했습니다. ({cmd})" if cmd else "열린 전처리 문서에 보정 물성을 적용했습니다."
+            self.status_bar.showMessage(msg, 5000)
+            self._refresh_all()
 
     def on_show_provenance(self) -> None:
         dlg = QDialog(self)
