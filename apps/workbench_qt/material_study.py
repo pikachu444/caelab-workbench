@@ -683,15 +683,26 @@ class ExperimentImportDialog(QDialog):
         self.kind_combo.setCurrentIndex(best_idx)
         self._on_kind_changed()
 
-        for cand in (
-            "frequency_hz", "freq_hz", "frequency", "time_s", "time_ms", "time",
-            "strain", "axial_strain", "shear_strain", "gamma", "x",
-        ):
+        preset = self._current_preset()
+        ind_units = list(preset.get("independent_units") or ())
+        ind_qkind = str(ind_units[0][1]).lower() if ind_units and len(ind_units[0]) >= 2 else ""
+        if ind_qkind == "strain":
+            ind_candidates = (
+                "strain", "axial_strain", "shear_strain", "gamma", "epsilon", "eps",
+            )
+        elif ind_qkind == "frequency":
+            ind_candidates = ("frequency_hz", "freq_hz", "frequency", "freq")
+        elif ind_qkind == "time":
+            ind_candidates = ("time_s", "time_ms", "time", "t")
+        else:
+            ind_candidates = (
+                "frequency_hz", "freq_hz", "frequency", "time_s", "time_ms", "time",
+                "strain", "axial_strain", "shear_strain", "gamma", "x",
+            )
+        for cand in ind_candidates:
             if cand in lower_map:
                 self.ind_col_combo.setCurrentText(lower_map[cand])
                 break
-
-        preset = self._current_preset()
         ch_defs = list(preset.get("channels", ()))
         if ch_defs:
             matched1 = False
@@ -2952,8 +2963,13 @@ def _project_study_reference(project_file: str, node_id: str) -> tuple[Path, str
                         "CORRUPT_MANIFEST", "project",
                         {"reason": "프로젝트 노드의 연구 식별자가 올바르지 않습니다."},
                     )
-                relative_path = validate_relative_artifact_path(ref["path"], root=project_path.parent)
-                return project_path.parent / relative_path, study_id
+                raw_ref_path = str(ref["path"])
+                if Path(raw_ref_path).is_absolute():
+                    resolved_study = Path(raw_ref_path).expanduser().resolve()
+                else:
+                    relative_path = validate_relative_artifact_path(raw_ref_path, root=project_path.parent)
+                    resolved_study = project_path.parent / relative_path
+                return resolved_study, study_id
     else:
         project = load_native_project(project_path)
         node = project.nodes.get(node_id)

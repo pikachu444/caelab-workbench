@@ -963,8 +963,12 @@ class AdapterRegistry:
         loaded: list[str] = []
         for ep in importlib.metadata.entry_points(group=group):
             target = ep.load()
-            plugin = target() if callable(target) and not isinstance(target, MaterialAdapter) else target
-            if not isinstance(plugin, MaterialAdapter):
+            plugin = (
+                target()
+                if (isinstance(target, type) or (callable(target) and not isinstance(target, MaterialAdapter)))
+                else target
+            )
+            if isinstance(plugin, type) or not isinstance(plugin, MaterialAdapter):
                 raise ValueError(f"Entry point {ep.name!r} in group {group!r} did not yield a MaterialAdapter")
             desc = plugin.descriptor()
             ident = plugin.identity

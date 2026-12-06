@@ -577,6 +577,15 @@ class LinearElasticAdapter:
                         dtype=np.float64,
                     )
                 elif ch.observable_id == "shear_stress":
+                    if obs.shear_convention not in {"engineering", "tensor"}:
+                        raise MaterialStudyError(
+                            "INVALID_CONFIGURATION",
+                            "linear_elastic.execute",
+                            {
+                                "reason": "UNSUPPORTED_SHEAR_CONVENTION",
+                                "shear_convention": obs.shear_convention,
+                            },
+                        )
                     factor = 2.0 * g_mpa if obs.shear_convention == "tensor" else g_mpa
                     tau_mpa = (factor * eps).reshape(n, 1)
                     y_out = np.asarray(
@@ -809,11 +818,13 @@ class LinearElasticAdapter:
     ) -> MaterialApplyPayload:
         params = dict(evaluation_artifact.get("physical_parameters", {}))
         units = dict(evaluation_artifact.get("parameter_units", {}))
-        _canonical_elastic_params(params, units)
+        canon = _canonical_elastic_params(params, units)
         prep_params: dict[str, dict[str, Any]] = {}
         for key, canonical in _ELASTIC_PARAMETER_UNITS.items():
-            raw_unit = str(units.get(key, canonical.unit)).replace("**", "^")
-            prep_params[key] = {"value": float(params[key]), "unit": raw_unit}
+            prep_params[key] = {
+                "value": float(canon[key]),
+                "unit": canonical.unit.replace("**", "^"),
+            }
         return MaterialApplyPayload(
             profile_id=self.LIVE_PROFILE_ID,
             profile_revision=self.LIVE_PROFILE_REVISION,

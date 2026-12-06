@@ -3247,10 +3247,15 @@ class CalibrationStudyService:
             art = self.evaluation(evaluation_id)
             eval_payload = art.to_dict()
             revision = self._manifest["revisions"].get(art.content_revision, {})
+            rev_exps = (
+                tuple(ExperimentSpec.from_dict(e) for e in revision.get("experiments", ()))
+                if "experiments" in revision
+                else exps
+            )
             eval_payload["parameter_units"] = {p["id"]: p["unit"] for p in revision.get("parameters", ())}
             eval_payload["sources"] = [
                 {"experiment_id": e.experiment_id, "split": e.split, "source_ref": e.source_ref.to_dict()}
-                for e in exps
+                for e in rev_exps
             ]
 
             dest_p = Path(destination).expanduser().resolve()
@@ -3398,7 +3403,21 @@ class CalibrationStudyService:
                 {"reason": "EVALUATION_NOT_COMPLETED", "evaluation_id": evaluation_id, "state": art.state},
             )
 
-        payload_obj = prepare_fn(art.to_dict(), target=target)
+        with self._state_lock:
+            revision = dict(self._manifest["revisions"].get(art.content_revision, {}))
+        rev_exps = (
+            tuple(ExperimentSpec.from_dict(e) for e in revision.get("experiments", ()))
+            if "experiments" in revision
+            else exps
+        )
+        eval_payload = art.to_dict()
+        eval_payload["parameter_units"] = {p["id"]: p["unit"] for p in revision.get("parameters", ())}
+        eval_payload["sources"] = [
+            {"experiment_id": e.experiment_id, "split": e.split, "source_ref": e.source_ref.to_dict()}
+            for e in rev_exps
+        ]
+
+        payload_obj = prepare_fn(eval_payload, target=target)
         if not isinstance(payload_obj, MaterialApplyPayload):
             raise MaterialStudyError(
                 "CORRUPT_ARTIFACT",
@@ -3465,7 +3484,7 @@ class CalibrationStudyService:
             else canonical_sha256(_to_plain_json(art.physical_parameters), exclude_keys=())
         )
         holdout_status = str(art.assessment.assessment.get("holdout_status", "not_assessed"))
-        source_fingerprint = canonical_sha256([e.source_ref.sha256 for e in exps], exclude_keys=())
+        source_fingerprint = canonical_sha256([e.source_ref.sha256 for e in rev_exps], exclude_keys=())
         evaluation_digest = ev_ref.sha256
 
         provenance = {

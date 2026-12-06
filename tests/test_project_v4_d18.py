@@ -798,3 +798,216 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
             srv.close()
     finally:
         win.close()
+
+
+def test_w1_codex_qa_regressions(tmp_path: Path, monkeypatch):
+    from apps.workbench_qt.material_study import _project_study_reference
+    from caelab.artifact_refs import canonical_sha256
+    from caelab.materials.adapters.linear_elastic import LinearElasticAdapter
+    from caelab.materials.contracts import ObservableSpec
+
+    _qt_app()
+
+    # 1. Prep Apply converts non-canonical revision units (GPa, kg/m**3 -> MPa, Mg/mm^3)
+    # 2. Provenance source_fingerprint hashes ONLY evaluation revision experiments, not later CSVs
+    csv_a = tmp_path / "exp_a.csv"
+    csv_b = tmp_path / "exp_b.csv"
+    _write_uniaxial_csv(csv_a, E=210_000.0, nu=0.30)
+    _write_uniaxial_csv(csv_b, E=205_000.0, nu=0.31)
+    srv = _LoopbackPrepServer(tmp_path)
+    try:
+        study_path = tmp_path / "unit_prov.caemat.json"
+        gpa_params = [
+            ParameterSpec(id="E", name="E", unit="GPa", lower=0.001, upper=1000.0, default=210.0, transform="log", role="free"),
+            ParameterSpec(id="nu", name="nu", unit="", lower=0.001, upper=0.495, default=0.30, transform="linear", role="free"),
+            ParameterSpec(id="rho", name="rho", unit="kg/m**3", lower=100.0, upper=25000.0, default=7850.0, transform="log", role="fixed"),
+        ]
+        with CalibrationStudyService.create(study_path, name="UnitProv", model="A-ELA-ISO-1", adapter="1.0.0") as svc:
+            svc.configure(
+                parameters=gpa_params,
+                comparisons=svc.comparisons(),
+                expected_revision=svc.snapshot().document_revision,
+            )
+            svc.import_experiment(
+                csv_a,
+                experiment_id="exp_a",
+                channels=[
+                    ExperimentChannelSpec(
+                        observable_id="axial_stress",
+                        observable=_obs_stress(),
+                        column_name="stress",
+                        source_unit="MPa",
+                        independent_column="strain",
+                        independent_unit="",
+                    )
+                ],
+                unit_specs={"strain": QuantityUnitSpec("", "strain"), "stress": QuantityUnitSpec("MPa", "stress")},
+                conditions={},
+                split="train",
+                replicate_group="g-a",
+                expected_revision=svc.snapshot().document_revision,
+            )
+            svc.configure(
+                parameters=svc.parameters(),
+                comparisons=[
+                    ComparisonSpec(
+                        id="cmp_a",
+                        experiment_id="exp_a",
+                        observable_id="axial_stress",
+                        split="train",
+                        scale=200.0,
+                        weight=1.0,
+                        required_for_fit=True,
+                        acceptance_limit=1e-2,
+                        sample_weights_policy="uniform",
+                    )
+                ],
+                expected_revision=svc.snapshot().document_revision,
+            )
+            eval_a = svc.evaluate(
+                {"E": 210.0, "nu": 0.30, "rho": 7850.0},
+                expected_revision=svc.snapshot().document_revision,
+            )
+            exp_a_sha = svc.experiments()[0].source_ref.sha256
+
+            # Import CSV B AFTER eval_a was produced
+            svc.import_experiment(
+                csv_b,
+                experiment_id="exp_b",
+                channels=[
+                    ExperimentChannelSpec(
+                        observable_id="axial_stress",
+                        observable=_obs_stress(),
+                        column_name="stress",
+                        source_unit="MPa",
+                        independent_column="strain",
+                        independent_unit="",
+                    )
+                ],
+                unit_specs={"strain": QuantityUnitSpec("", "strain"), "stress": QuantityUnitSpec("MPa", "stress")},
+                conditions={},
+                split="validation",
+                replicate_group="g-b",
+                expected_revision=svc.snapshot().document_revision,
+            )
+            assert len(svc.experiments()) == 2
+
+            prep_res = svc.prepare_apply(
+                eval_a.evaluation_id,
+                target={"object_id": 1, "kind": "MAT/LAW1", "native_scope": "/MAT/LAW1/1"},
+                connection=srv.descriptor_path,
+                expected_revision=svc.snapshot().document_revision,
+            )
+            assert prep_res.plan_id
+            sent = [p for m, p in srv.calls if m == "material.prepare_apply"][-1]
+            assert sent["parameters"]["E"]["unit"] == "MPa"
+            assert sent["parameters"]["E"]["value"] == pytest.approx(210_000.0)
+            assert sent["parameters"]["rho"]["unit"] == "Mg/mm^3"
+            assert sent["parameters"]["rho"]["value"] == pytest.approx(7.85e-9)
+            expected_fp = canonical_sha256([exp_a_sha], exclude_keys=())
+            assert sent["source_fingerprint"] == expected_fp
+    finally:
+        srv.close()
+
+    # 3. External absolute material_study path in project file reopens cleanly via _project_study_reference
+    proj_dir = tmp_path / "proj"
+    ext_dir = tmp_path / "external_studies"
+    proj_dir.mkdir()
+    ext_dir.mkdir()
+    ext_study = ext_dir / "steel.caemat.json"
+    with CalibrationStudyService.create(ext_study, name="ExtSteel", model="A-ELA-ISO-1", adapter="1.0.0") as ext_svc:
+        ext_id = ext_svc.study_id
+    proj_file = proj_dir / "workbench.caelab.json"
+    save_native_project(
+        NativeProject(
+            name="ExtProj",
+            nodes={
+                "study": ProgramNode(
+                    id="study",
+                    kind="research",
+                    program_id="caelab_material_study",
+                    files={"material_study": FileReference(path=str(ext_study.resolve()), study_id=ext_id)},
+                )
+            },
+            connections=[],
+        ),
+        proj_file,
+    )
+    resolved_path, resolved_sid = _project_study_reference(str(proj_file), "study")
+    assert resolved_path == ext_study.resolve()
+    assert resolved_sid == ext_id
+
+    # 4. Class-based entry point discovery instantiates MaterialAdapter class without TypeError
+    monkeypatch.setattr(
+        sys.modules["importlib.metadata"],
+        "entry_points",
+        lambda *, group: [EntryPoint(name="cls_ep", value="caelab.materials.adapters.linear_elastic:LinearElasticAdapter", group=group)],
+    )
+    reg = AdapterRegistry()
+    discovered = reg.discover_entry_points()
+    assert any(d.startswith("A-ELA-ISO-1:") for d in discovered)
+
+    # 5a. ExperimentImportDialog prefers strain over time_s on (time_s, strain, stress)
+    tsv_csv = tmp_path / "time_strain_stress.csv"
+    tsv_csv.write_text("time_s,strain,stress\n0,0,0\n1,0.001,210\n", encoding="utf-8")
+    imp_study = tmp_path / "imp.caemat.json"
+    with CalibrationStudyService.create(imp_study, name="ImpTest", model="A-ELA-ISO-1", adapter="1.0.0"):
+        pass
+    imp_win = MaterialStudyWindow(study_path=imp_study)
+    try:
+        imp_dlg = ExperimentImportDialog(tsv_csv, imp_win)
+        assert imp_dlg.ind_col_combo.currentText() == "strain"
+        imp_dlg.close()
+    finally:
+        imp_win.close()
+
+    # 5b. LinearElasticAdapter.execute rejects shear_convention='unknown' instead of silent engineering shear
+    sh_csv = tmp_path / "shear_unknown.csv"
+    sh_csv.write_text("strain,tau\n0.0,0.0\n0.001,1.0\n", encoding="utf-8")
+    with CalibrationStudyService.create(tmp_path / "sh_unk.caemat.json", name="ShearUnk", model="A-ELA-ISO-1", adapter="1.0.0") as sh_svc:
+        sh_svc.import_experiment(
+            sh_csv,
+            experiment_id="sh1",
+            channels=[
+                ExperimentChannelSpec(
+                    observable_id="shear_stress",
+                    observable=ObservableSpec(
+                        id="shear_stress",
+                        quantity_kind="stress",
+                        unit="MPa",
+                        measure="cauchy",
+                        component_order=("shear_stress",),
+                        shear_convention="unknown",
+                    ),
+                    column_name="tau",
+                    source_unit="MPa",
+                    independent_column="strain",
+                    independent_unit="",
+                )
+            ],
+            unit_specs={"strain": QuantityUnitSpec("", "strain"), "tau": QuantityUnitSpec("MPa", "stress")},
+            conditions={},
+            split="train",
+            replicate_group="g-sh",
+            expected_revision=sh_svc.snapshot().document_revision,
+        )
+        sh_svc.configure(
+            parameters=sh_svc.parameters(),
+            comparisons=[
+                ComparisonSpec(
+                    id="cmp_sh",
+                    experiment_id="sh1",
+                    observable_id="shear_stress",
+                    split="train",
+                    scale=100.0,
+                    weight=1.0,
+                    required_for_fit=True,
+                    acceptance_limit=1e-2,
+                    sample_weights_policy="uniform",
+                )
+            ],
+            expected_revision=sh_svc.snapshot().document_revision,
+        )
+        rec = sh_svc.evaluate({"E": 2600.0, "nu": 0.3, "rho": 7.85e-9}, expected_revision=sh_svc.snapshot().document_revision)
+        assert rec.state == "failed"
+        assert rec.observation.get("reason") == "INVALID_CONFIGURATION"
