@@ -947,17 +947,26 @@ def test_w1_codex_qa_regressions(tmp_path: Path, monkeypatch):
     discovered = reg.discover_entry_points()
     assert any(d.startswith("A-ELA-ISO-1:") for d in discovered)
 
-    # 5a. ExperimentImportDialog prefers strain over time_s on (time_s, strain, stress)
+    # 5a. ExperimentImportDialog prefers strain / shear_strain / gamma over time_s
     tsv_csv = tmp_path / "time_strain_stress.csv"
     tsv_csv.write_text("time_s,strain,stress\n0,0,0\n1,0.001,210\n", encoding="utf-8")
+    shear_csv1 = tmp_path / "time_shear_strain.csv"
+    shear_csv1.write_text("time_s,shear_strain,shear_stress\n0,0,0\n1,0.001,80\n", encoding="utf-8")
+    shear_csv2 = tmp_path / "time_gamma.csv"
+    shear_csv2.write_text("time_s,gamma,tau_xy\n0,0,0\n1,0.001,80\n", encoding="utf-8")
     imp_study = tmp_path / "imp.caemat.json"
     with CalibrationStudyService.create(imp_study, name="ImpTest", model="A-ELA-ISO-1", adapter="1.0.0"):
         pass
     imp_win = MaterialStudyWindow(study_path=imp_study)
     try:
-        imp_dlg = ExperimentImportDialog(tsv_csv, imp_win)
-        assert imp_dlg.ind_col_combo.currentText() == "strain"
-        imp_dlg.close()
+        for csv_file, expected_ind in (
+            (tsv_csv, "strain"),
+            (shear_csv1, "shear_strain"),
+            (shear_csv2, "gamma"),
+        ):
+            imp_dlg = ExperimentImportDialog(csv_file, imp_win)
+            assert imp_dlg.ind_col_combo.currentText() == expected_ind
+            imp_dlg.close()
     finally:
         imp_win.close()
 

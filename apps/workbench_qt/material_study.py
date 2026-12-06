@@ -686,7 +686,11 @@ class ExperimentImportDialog(QDialog):
         preset = self._current_preset()
         ind_units = list(preset.get("independent_units") or ())
         ind_qkind = str(ind_units[0][1]).lower() if ind_units and len(ind_units[0]) >= 2 else ""
-        if ind_qkind == "strain":
+        if ind_qkind == "shear_strain":
+            ind_candidates = (
+                "shear_strain", "gamma", "strain", "axial_strain", "epsilon", "eps",
+            )
+        elif "strain" in ind_qkind:
             ind_candidates = (
                 "strain", "axial_strain", "shear_strain", "gamma", "epsilon", "eps",
             )
