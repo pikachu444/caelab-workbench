@@ -810,6 +810,41 @@ def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
     assert len(batch_tools) == 2
     assert all(json.loads(m["content"])["status"] == "ok" for m in batch_tools)
 
+    # 3c. Normal dispatch path with 24,000-char unexpected arg error keeps valid bounded JSON
+    huge_arg = "A" * 24_000
+    err_provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                {"id": "e1", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}},
+                {"id": "e2", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}},
+                {"id": "e3", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}},
+            ]},
+            tool_calls=(
+                query_tools.ToolCallV1("e1", "evidence.describe", {huge_arg: 1}),
+                query_tools.ToolCallV1("e2", "evidence.describe", {huge_arg: 1}),
+                query_tools.ToolCallV1("e3", "evidence.describe", {huge_arg: 1}),
+            ),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "오류 처리 완료"},
+            final_text="오류 처리 완료",
+        ),
+    ])
+    err_res = provider_steps.run_grounded_request(
+        provider=err_provider,
+        dispatcher=ev_disp,
+        system_prompt="SYS",
+        user_prompt="검토",
+    )
+    assert err_res.status == "completed"
+    err_tools = [m for m in err_provider.seen_messages[-1] if m.get("role") == "tool"]
+    assert len(err_tools) == 3
+    for m in err_tools:
+        parsed = json.loads(m["content"])
+        assert parsed["status"] == "error"
+        assert parsed["error"]["code"] == "INVALID_ARGUMENTS"
+        assert len(m["content"]) <= query_tools.MAX_RESULT_CHARS
+
     # 4a. knowledge_search without a built corpus handles check_cancelled cleanly without TypeError
     fb_disp = query_tools.QueryToolDispatcher(
         question_scope="theory",

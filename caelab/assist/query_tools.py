@@ -338,12 +338,12 @@ class ToolResultV1:
         }
 
     def to_bounded_json(self, max_chars: int = MAX_RESULT_CHARS) -> tuple[str, bool]:
-        """Serialize strictly without NaN/Inf, bounding to max_chars."""
+        """Serialize strictly without NaN/Inf, bounding to max_chars as valid JSON."""
         payload = self.to_dict()
         raw = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         if len(raw) <= max_chars:
             return raw, False
-        # Shrink chunk texts / value arrays proportionally before failing.
+        # Shrink chunk texts / value arrays / error messages structurally before fallback.
         shrunk = dict(payload)
         limits = dict(shrunk["limits"])
         limits["truncated"] = True
@@ -363,23 +363,55 @@ class ToolResultV1:
                         item["text"], _ = _truncate_text(item["text"], 400)
                     trimmed_hits.append(item)
                 data["hits"] = trimmed_hits
-            if isinstance(data.get("excerpt"), str) and len(data["excerpt"]) > 1000:
-                data["excerpt"], _ = _truncate_text(data["excerpt"], 1000)
+            for text_key, cap in (("excerpt", 1000), ("summary_text", 2000), ("model_text", 2000), ("log_tail", 2000)):
+                if isinstance(data.get(text_key), str) and len(data[text_key]) > cap:
+                    data[text_key], _ = _truncate_text(data[text_key], cap)
             shrunk["data"] = data
-            raw = json.dumps(shrunk, ensure_ascii=False, allow_nan=False)
-            if len(raw) <= max_chars:
-                return raw, True
-        fallback = {
+        if isinstance(shrunk.get("error"), dict):
+            err = dict(shrunk["error"])
+            if isinstance(err.get("message"), str) and len(err["message"]) > 1000:
+                err["message"], _ = _truncate_text(err["message"], 1000)
+            shrunk["error"] = err
+        raw = json.dumps(shrunk, ensure_ascii=False, allow_nan=False)
+        if len(raw) <= max_chars:
+            return raw, True
+
+        bounded_error: dict[str, Any] | None = None
+        if isinstance(self.error, Mapping):
+            bounded_error = {}
+            if "code" in self.error:
+                bounded_error["code"] = self.error["code"]
+            if isinstance(self.error.get("message"), str):
+                bounded_error["message"], _ = _truncate_text(self.error["message"], 500)
+        fallback: dict[str, Any] = {
             "call_id": self.call_id,
             "status": "partial" if self.status == "ok" else self.status,
             "data": {"notice": "도구 응답 크기가 cae-read-v1 상한(20000자)을 초과하여 요약만 반환합니다."},
-            "error": self.error,
+            "error": bounded_error,
             "evidence_refs": list(self.evidence_refs)[:10],
             "provenance": dict(self.provenance),
             "limits": {**limits, "truncated": True},
             "elapsed_ms": round(float(self.elapsed_ms), 3),
         }
-        return json.dumps(fallback, ensure_ascii=False, allow_nan=False)[:max_chars], True
+        fb_raw = json.dumps(fallback, ensure_ascii=False, allow_nan=False)
+        if len(fb_raw) <= max_chars:
+            return fb_raw, True
+        for drop_key in ("evidence_refs", "provenance"):
+            fallback.pop(drop_key, None)
+            fb_raw = json.dumps(fallback, ensure_ascii=False, allow_nan=False)
+            if len(fb_raw) <= max_chars:
+                return fb_raw, True
+        minimal = {
+            "call_id": str(self.call_id)[:64],
+            "status": "partial" if self.status == "ok" else self.status,
+            "error": {"code": bounded_error.get("code")} if bounded_error and "code" in bounded_error else None,
+            "limits": {"truncated": True},
+        }
+        fb_raw = json.dumps(minimal, ensure_ascii=False, allow_nan=False)
+        if len(fb_raw) <= max_chars:
+            return fb_raw, True
+        tiny = json.dumps({"truncated": True}, ensure_ascii=False)
+        return (tiny if len(tiny) <= max_chars else "{}"), True
 
 
 def filter_tool_declarations(
