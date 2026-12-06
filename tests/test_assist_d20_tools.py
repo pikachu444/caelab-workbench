@@ -637,3 +637,185 @@ def test_expert_window_d20_profile_provider_and_trace_dialog(tmp_path, monkeypat
     finally:
         win._cancel.set()
         win.close()
+
+
+def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
+    import urllib.error
+
+    def test_probe_and_grounded():
+        dummy_key = "sk-test-secret-echo-98765"
+
+        def _boom_urlopen(_req, timeout=30.0):
+            body = io.BytesIO(f'{{"error": "invalid_api_key: {dummy_key}"}}'.encode("utf-8"))
+            raise urllib.error.HTTPError("https://api.example.invalid/v1/chat/completions", 401, "Unauthorized", {}, body)
+
+        class _ErrProvider(experts.ExpertProvider):
+            id = "openai"
+            name = "err"
+            endpoint = "https://api.example.invalid/v1"
+            model = "mock-gpt"
+            api_key = dummy_key
+
+            def availability(self):
+                return True, "ok"
+
+            def capabilities(self):
+                return provider_steps.ProviderCapabilities(
+                    provider_id=self.id,
+                    model_id=self.model,
+                    transport_mode="native_tools",
+                    supported_tool_schema_version=provider_steps.TOOL_SCHEMA_VERSION,
+                    max_context=None,
+                    configured=True,
+                    probe_status="not_run",
+                    verification_level="contract-verified",
+                )
+
+            def _adapter(self):
+                return provider_steps.ChatToolsAdapter(
+                    endpoint=self.endpoint,
+                    model=self.model,
+                    api_key=self.api_key,
+                    urlopen=_boom_urlopen,
+                )
+
+            def step(self, messages, *, tools, deadline=None, cancel=None):
+                return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel)
+
+        provider = _ErrProvider()
+        caps = provider_steps.probe_provider_tools(provider)
+        assert caps.probe_status == "failed"
+        assert dummy_key not in (caps.probe_reason or "")
+        assert "[REDACTED]" in (caps.probe_reason or "")
+
+        policy = build_role_read_policy("interpretation", ("knowledge",), policy_id=ROLE_POLICY_V2_ID)
+        disp = query_tools.QueryToolDispatcher(
+            question_scope="theory",
+            role_policy=policy,
+            request_context_hash="a" * 64,
+        )
+        run_err = provider_steps.run_grounded_request(
+            provider=provider,
+            dispatcher=disp,
+            system_prompt="sys",
+            user_prompt="check",
+        )
+        assert run_err.status == "failed"
+        assert dummy_key not in (run_err.error or "")
+        assert "[REDACTED]" in (run_err.error or "")
+        assert dummy_key not in json.dumps(run_err.events, ensure_ascii=False)
+
+    test_probe_and_grounded()
+
+    # 2. evidence.query_field must return POLICY_DENIED when allowed_result_projections is empty before store lookup
+    from caelab.assist.contracts import RoleReadPolicyV1
+
+    no_proj_policy = RoleReadPolicyV1.create(
+        policy_id=ROLE_POLICY_V2_ID,
+        template_id="interpretation",
+        template_revision="1",
+        allowed_evidence_sources=("result_summary",),
+        allowed_query_tools=("knowledge.search", "evidence.describe", "evidence.query_field"),
+        allowed_result_projections=(),
+    )
+    assert no_proj_policy.allowed_result_projections == ()
+    resolver_calls: list[int] = []
+    deny_disp = query_tools.QueryToolDispatcher(
+        question_scope="case_analysis",
+        role_policy=no_proj_policy,
+        request_context_hash="b" * 64,
+        evidence={"source_kind": "native_run", "run_id": "run-1"},
+    )
+    deny_disp._resolve_run_store = lambda: resolver_calls.append(1) or None  # type: ignore[method-assign]
+    q_res = deny_disp.dispatch(
+        query_tools.ToolCallV1("c-proj", "evidence.query_field", {"dataset_id": "VTU-1", "field_id": "DISP"})
+    )
+    assert q_res.status == "error"
+    assert (q_res.error or {}).get("code") == "POLICY_DENIED"
+    assert resolver_calls == []
+
+    # 3. 60,000-character prompt budget holds on round 2+ follow-ups after tool output appended
+    huge_user = "U" * 60_000
+    follow_provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}}
+            ]},
+            tool_calls=(query_tools.ToolCallV1("t1", "evidence.describe", {"section": "summary"}),),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "요약 완료"},
+            final_text="요약 완료",
+        ),
+    ])
+    ev_disp = query_tools.QueryToolDispatcher(
+        question_scope="case_analysis",
+        role_policy=build_role_read_policy("interpretation", ("result_summary",), policy_id=ROLE_POLICY_V2_ID),
+        request_context_hash="c" * 64,
+        evidence={"source_kind": "file", "summary": "S" * 1500, "units": {}, "files": []},
+    )
+    budget_res = provider_steps.run_grounded_request(
+        provider=follow_provider,
+        dispatcher=ev_disp,
+        system_prompt="SYS",
+        user_prompt=huge_user,
+    )
+    assert budget_res.status == "completed"
+    for call_msgs in follow_provider.seen_messages:
+        total_chars = sum(len(str(m.get("content") or "")) for m in call_msgs)
+        assert total_chars <= query_tools.MAX_PROMPT_CHARS
+
+    # 4a. knowledge_search without a built corpus handles check_cancelled cleanly without TypeError
+    fb_disp = query_tools.QueryToolDispatcher(
+        question_scope="theory",
+        role_policy=build_role_read_policy("interpretation", ("knowledge",), policy_id=ROLE_POLICY_V2_ID),
+        request_context_hash="d" * 64,
+        corpus_root=tmp_path / "missing_corpus_dir",
+    )
+    fb_res = fb_disp.dispatch(
+        query_tools.ToolCallV1("k-fb", "knowledge.search", {"query": "elasticity", "limit": 2}),
+        check_cancelled=lambda: False,
+    )
+    assert fb_res.status == "ok"
+
+    # 4b. Multi-search built-corpus discussion assesses each search against its OWN QueryPlan
+    built_corpus, _ = _make_sample_corpus(tmp_path)
+    multi_provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                {"id": "k1", "type": "function", "function": {"name": "knowledge_search", "arguments": "{}"}},
+                {"id": "k2", "type": "function", "function": {"name": "knowledge_search", "arguments": "{}"}},
+            ]},
+            tool_calls=(
+                query_tools.ToolCallV1("k1", "knowledge.search", {"query": "penalty contact convergence", "solver": "calculix"}),
+                query_tools.ToolCallV1("k2", "knowledge.search", {"query": "newton stabilization stiffness", "solver": "calculix"}),
+            ),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "두 검색 결과 종합 [근거: calculix-contact:c0001]"},
+            final_text="두 검색 결과 종합 [근거: calculix-contact:c0001]",
+        ),
+    ])
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built_corpus))
+    monkeypatch.setattr(experts, "get_provider", lambda _pid=None: multi_provider)
+    disc_file = tmp_path / "multi_search_disc.json"
+    doc_ms = discussions.create_discussion(disc_file)
+    profile_ref = provider_steps.list_retrieval_profiles()[1]["ref"]
+    doc_ms = discussions.ask_discussion(
+        disc_file,
+        "Explain contact chatter",
+        template_id="theory",
+        question_scope="theory",
+        retrieval_assessment_profile_ref=profile_ref,
+        expected_revision=doc_ms["revision"],
+    )
+    from caelab.artifact_refs import canonical_sha256
+    from caelab.assist.query_language import prepare_query
+
+    res_turn = doc_ms["turns"][-1]
+    decisions = res_turn.get("retrieval_decisions") or []
+    decision_shas = {d.get("query_plan_sha256") for d in decisions}
+    q1_sha = canonical_sha256(prepare_query("penalty contact convergence", explicit_facets={"solver": "calculix"}).to_dict())
+    q2_sha = canonical_sha256(prepare_query("newton stabilization stiffness", explicit_facets={"solver": "calculix"}).to_dict())
+    assert q1_sha in decision_shas
+    assert q2_sha in decision_shas

@@ -1524,7 +1524,30 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             final_turn["knowledge_status"] = "ok"
                         if dispatcher.collected_decisions:
                             existing_decisions = list(final_turn.get("retrieval_decisions") or [])
-                            if profile_ref is not None and dispatcher.collected_corpus_specs:
+                            search_batches = list(getattr(dispatcher, "collected_search_batches", ()) or ())
+                            if profile_ref is not None and search_batches:
+                                assessed_batches: list[dict[str, Any]] = []
+                                for batch_idx, (batch_plan, batch_specs) in enumerate(search_batches):
+                                    batch_assessed = provider_steps.evaluate_retrieval_profile(
+                                        profile_ref,
+                                        batch_plan,
+                                        batch_specs,
+                                        assessment_trace_root=asset_root,
+                                        assessment_rel_path=f"requests/{request_id}/assessment_trace_tools_{batch_idx}.json",
+                                        explicit_facets={"solver": origin["solver_id"]} if origin.get("solver_id") else None,
+                                    )
+                                    if batch_assessed is not None:
+                                        assessed_batches.append(batch_assessed.to_dict())
+                                if assessed_batches:
+                                    existing_decisions = [
+                                        d for d in existing_decisions
+                                        if d.get("assessment_profile_id") != "unconfigured"
+                                    ]
+                                    existing_decisions.extend(assessed_batches)
+                                else:
+                                    for dec in dispatcher.collected_decisions:
+                                        existing_decisions.append(dec.to_dict())
+                            elif profile_ref is not None and dispatcher.collected_corpus_specs:
                                 tool_specs = list(dispatcher.collected_corpus_specs.values())
                                 tool_plan = (
                                     dispatcher.collected_query_plans[-1]

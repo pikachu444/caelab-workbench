@@ -437,6 +437,7 @@ class QueryToolDispatcher:
         self.collected_corpus_specs: dict[str, CorpusChunkSpec] = {}
         self.collected_query_plans: list[QueryPlan] = []
         self.collected_decisions: list[RetrievalDecisionV1] = []
+        self.collected_search_batches: list[tuple[QueryPlan, list[CorpusChunkSpec]]] = []
         self.collected_material_labels: list[str] = []
         self.collected_tool_chunks: list[dict[str, Any]] = []
 
@@ -569,6 +570,7 @@ class QueryToolDispatcher:
                 self.question_scope != "case_analysis"
                 or self.evidence is None
                 or "result_summary" not in self.role_policy.allowed_evidence_sources
+                or not self.role_policy.allowed_result_projections
             ):
                 return self._deny(
                     call.call_id,
@@ -668,6 +670,8 @@ class QueryToolDispatcher:
                 limit=limit,
                 solver=solver,
                 edition=edition,
+                check_cancelled=check_cancelled,
+                deadline=deadline,
             )
             _, pointer_meta = corpus_mod.load_corpus_bundle(
                 corpus_dir, check_cancelled=check_cancelled
@@ -678,6 +682,7 @@ class QueryToolDispatcher:
                 prov["corpus_revision"] = self.corpus_revision
             self.collected_query_plans.append(plan)
             self.collected_decisions.append(decision)
+            self.collected_search_batches.append((plan, list(specs)))
             for spec in specs:
                 self.collected_corpus_specs[spec.citation] = spec
                 source_hashes[spec.source_id] = spec.document_sha256
@@ -732,14 +737,25 @@ class QueryToolDispatcher:
                 })
         else:
             _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+
+            class _CancelEventProxy:
+                @staticmethod
+                def is_set() -> bool:
+                    return check_cancelled is not None and bool(check_cancelled())
+
             res = knowledge.search_knowledge_result(
                 query.strip(),
                 solver=solver or "",
                 limit=limit,
-                check_cancelled=check_cancelled,
+                cancel_event=_CancelEventProxy() if check_cancelled is not None else None,
                 deadline=deadline,
             )
             if res.status == "error":
+                _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+                if res.error and "cancel" in res.error.lower():
+                    raise RuntimeError(res.error)
+                if res.error and "timeout" in res.error.lower():
+                    raise TimeoutError(res.error)
                 return self._error(
                     call.call_id,
                     "KNOWLEDGE_SEARCH_FAILED",

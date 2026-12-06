@@ -178,3 +178,39 @@ def test_native_analysis_window_export_opencourant_rp_preserves_layout(tmp_path,
         assert notices and "미설치" in notices[0][0]
     finally:
         window.close()
+
+
+def test_rp_handoff_avoids_duplicate_and_prefixed_filename_collision(tmp_path):
+    from types import SimpleNamespace
+
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "run-coll"
+    derived_op1 = runs_root / ".derived" / "run-coll" / "op1" / "artifacts"
+    derived_op2 = runs_root / ".derived" / "run-coll" / "op2" / "artifacts"
+    for d in (run_dir, derived_op1, derived_op2):
+        d.mkdir(parents=True)
+    (run_dir / "mesh.vtu").write_bytes(b"<VTKFile>ONE</VTKFile>")
+    (derived_op1 / "mesh.vtu").write_bytes(b"<VTKFile>TWO</VTKFile>")
+    (derived_op2 / "01_mesh.vtu").write_bytes(b"<VTKFile>THREE</VTKFile>")
+
+    run_obj = SimpleNamespace(
+        id="run-coll",
+        solver_id="opencourant",
+        workdir=run_dir,
+        units={"mass": "Mg", "length": "mm", "time": "s"},
+        unit_source="declared",
+    )
+    out = rp_consumer.prepare_rp_handoff(
+        run_obj,
+        tmp_path / "rp_out",
+        launch_id="collision-check-1",
+    )
+    manifest = json.loads(Path(out["handoff_file"]).read_text(encoding="utf-8"))
+    files = manifest["files"]
+    rel_paths = [f["relative_path"] for f in files]
+    assert len(files) == 3
+    assert len(set(rel_paths)) == 3
+    for item in files:
+        staged = Path(out["handoff_dir"]) / item["relative_path"]
+        assert staged.is_file()
+        assert rp_consumer._sha256_file(staged) == item["sha256"]

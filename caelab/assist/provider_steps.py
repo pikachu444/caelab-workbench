@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 import urllib.error
@@ -166,6 +167,96 @@ class ProviderStep:
     protocol_error: str | None = None
 
 
+def _redact_secret_text(text: str, *, secrets: Sequence[str] = ()) -> str:
+    """Strip explicit API keys, Authorization tokens, and common key patterns before persistence/raising."""
+    cleaned = str(text or "")
+    for secret in secrets:
+        s = str(secret or "").strip()
+        if len(s) >= 4:
+            cleaned = cleaned.replace(s, "[REDACTED]")
+    cleaned = re.sub(r"(?i)(bearer\s+)([^\s\"',;})]+)", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{6,}", "[REDACTED]", cleaned)
+    cleaned = re.sub(r"\bAIza[0-9A-Za-z_\-]{12,}", "[REDACTED]", cleaned)
+    cleaned = re.sub(
+        r"(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|authorization|access[_-]?token|secret)\s*[:=]\s*[\"']?)([^\s\"',;})]+)",
+        r"\1[REDACTED]",
+        cleaned,
+    )
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)([^&#\s]+)", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _extract_secrets(headers: Mapping[str, str] | None = None, url: str = "") -> list[str]:
+    secrets: list[str] = []
+    if headers:
+        for k, v in headers.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in ("auth", "key", "token", "secret")):
+                val = str(v or "").strip()
+                if val:
+                    secrets.append(val)
+                    if val.lower().startswith("bearer "):
+                        secrets.append(val[7:].strip())
+    for m in re.finditer(r"[?&](?:key|api_key|token)=([^&#\s]+)", url or "", flags=re.IGNORECASE):
+        secrets.append(m.group(1))
+    return secrets
+
+
+def _enforce_messages_char_budget(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    max_chars: int = MAX_PROMPT_CHARS,
+) -> list[dict[str, Any]]:
+    """Enforce total prompt character budget across every round including tool outputs."""
+    out = [dict(m) for m in messages]
+
+    def _total() -> int:
+        return sum(len(str(m.get("content") or "")) for m in out)
+
+    def _trim_at(idx: int, reduce_by: int) -> bool:
+        raw = out[idx].get("content")
+        if not isinstance(raw, str) or not raw:
+            return False
+        target_len = max(0, len(raw) - reduce_by)
+        if target_len >= len(raw):
+            return False
+        marker = "...[절단]"
+        if target_len > len(marker):
+            out[idx]["content"] = raw[: target_len - len(marker)] + marker
+        else:
+            out[idx]["content"] = raw[:target_len]
+        return True
+
+    while _total() > max_chars:
+        excess = _total() - max_chars
+        progressed = False
+        tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("content")]
+        for idx in tool_indices:
+            cur_len = len(str(out[idx]["content"]))
+            if cur_len > 8:
+                progressed = _trim_at(idx, min(excess, cur_len))
+                if progressed:
+                    break
+        if progressed:
+            continue
+        non_sys = [i for i in range(len(out) - 1, -1, -1) if out[i].get("role") != "system" and isinstance(out[i].get("content"), str) and out[i].get("content")]
+        for idx in non_sys:
+            cur_len = len(str(out[idx]["content"]))
+            progressed = _trim_at(idx, min(excess, cur_len))
+            if progressed:
+                break
+        if not progressed:
+            for idx in range(len(out)):
+                if isinstance(out[idx].get("content"), str) and out[idx].get("content"):
+                    cur_len = len(str(out[idx]["content"]))
+                    progressed = _trim_at(idx, min(excess, cur_len))
+                    if progressed:
+                        break
+        if not progressed:
+            break
+    return out
+
+
 def _http_post_json(
     url: str,
     payload: Mapping[str, Any],
@@ -195,7 +286,9 @@ def _http_post_json(
             detail = exc.read().decode("utf-8", errors="replace")[:300]
         except Exception:
             pass
-        raise OSError(f"HTTP {exc.code}: {detail or exc.reason}") from exc
+        secrets = _extract_secrets(req_headers, url)
+        safe_detail = _redact_secret_text(detail or str(exc.reason or ""), secrets=secrets)
+        raise OSError(f"HTTP {exc.code}: {safe_detail}") from exc
     _check_cancelled(check_cancelled)
     if deadline is not None and time.monotonic() > deadline:
         raise TimeoutError("provider HTTP deadline exceeded after response")
@@ -877,7 +970,10 @@ def probe_provider_tools(
                 "probe_status": "failed",
                 "last_probe_at": _utc_now(),
                 "verification_level": "contract-verified",
-                "probe_reason": f"도구 연결 시험 실패: {exc}",
+                "probe_reason": _redact_secret_text(
+                    f"도구 연결 시험 실패: {exc}",
+                    secrets=[str(getattr(provider, "api_key", "") or "")],
+                ),
             }
         )
         if base_caps.probe_fingerprint:
@@ -956,8 +1052,11 @@ def run_grounded_request(
             verification_level="contract-verified",
         )
     )
-    if len(user_prompt) > MAX_PROMPT_CHARS:
-        user_prompt = user_prompt[: MAX_PROMPT_CHARS - 20] + "\n... [프롬프트 상한 절단]"
+    prompt_budget = max(0, MAX_PROMPT_CHARS - len(system_prompt))
+    if len(user_prompt) > prompt_budget:
+        marker = "\n... [프롬프트 상한 절단]"
+        keep = max(0, prompt_budget - len(marker))
+        user_prompt = (user_prompt[:keep] + marker) if prompt_budget > len(marker) else user_prompt[:prompt_budget]
 
     tools = dispatcher.available_tool_declarations()
     messages: list[dict[str, Any]] = [
@@ -1020,10 +1119,11 @@ def run_grounded_request(
 
         rounds += 1
         step_deadline = min(deadline, now + remaining_provider)
+        step_messages = _enforce_messages_char_budget(messages, max_chars=MAX_PROMPT_CHARS)
         call_started = time.monotonic()
         try:
             step: ProviderStep = provider.step(
-                messages,
+                step_messages,
                 tools=tools,
                 deadline=step_deadline,
                 cancel=check_cancelled,
@@ -1064,17 +1164,21 @@ def run_grounded_request(
                     unverified_claims=[],
                     capabilities=caps,
                 )
+            safe_err = _redact_secret_text(
+                str(exc),
+                secrets=[str(getattr(provider, "api_key", "") or "")],
+            )
             events.append({
                 "stage": "provider",
                 "status": "failed",
                 "round": rounds,
-                "error": str(exc),
+                "error": safe_err,
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(
                 status="failed",
                 reply="",
-                error=str(exc),
+                error=safe_err,
                 rounds=rounds,
                 tool_call_count=calls_used,
                 provider_seconds=provider_elapsed,
@@ -1098,17 +1202,21 @@ def run_grounded_request(
                     unverified_claims=[],
                     capabilities=caps,
                 )
+            safe_err = _redact_secret_text(
+                f"{type(exc).__name__}: {exc}",
+                secrets=[str(getattr(provider, "api_key", "") or "")],
+            )
             events.append({
                 "stage": "provider",
                 "status": "failed",
                 "round": rounds,
-                "error": str(exc),
+                "error": safe_err,
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(
                 status="failed",
                 reply="",
-                error=f"{type(exc).__name__}: {exc}",
+                error=safe_err,
                 rounds=rounds,
                 tool_call_count=calls_used,
                 provider_seconds=provider_elapsed,
@@ -1122,17 +1230,21 @@ def run_grounded_request(
         _check_cancelled(check_cancelled)
 
         if step.protocol_error:
+            safe_proto = _redact_secret_text(
+                step.protocol_error,
+                secrets=[str(getattr(provider, "api_key", "") or "")],
+            )
             events.append({
                 "stage": "provider",
                 "status": "failed",
                 "round": rounds,
-                "error": step.protocol_error,
+                "error": safe_proto,
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(
                 status="failed",
                 reply="",
-                error=step.protocol_error,
+                error=safe_proto,
                 rounds=rounds,
                 tool_call_count=calls_used,
                 provider_seconds=provider_elapsed,
