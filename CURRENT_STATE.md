@@ -1,5 +1,19 @@
 # 현재 상태
 
+## v1.0 1단계 통합 — 재료 v4 (D18) · 전문가 도구·문헌 검증 (D20) · RP 실행 연결 (D22) — 2026-12-07
+
+### CAELab v1.0 Production Baseline 통합 요약 (`W1` + `W2`)
+1. **`W1` — 재료 연구 v4 (`D18`: `B-ELAS-1`, `B-VIS-TRS-1`, 영속 v4 프로젝트 연동, Prep 라이브 바인딩)**
+   - **구현**: `caelab/materials/adapters/linear_elastic.py` (공학/텐서 전단 규약 검증 및 표준 `MPa` / `Mg/mm^3` 내보내기·적용 페이로드 정규화), `caelab/materials/experiments.py`·`prep_live.py`·`service.py`·`registry.py` (`evaluate()` 개정별 단위·실험 이력 격리, 지문 무결성, entry-point 클래스 인스턴스화), `caelab/project.py` (v4 프로젝트 영속 스냅숏), `apps/workbench_qt/material_study.py` (`shear_strain`/`gamma` CSV 축 추론 및 프로젝트 스터디 참조 검증).
+   - **검증**: `tests/test_project_v4_d18.py`, `tests/test_material_study_gui.py`, `tests/test_material_contracts.py`, `tests/test_p0_launcher_and_ux.py` 오프스크린 실행 **46 passed** + 독립 Codex read-only QA **`W1: PASS`** (`576baad`).
+
+2. **`W2` — AI 전문가 도구·오프라인 문헌 검색 (`D20`) 및 Prep→Workbench RP 실행 연결 (`D22`)**
+   - **구현**: `caelab/assist/query_tools.py`·`provider_steps.py`·`corpus.py`·`discussions.py`·`experts.py` (Gate 1 projection 접근 제한, 비밀값 마스킹, `knowledge_search`·코퍼스 취소 전파, 다중 라운드 프롬프트 문자 예산 초과 시 비시스템 텍스트 우선 축약 및 `to_bounded_json()` 구조적 오류 축약으로 유효 JSON 보장), `caelab/native/rp_consumer.py` (NTFS 대소문자 무감각 파일명 충돌 방지 RP 스테이징), `apps/workbench_qt/expert_window.py`·`native_analysis.py` (`minimumSizeHint().width() <= 860` 컴팩트 레이아웃).
+   - **검증**: `tests/test_assist_d20_tools.py`, `tests/test_rp_consumer_d22.py`, `tests/test_expert_window.py`, `tests/test_native_analysis_expert_bridge.py`, `tests/test_connections_summary.py` 오프스크린 실행 **110 passed, 1 skipped** (`CAELAB_CCX` 미설정) + 독립 Codex read-only QA **`W2: PASS`** (`d78d24d`).
+
+3. **`v1.1+ Extension Packs` 이관 범위(미포함)**
+   - 추가 재료 모델(`D12`–`D17`), Mesher `V3.1+` (Cases 1/4/5 캐비티, Case 8B 브래킷 저온 축척 쌍, Auto-MultiZone, `REA-BeidPrep` 선별 이식), `D21`, `D22-auto`, `D24`–`D31`, `D35`, 전체 `D36` 및 Windows 통합 단일 패키징(`Stage 2`)은 v1.0 1단계 통합 이후 별도 범위로 유지합니다.
+
 ## M3-F0 2차 요소 및 접합부 — 2026-11-27
 
 CalculiX 2.21에서 C3D20/C3D20R, C3D15, C3D10, S8, S6와 2차 hex–wedge–tet 연결부를 검증했다. 길이 12 mm의 보에 끝 모멘트를 가했을 때 같은 분할의 C3D4 끝 처짐은 0.0246172 mm였고 C3D10과 C3D20은 해석값 0.072 mm를 재현했다. 독립 절점을 가진 hex–tet 접합부는 선형·2차에서 하중을 전달했다. 선형 접합 보의 굽힘 오차와 2차 결과는 [실제 덱·응력·반력·변위 비교](docs/mesher-solver-f0-matrix.md#calculix-bending-and-tie)에 기록했다.
