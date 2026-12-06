@@ -53,6 +53,7 @@ from caelab.materials.experiments import (
     load_experiment_channel_arrays,
     preview_csv_rows,
 )
+from caelab.materials.prep_live import PrepLiveClient
 from caelab.materials.registry import (
     AdapterRegistry,
     ApplyPlan,
@@ -60,7 +61,9 @@ from caelab.materials.registry import (
     CalibrationEvaluationArtifact,
     ExportReceipt,
     MaterialAdapter,
+    MaterialApplyPayload,
     MaterialStudyError,
+    NativeRunRunner,
     ReconcileReport,
     RecoveryReceipt,
     RecoveryReport,
@@ -251,6 +254,7 @@ class CalibrationStudyService:
         lease: FileLock | None,
         registry: AdapterRegistry,
         workbench: Any = None,
+        native_runner: NativeRunRunner | None = None,
     ) -> None:
         self._path = path
         self._data_root = data_root
@@ -261,6 +265,7 @@ class CalibrationStudyService:
         self._lease = lease
         self._registry = registry
         self.workbench = workbench
+        self._native_runner = native_runner
 
         self._state_lock = threading.RLock()
         self._busy_operation: str | None = None
@@ -307,6 +312,7 @@ class CalibrationStudyService:
         parameters: Sequence[ParameterSpec | Mapping[str, Any]] | None = None,
         workbench: Any = None,
         registry: AdapterRegistry | None = None,
+        native_runner: NativeRunRunner | None = None,
     ) -> CalibrationStudyService:
         if not isinstance(name, str) or not name.strip() or "\x00" in name:
             raise MaterialStudyError("INVALID_CONFIGURATION", "create", {"reason": "INVALID_STUDY_NAME"})
@@ -411,6 +417,7 @@ class CalibrationStudyService:
                 lease=lease,
                 registry=reg,
                 workbench=workbench,
+                native_runner=native_runner,
             )
         except Exception:
             lease.release()
@@ -424,6 +431,7 @@ class CalibrationStudyService:
         read_only: bool = False,
         workbench: Any = None,
         registry: AdapterRegistry | None = None,
+        native_runner: NativeRunRunner | None = None,
     ) -> CalibrationStudyService:
         reg = registry or default_registry()
         manifest_path, expected_data_root, expected_rel = _derive_study_paths(path)
@@ -480,6 +488,7 @@ class CalibrationStudyService:
                 lease=lease,
                 registry=reg,
                 workbench=workbench,
+                native_runner=native_runner,
             )
         except Exception:
             if lease is not None:
@@ -533,6 +542,15 @@ class CalibrationStudyService:
 
     def _descriptor(self) -> ModelDescriptorV1:
         return ModelDescriptorV1.from_dict(self._manifest["model"])
+
+    def _resolve_native_runner(self) -> NativeRunRunner | None:
+        if self._native_runner is not None:
+            return self._native_runner
+        if self.workbench is not None:
+            hook = getattr(self.workbench, "native_material_runner", None)
+            if callable(hook):
+                return hook
+        return None
 
     def _parameters(self) -> tuple[ParameterSpec, ...]:
         return tuple(ParameterSpec.from_dict(p) for p in self._manifest["parameters"])
@@ -784,6 +802,8 @@ class CalibrationStudyService:
         row_filter: Mapping[str, Any] | None = None,
         source_kind: str = "experiment",
         conversion_recipe: Mapping[str, Any] | None = None,
+        conditions_schema: Mapping[str, Any] | None = None,
+        validate_against_model: bool = False,
     ) -> ImportReceipt:
         with self._state_lock:
             self._check_writable_and_cas(expected_revision, "import_experiment")
@@ -805,6 +825,7 @@ class CalibrationStudyService:
             self._active_workers.add(threading.current_thread())
             study_id = self.study_id
             data_root = self._data_root
+            descriptor = self._descriptor()
 
         try:
             imported = import_csv_experiment(
@@ -822,6 +843,13 @@ class CalibrationStudyService:
                 row_filter=row_filter,
                 source_kind=source_kind,
                 conversion_recipe=conversion_recipe,
+                model_descriptor=descriptor if validate_against_model else None,
+                conditions_schema=(
+                    conditions_schema
+                    if conditions_schema is not None
+                    else descriptor.conditions_schema
+                ),
+                enforce_required_conditions=bool(conditions_schema is not None or validate_against_model),
             )
 
             with self._state_lock:
@@ -1931,6 +1959,7 @@ class CalibrationStudyService:
                 stop_event=stop_event,
                 finalize=self._seal_active_termination,
                 compute_identifiability=compute_identifiability,
+                native_runner=self._resolve_native_runner(),
             )
 
             exp_ref = None
@@ -2223,6 +2252,7 @@ class CalibrationStudyService:
                 cache_lookup=self._lookup_cached_evaluation,
                 on_evaluation_recorded=_on_eval_recorded,
                 on_progress=on_progress,
+                native_runner=self._resolve_native_runner(),
             )
 
             optimizer_error = None
@@ -3217,10 +3247,15 @@ class CalibrationStudyService:
             art = self.evaluation(evaluation_id)
             eval_payload = art.to_dict()
             revision = self._manifest["revisions"].get(art.content_revision, {})
+            rev_exps = (
+                tuple(ExperimentSpec.from_dict(e) for e in revision.get("experiments", ()))
+                if "experiments" in revision
+                else exps
+            )
             eval_payload["parameter_units"] = {p["id"]: p["unit"] for p in revision.get("parameters", ())}
             eval_payload["sources"] = [
                 {"experiment_id": e.experiment_id, "split": e.split, "source_ref": e.source_ref.to_dict()}
-                for e in exps
+                for e in rev_exps
             ]
 
             dest_p = Path(destination).expanduser().resolve()
@@ -3318,40 +3353,288 @@ class CalibrationStudyService:
         target: Mapping[str, Any],
         *,
         expected_revision: str,
+        connection: Any = None,
     ) -> ApplyPlan:
+        if not isinstance(target, Mapping):
+            raise MaterialStudyError("INVALID_CONFIGURATION", "prepare_apply", {"reason": "TARGET_MUST_BE_MAPPING"})
         with self._state_lock:
             self._check_writable_and_cas(expected_revision, "prepare_apply")
+            if self._corrupt_artifacts:
+                raise MaterialStudyError("CORRUPT_ARTIFACT", "prepare_apply", {"corrupt": self._corrupt_artifacts})
             adapter = self._require_adapter("prepare_apply")
-            cap = adapter.capabilities(self._descriptor(), None)
-        if not cap.supports_apply:
+            descriptor = self._descriptor()
+            cap = adapter.capabilities(descriptor, None)
+            if not cap.supports_apply:
+                raise MaterialStudyError(
+                    "UNSUPPORTED_ATOMIC_APPLY",
+                    "prepare_apply",
+                    {
+                        "model_id": cap.model_id,
+                        "adapter_id": cap.adapter.id,
+                        "reason": "Adapter declares supports_apply=False",
+                    },
+                )
+            prepare_fn = getattr(adapter, "prepare_apply_payload", None)
+            if not callable(prepare_fn):
+                raise MaterialStudyError(
+                    "UNSUPPORTED_ATOMIC_APPLY",
+                    "prepare_apply",
+                    {
+                        "model_id": cap.model_id,
+                        "adapter_id": cap.adapter.id,
+                        "reason": "Adapter does not implement prepare_apply_payload",
+                    },
+                )
+            ev_index_entry = self._manifest.get("evaluations", {}).get(evaluation_id)
+            if ev_index_entry is None or not ev_index_entry.get("artifact_ref"):
+                raise MaterialStudyError(
+                    "EVALUATION_NOT_FOUND",
+                    "prepare_apply",
+                    {"evaluation_id": evaluation_id},
+                )
+            ev_ref = ArtifactRefV1.from_dict(ev_index_entry["artifact_ref"])
+            exps = self._experiments()
+
+        art = self.evaluation(evaluation_id)
+        if art.state != "completed":
             raise MaterialStudyError(
-                "UNSUPPORTED_ATOMIC_APPLY",
+                "INVALID_CONFIGURATION",
                 "prepare_apply",
-                {
-                    "model_id": cap.model_id,
-                    "adapter_id": cap.adapter.id,
-                    "reason": "Adapter declares supports_apply=False",
-                },
+                {"reason": "EVALUATION_NOT_COMPLETED", "evaluation_id": evaluation_id, "state": art.state},
             )
-        raise MaterialStudyError("UNSUPPORTED_ATOMIC_APPLY", "prepare_apply", {"reason": "NOT_IMPLEMENTED"})
+
+        with self._state_lock:
+            revision = dict(self._manifest["revisions"].get(art.content_revision, {}))
+        rev_exps = (
+            tuple(ExperimentSpec.from_dict(e) for e in revision.get("experiments", ()))
+            if "experiments" in revision
+            else exps
+        )
+        eval_payload = art.to_dict()
+        eval_payload["parameter_units"] = {p["id"]: p["unit"] for p in revision.get("parameters", ())}
+        eval_payload["sources"] = [
+            {"experiment_id": e.experiment_id, "split": e.split, "source_ref": e.source_ref.to_dict()}
+            for e in rev_exps
+        ]
+
+        payload_obj = prepare_fn(eval_payload, target=target)
+        if not isinstance(payload_obj, MaterialApplyPayload):
+            raise MaterialStudyError(
+                "CORRUPT_ARTIFACT",
+                "prepare_apply",
+                {"reason": "INVALID_APPLY_PAYLOAD_RETURN_TYPE"},
+            )
+
+        conn = connection
+        if conn is None:
+            for k in ("connection", "descriptor", "descriptor_path"):
+                if k in target and target[k] is not None:
+                    conn = target[k]
+                    break
+        if conn is None:
+            conn = os.environ.get("CAELAB_PREP_LIVE_DESCRIPTOR")
+        if conn is None:
+            raise MaterialStudyError(
+                "INVALID_CONFIGURATION",
+                "prepare_apply",
+                {"reason": "MISSING_PREP_LIVE_CONNECTION"},
+            )
+
+        client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
+
+        raw_handle = target.get("handle")
+        if isinstance(raw_handle, Mapping):
+            handle = dict(_to_plain_json(raw_handle))
+        else:
+            desc_res = client.describe()
+            desc_handle = desc_res.get("handle") if isinstance(desc_res, Mapping) else None
+            if isinstance(desc_handle, Mapping):
+                handle = dict(_to_plain_json(desc_handle))
+            else:
+                handle = {
+                    k: desc_res[k]
+                    for k in ("document_id", "document_epoch", "revision")
+                    if isinstance(desc_res, Mapping) and k in desc_res
+                }
+
+        nested_target = target.get("target")
+        if isinstance(nested_target, Mapping):
+            card_target = dict(_to_plain_json(nested_target))
+        else:
+            card_target = {
+                k: _to_plain_json(target[k])
+                for k in ("document_id", "resource_id", "object_id", "kind", "native_scope", "mesh_revision")
+                if k in target
+            }
+            if not card_target:
+                card_target = {
+                    k: _to_plain_json(v)
+                    for k, v in target.items()
+                    if k not in ("handle", "connection", "descriptor", "descriptor_path")
+                }
+
+        selection_id = (
+            art.selection_ref.id
+            if art.selection_ref is not None
+            else f"eval:{art.evaluation_id}"
+        )
+        param_sha = (
+            art.prediction_bundle.parameter_set_sha256
+            if art.prediction_bundle is not None
+            else canonical_sha256(_to_plain_json(art.physical_parameters), exclude_keys=())
+        )
+        holdout_status = str(art.assessment.assessment.get("holdout_status", "not_assessed"))
+        source_fingerprint = canonical_sha256([e.source_ref.sha256 for e in rev_exps], exclude_keys=())
+        evaluation_digest = ev_ref.sha256
+
+        provenance = {
+            "study_id": self.study_id,
+            "evaluation_id": art.evaluation_id,
+            "selection_id": str(selection_id),
+            "content_revision": str(art.content_revision),
+            "parameter_set_sha256": str(param_sha),
+            "holdout_status": holdout_status,
+            "source_fingerprint": source_fingerprint,
+        }
+
+        rpc_params: dict[str, Any] = {
+            "handle": handle,
+            "target": card_target,
+            "profile_id": payload_obj.profile_id,
+            "profile_revision": payload_obj.profile_revision,
+            "parameters": dict(_to_plain_json(payload_obj.parameters)),
+            "curves": list(_to_plain_json(payload_obj.curves)),
+            "evaluation_digest": evaluation_digest,
+            **provenance,
+        }
+        if payload_obj.axes:
+            rpc_params["axes"] = dict(_to_plain_json(payload_obj.axes))
+
+        res = client.request("material.prepare_apply", rpc_params, stage="prepare_apply")
+        raw_expires = res.get("expires_at")
+        if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool):
+            expires_str: str | None = datetime.fromtimestamp(float(raw_expires), tz=timezone.utc).isoformat()
+        elif isinstance(raw_expires, str) and raw_expires.strip():
+            expires_str = raw_expires.strip()
+        else:
+            expires_str = None
+
+        return ApplyPlan(
+            plan_id=str(res["plan_id"]),
+            evaluation_id=art.evaluation_id,
+            target=card_target,
+            supported=bool(res.get("supported", True)),
+            reason_codes=tuple(str(rc) for rc in res.get("reason_codes", ())),
+            changes_preview=tuple(
+                dict(_to_plain_json(item))
+                for item in res.get("changes_preview", ())
+                if isinstance(item, Mapping)
+            ),
+            expires_at=expires_str,
+            profile_id=payload_obj.profile_id,
+            profile_revision=payload_obj.profile_revision,
+            handle=dict(_to_plain_json(res.get("handle") or handle)),
+            baseline_hashes=dict(_to_plain_json(res.get("baseline_hashes") or {})),
+            candidate_hashes=dict(_to_plain_json(res.get("candidate_hashes") or {})),
+            evaluation_digest=str(res.get("evaluation_digest") or evaluation_digest),
+            provenance=provenance,
+            parameters=dict(_to_plain_json(payload_obj.parameters)),
+            curves=tuple(dict(_to_plain_json(c)) for c in payload_obj.curves),
+            axes=dict(_to_plain_json(payload_obj.axes)),
+            work_units={str(k): str(v) for k, v in (res.get("work_units") or {}).items()},
+            connection=conn,
+        )
 
     def commit_apply(
         self,
         plan: ApplyPlan,
         *,
         expected_revision: str,
+        connection: Any = None,
     ) -> ApplyReceipt:
         with self._state_lock:
             self._check_writable_and_cas(expected_revision, "commit_apply")
+            if self._corrupt_artifacts:
+                raise MaterialStudyError("CORRUPT_ARTIFACT", "commit_apply", {"corrupt": self._corrupt_artifacts})
             adapter = self._require_adapter("commit_apply")
             cap = adapter.capabilities(self._descriptor(), None)
-        if not cap.supports_apply or not plan.supported:
+            if not cap.supports_apply or not plan.supported:
+                raise MaterialStudyError(
+                    "UNSUPPORTED_ATOMIC_APPLY",
+                    "commit_apply",
+                    {"plan_id": plan.plan_id, "model_id": cap.model_id},
+                )
+            start_doc_rev = self._document_revision
+
+        # Re-verify evaluation artifact integrity & holdout seal before committing to external Prep session.
+        self.evaluation(plan.evaluation_id)
+
+        conn = connection if connection is not None else plan.connection
+        if conn is None:
+            conn = os.environ.get("CAELAB_PREP_LIVE_DESCRIPTOR")
+        if conn is None:
             raise MaterialStudyError(
-                "UNSUPPORTED_ATOMIC_APPLY",
+                "INVALID_CONFIGURATION",
                 "commit_apply",
-                {"plan_id": plan.plan_id, "model_id": cap.model_id},
+                {"reason": "MISSING_PREP_LIVE_CONNECTION", "plan_id": plan.plan_id},
             )
-        raise MaterialStudyError("UNSUPPORTED_ATOMIC_APPLY", "commit_apply", {"reason": "NOT_IMPLEMENTED"})
+
+        client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
+        cand_hashes = dict(_to_plain_json(plan.candidate_hashes))
+        commit_params: dict[str, Any] = {
+            "plan_id": plan.plan_id,
+            "handle": dict(_to_plain_json(plan.handle)),
+            "candidate_hashes": cand_hashes,
+        }
+        if "provenance" not in cand_hashes and plan.provenance:
+            commit_params["provenance"] = dict(_to_plain_json(plan.provenance))
+
+        res = client.request("material.commit_apply", commit_params, stage="commit_apply")
+        raw_cmd = res.get("command_id")
+        cmd_id = str(raw_cmd) if isinstance(raw_cmd, str) and raw_cmd.strip() else None
+        raw_eval_digest = res.get("evaluation_digest") or plan.evaluation_digest
+        eval_digest = str(raw_eval_digest) if isinstance(raw_eval_digest, str) and raw_eval_digest else None
+        applied_hashes = {str(k): str(v) for k, v in (res.get("applied_hashes") or {}).items()}
+        handle_after = dict(_to_plain_json(res.get("handle_after") or {}))
+        prov_out = {
+            str(k): str(v)
+            for k, v in (res.get("provenance") or plan.provenance or {}).items()
+        }
+
+        receipt = ApplyReceipt(
+            plan_id=plan.plan_id,
+            evaluation_id=plan.evaluation_id,
+            status=str(res.get("status") or "committed"),
+            reason_codes=tuple(str(rc) for rc in res.get("reason_codes", ())),
+            applied_hashes=applied_hashes,
+            handle_after=handle_after,
+            command_id=cmd_id,
+            evaluation_digest=eval_digest,
+            provenance=prov_out,
+        )
+
+        with self._state_lock:
+            self._check_disk_cas(start_doc_rev, "commit_apply")
+            new_manifest = json.loads(json.dumps(self._manifest))
+            new_manifest.setdefault("applies", []).append(
+                {
+                    "plan_id": receipt.plan_id,
+                    "evaluation_id": receipt.evaluation_id,
+                    "status": receipt.status,
+                    "target": _to_plain_json(plan.target),
+                    "profile_id": plan.profile_id,
+                    "profile_revision": plan.profile_revision,
+                    "applied_hashes": dict(receipt.applied_hashes),
+                    "handle_after": dict(receipt.handle_after),
+                    "command_id": receipt.command_id,
+                    "evaluation_digest": receipt.evaluation_digest,
+                    "provenance": dict(receipt.provenance),
+                    "applied_at": utc_now(),
+                }
+            )
+            self._commit_manifest_unlocked(new_manifest, "commit_apply")
+
+        return receipt
 
     def _finish_operation(self) -> None:
         with self._state_lock:

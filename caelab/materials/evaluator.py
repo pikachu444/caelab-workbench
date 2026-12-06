@@ -36,9 +36,12 @@ from caelab.materials.contracts import (
 )
 from caelab.materials.registry import (
     CalibrationEvaluationArtifact,
+    EvaluationPlan,
     MaterialAdapter,
     MaterialEvaluationRequest,
     MaterialStudyError,
+    NativeRunContext,
+    NativeRunRunner,
 )
 from caelab.materials.experiments import storage_segment
 from caelab.materials.residuals import (
@@ -451,6 +454,42 @@ def _verify_prediction_experiments(
             )
 
 
+def _dispatch_adapter_execution(
+    adapter: MaterialAdapter,
+    plan: EvaluationPlan,
+    req: MaterialEvaluationRequest,
+    *,
+    data_root: Path,
+    study_id: str,
+    cancel_event: threading.Event | None = None,
+    native_runner: NativeRunRunner | None = None,
+) -> Mapping[str, Any]:
+    if plan.kind == "native_run":
+        if native_runner is None:
+            raise MaterialStudyError(
+                "BACKEND_UNAVAILABLE",
+                "evaluate.native_run",
+                {
+                    "reason": "NATIVE_RUNNER_NOT_CONFIGURED",
+                    "model_id": plan.model_id,
+                    "plan_id": plan.plan_id,
+                },
+            )
+        ctx = NativeRunContext(
+            study_id=study_id,
+            evaluation_id=req.evaluation_id,
+            request_id=req.request_id,
+            data_root=data_root,
+            run_store_root=data_root / "native_runs",
+            cancel_event=cancel_event,
+        )
+        execute_native = getattr(adapter, "execute_native", None)
+        if callable(execute_native):
+            return execute_native(plan, req, runner=native_runner, context=ctx)
+        return native_runner(plan, req, context=ctx)
+    return adapter.execute(plan, req, data_root=data_root, study_id=study_id, cancel_event=cancel_event)
+
+
 def compute_svd_identifiability(
     *,
     adapter: MaterialAdapter,
@@ -472,6 +511,7 @@ def compute_svd_identifiability(
     assessment_policy: Mapping[str, Any],
     runtime_cache: dict[str, Any] | None = None,
     cancel_event: threading.Event | None = None,
+    native_runner: NativeRunRunner | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Compute whitened residual Jacobian SVD identifiability in encoded [0,1] space (A2/B3)."""
     rcache = runtime_cache if runtime_cache is not None else {}
@@ -521,8 +561,14 @@ def compute_svd_identifiability(
         )
         try:
             plan = adapter.plan(req)
-            artifacts = adapter.execute(
-                plan, req, data_root=data_root, study_id=study_id, cancel_event=cancel_event,
+            artifacts = _dispatch_adapter_execution(
+                adapter,
+                plan,
+                req,
+                data_root=data_root,
+                study_id=study_id,
+                cancel_event=cancel_event,
+                native_runner=native_runner,
             )
             bundle = adapter.collect(plan, artifacts, data_root=data_root, study_id=study_id)
             _verify_prediction_experiments(bundle, req, adapter.identity)
@@ -651,6 +697,7 @@ def execute_single_evaluation(
     extra_split_checks: Sequence[Mapping[str, Any]] = (),
     extra_warnings: Sequence[str] = (),
     runtime_cache: dict[str, Any] | None = None,
+    native_runner: NativeRunRunner | None = None,
 ) -> tuple[CalibrationEvaluationArtifact, ArtifactRefV1, ResidualEvaluationOutput]:
     """Execute validate -> plan -> execute -> collect -> residuals and persist CalibrationEvaluationArtifact."""
     rcache = runtime_cache if runtime_cache is not None else {}
@@ -718,7 +765,15 @@ def execute_single_evaluation(
                 )
             if cancel_event is not None and cancel_event.is_set():
                 raise MaterialStudyError("CANCELLED", "evaluate", {"reason": "USER_CANCEL"})
-            artifacts = adapter.execute(plan, req, data_root=data_root, study_id=study_id, cancel_event=cancel_event)
+            artifacts = _dispatch_adapter_execution(
+                adapter,
+                plan,
+                req,
+                data_root=data_root,
+                study_id=study_id,
+                cancel_event=cancel_event,
+                native_runner=native_runner,
+            )
             if split == "holdout":
                 executed_holdout_ids.extend(exp.experiment_id for exp in inputs)
             if cancel_event is not None and cancel_event.is_set():
@@ -815,6 +870,7 @@ def execute_single_evaluation(
             assessment_policy=assessment_policy,
             runtime_cache=rcache,
             cancel_event=cancel_event,
+            native_runner=native_runner,
         )
     if finalize is not None:
         finalize()
@@ -906,6 +962,7 @@ class MaterialBatchEvaluator(BatchEvaluator):
         cache_lookup: Callable[[str], CalibrationEvaluationArtifact | None],
         on_evaluation_recorded: Callable[[CalibrationEvaluationArtifact, ArtifactRefV1, str, str], None],
         on_progress: Callable[[Mapping[str, Any]], None] | None = None,
+        native_runner: NativeRunRunner | None = None,
     ) -> None:
         self.campaign_id = campaign_id
         self.study_id = study_id
@@ -929,6 +986,7 @@ class MaterialBatchEvaluator(BatchEvaluator):
         self.cache_lookup = cache_lookup
         self.on_evaluation_recorded = on_evaluation_recorded
         self.on_progress = on_progress
+        self.native_runner = native_runner
         self.evaluation_ids: list[str] = []
         self.completed_count = 0
         self.failed_count = 0
@@ -1009,6 +1067,7 @@ class MaterialBatchEvaluator(BatchEvaluator):
                 cancel_event=self.cancel_event,
                 compute_identifiability=False,
                 runtime_cache=self.runtime_cache,
+                native_runner=self.native_runner,
             )
             self.on_evaluation_recorded(artifact, eval_ref, req.point_id, req.id)
             self.evaluation_ids.append(eval_id)

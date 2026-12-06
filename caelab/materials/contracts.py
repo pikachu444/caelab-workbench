@@ -388,6 +388,8 @@ class CapabilityReport:
     optimizer_constraints: tuple[ConstraintSpec | Mapping[str, Any], ...] = ()
     supports_export: bool = False
     supports_apply: bool = False
+    supports_report_export: bool | None = None
+    supports_native_card: bool = False
     reason_codes: tuple[str, ...] = ()
     evidence_refs: tuple[ArtifactRefV1, ...] = ()
     schema_version: int = 1
@@ -400,8 +402,13 @@ class CapabilityReport:
         _require_nonempty_str(self.model_revision, "CapabilityReport.model_revision")
         if self.level not in _LEVELS:
             raise ValueError(f"CapabilityReport.level must be one of {sorted(_LEVELS)}, got {self.level!r}")
-        for flag in ("supported", "can_run", "differentiable", "supports_export", "supports_apply"):
+        for flag in ("supported", "can_run", "differentiable", "supports_export", "supports_apply", "supports_native_card"):
             _require_bool(getattr(self, flag), f"CapabilityReport.{flag}")
+        resolved_report = self.supports_export if self.supports_report_export is None else self.supports_report_export
+        _require_bool(resolved_report, "CapabilityReport.supports_report_export")
+        object.__setattr__(self, "supports_report_export", resolved_report)
+        if self.supports_native_card and not (self.supports_export or resolved_report):
+            object.__setattr__(self, "supports_export", True)
         if self.can_run and not self.supported:
             raise ValueError("CapabilityReport.can_run=True requires supported=True")
 
@@ -450,6 +457,8 @@ class CapabilityReport:
             "optimizer_constraints": [_constraint_to_dict(c) for c in self.optimizer_constraints],
             "supports_export": self.supports_export,
             "supports_apply": self.supports_apply,
+            "supports_report_export": bool(self.supports_report_export),
+            "supports_native_card": self.supports_native_card,
             "reason_codes": list(self.reason_codes),
             "evidence_refs": [item.to_dict() for item in self.evidence_refs],
         }
@@ -473,7 +482,12 @@ class CapabilityReport:
             "reason_codes",
             "evidence_refs",
         }
-        m = _require_exact_keys(data, required, context="CapabilityReport")
+        m = _require_exact_keys(
+            data,
+            required,
+            optional={"supports_report_export", "supports_native_card"},
+            context="CapabilityReport",
+        )
         _require_schema_version_v1(m["schema_version"])
         for seq_key in ("observable_capabilities", "optimizer_responses", "optimizer_constraints", "evidence_refs"):
             raw_seq = m[seq_key]
@@ -495,6 +509,8 @@ class CapabilityReport:
             optimizer_constraints=tuple(m["optimizer_constraints"]),
             supports_export=m["supports_export"],
             supports_apply=m["supports_apply"],
+            supports_report_export=m.get("supports_report_export"),
+            supports_native_card=m.get("supports_native_card", False),
             reason_codes=m["reason_codes"],
             evidence_refs=tuple(ArtifactRefV1.from_dict(item) for item in m["evidence_refs"]),
         )
@@ -621,9 +637,12 @@ class ModelDescriptorV1:
     parameter_specs: tuple[ParameterSpec, ...]
     observable_capabilities: tuple[ObservableCapability, ...] = ()
     conditions_schema_ref: ArtifactRefV1 | None = None
+    conditions_schema: Mapping[str, Any] | None = None
     level: str = "analytic"
     supports_export: bool = False
     supports_apply: bool = False
+    supports_report_export: bool | None = None
+    supports_native_card: bool = False
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -646,13 +665,25 @@ class ModelDescriptorV1:
 
         if self.conditions_schema_ref is not None and not isinstance(self.conditions_schema_ref, ArtifactRefV1):
             raise ValueError("ModelDescriptorV1.conditions_schema_ref must be None or ArtifactRefV1")
+        if self.conditions_schema is not None:
+            object.__setattr__(
+                self,
+                "conditions_schema",
+                _freeze_mapping(self.conditions_schema, context="ModelDescriptorV1.conditions_schema"),
+            )
         if self.level not in _LEVELS:
             raise ValueError(f"ModelDescriptorV1.level must be one of {sorted(_LEVELS)}, got {self.level!r}")
         _require_bool(self.supports_export, "ModelDescriptorV1.supports_export")
         _require_bool(self.supports_apply, "ModelDescriptorV1.supports_apply")
+        _require_bool(self.supports_native_card, "ModelDescriptorV1.supports_native_card")
+        resolved_report = self.supports_export if self.supports_report_export is None else self.supports_report_export
+        _require_bool(resolved_report, "ModelDescriptorV1.supports_report_export")
+        object.__setattr__(self, "supports_report_export", resolved_report)
+        if self.supports_native_card and not (self.supports_export or resolved_report):
+            object.__setattr__(self, "supports_export", True)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "model_id": self.model_id,
             "model_revision": self.model_revision,
@@ -664,7 +695,12 @@ class ModelDescriptorV1:
             "level": self.level,
             "supports_export": self.supports_export,
             "supports_apply": self.supports_apply,
+            "supports_report_export": bool(self.supports_report_export),
+            "supports_native_card": self.supports_native_card,
         }
+        if self.conditions_schema is not None:
+            out["conditions_schema"] = _to_plain_json(self.conditions_schema)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelDescriptorV1:
@@ -681,7 +717,12 @@ class ModelDescriptorV1:
             "supports_export",
             "supports_apply",
         }
-        m = _require_exact_keys(data, required, context="ModelDescriptorV1")
+        m = _require_exact_keys(
+            data,
+            required,
+            optional={"supports_report_export", "supports_native_card", "conditions_schema"},
+            context="ModelDescriptorV1",
+        )
         _require_schema_version_v1(m["schema_version"])
         for seq_key in ("parameter_specs", "observable_capabilities"):
             if isinstance(m[seq_key], (str, bytes, Mapping)) or not isinstance(m[seq_key], Sequence):
@@ -697,9 +738,12 @@ class ModelDescriptorV1:
             conditions_schema_ref=(
                 None if m["conditions_schema_ref"] is None else ArtifactRefV1.from_dict(m["conditions_schema_ref"])
             ),
+            conditions_schema=m.get("conditions_schema"),
             level=m["level"],
             supports_export=m["supports_export"],
             supports_apply=m["supports_apply"],
+            supports_report_export=m.get("supports_report_export"),
+            supports_native_card=m.get("supports_native_card", False),
         )
 
 

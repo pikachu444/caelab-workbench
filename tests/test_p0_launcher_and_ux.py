@@ -147,7 +147,8 @@ def test_material_study_menu_loads_korean_font_and_readable_provenance(qt_app, m
             ("연구 폴더명", "untitled.caemat.json"),
             ("재료 모델", "B-VIS-TRS-1 (점탄성 2항 Prony + WLF)"),
             ("계산 엔진", "caelab.prony_trs v1.0.0"),
-            ("솔버 카드 내보내기", "지원"),
+            ("보고서 내보내기", "지원"),
+            ("솔버 카드 내보내기", "미지원"),
             ("열린 문서 적용", "미지원"),
         ]
         assert not re.search(r"[0-9a-f]{64}|\{|[\\/]", visible)
