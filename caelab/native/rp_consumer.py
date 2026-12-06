@@ -267,15 +267,15 @@ def prepare_rp_handoff(
     artifacts_dir.mkdir(parents=True, exist_ok=False)
 
     copied_entries: list[dict[str, Any]] = []
-    used_names: set[str] = set()
+    used_names_cf: set[str] = set()
     for role, src_path in chosen:
         rel_name = src_path.name
         target_name = rel_name
         suffix_idx = 1
-        while target_name in used_names:
+        while target_name.casefold() in used_names_cf:
             target_name = f"{suffix_idx:02d}_{rel_name}"
             suffix_idx += 1
-        used_names.add(target_name)
+        used_names_cf.add(target_name.casefold())
         dest = (artifacts_dir / target_name).resolve()
         _safe_child(artifacts_dir, dest)
         shutil.copy2(src_path, dest)

@@ -1527,17 +1527,24 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             search_batches = list(getattr(dispatcher, "collected_search_batches", ()) or ())
                             if profile_ref is not None and search_batches:
                                 assessed_batches: list[dict[str, Any]] = []
+                                raw_decisions = list(dispatcher.collected_decisions)
                                 for batch_idx, (batch_plan, batch_specs) in enumerate(search_batches):
-                                    batch_assessed = provider_steps.evaluate_retrieval_profile(
-                                        profile_ref,
-                                        batch_plan,
-                                        batch_specs,
-                                        assessment_trace_root=asset_root,
-                                        assessment_rel_path=f"requests/{request_id}/assessment_trace_tools_{batch_idx}.json",
-                                        explicit_facets={"solver": origin["solver_id"]} if origin.get("solver_id") else None,
+                                    batch_assessed = (
+                                        provider_steps.evaluate_retrieval_profile(
+                                            profile_ref,
+                                            batch_plan,
+                                            batch_specs,
+                                            assessment_trace_root=asset_root,
+                                            assessment_rel_path=f"requests/{request_id}/assessment_trace_tools_{batch_idx}.json",
+                                            explicit_facets={"solver": origin["solver_id"]} if origin.get("solver_id") else None,
+                                        )
+                                        if batch_specs
+                                        else None
                                     )
                                     if batch_assessed is not None:
                                         assessed_batches.append(batch_assessed.to_dict())
+                                    elif batch_idx < len(raw_decisions):
+                                        assessed_batches.append(raw_decisions[batch_idx].to_dict())
                                 if assessed_batches:
                                     existing_decisions = [
                                         d for d in existing_decisions
@@ -1545,7 +1552,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                                     ]
                                     existing_decisions.extend(assessed_batches)
                                 else:
-                                    for dec in dispatcher.collected_decisions:
+                                    for dec in raw_decisions:
                                         existing_decisions.append(dec.to_dict())
                             elif profile_ref is not None and dispatcher.collected_corpus_specs:
                                 tool_specs = list(dispatcher.collected_corpus_specs.values())

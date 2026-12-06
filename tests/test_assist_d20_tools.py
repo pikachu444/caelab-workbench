@@ -705,6 +705,18 @@ def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
         assert "[REDACTED]" in (run_err.error or "")
         assert dummy_key not in json.dumps(run_err.events, ensure_ascii=False)
 
+        # 1b. TimeoutError carrying API key is also redacted from probe, result, and events
+        class _TimeoutProvider(_ErrProvider):
+            def step(self, messages, *, tools, deadline=None, cancel=None):
+                raise TimeoutError(f"timed out calling key={dummy_key} Bearer {dummy_key}")
+
+        tp = _TimeoutProvider()
+        t_res = provider_steps.run_grounded_request(provider=tp, dispatcher=disp, system_prompt="sys", user_prompt="check")
+        assert t_res.status == "timed_out"
+        assert dummy_key not in (t_res.error or "")
+        assert dummy_key not in json.dumps(t_res.events, ensure_ascii=False)
+        assert "[REDACTED]" in (t_res.error or "")
+
     test_probe_and_grounded()
 
     # 2. evidence.query_field must return POLICY_DENIED when allowed_result_projections is empty before store lookup
@@ -764,6 +776,9 @@ def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
     for call_msgs in follow_provider.seen_messages:
         total_chars = sum(len(str(m.get("content") or "")) for m in call_msgs)
         assert total_chars <= query_tools.MAX_PROMPT_CHARS
+    # Second round tool JSON must stay intact & parseable (not erased to "")
+    tool_msgs = [m for m in follow_provider.seen_messages[-1] if m.get("role") == "tool"]
+    assert tool_msgs and json.loads(tool_msgs[-1]["content"])["status"] == "ok"
 
     # 4a. knowledge_search without a built corpus handles check_cancelled cleanly without TypeError
     fb_disp = query_tools.QueryToolDispatcher(
@@ -819,3 +834,35 @@ def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
     q2_sha = canonical_sha256(prepare_query("newton stabilization stiffness", explicit_facets={"solver": "calculix"}).to_dict())
     assert q1_sha in decision_shas
     assert q2_sha in decision_shas
+
+    # 4c. Mixed 1-hit CalculiX + 0-hit Radioss search retains BOTH decisions
+    mixed_provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                {"id": "m1", "type": "function", "function": {"name": "knowledge_search", "arguments": "{}"}},
+                {"id": "m2", "type": "function", "function": {"name": "knowledge_search", "arguments": "{}"}},
+            ]},
+            tool_calls=(
+                query_tools.ToolCallV1("m1", "knowledge.search", {"query": "penalty contact convergence", "solver": "calculix"}),
+                query_tools.ToolCallV1("m2", "knowledge.search", {"query": "contact interface", "solver": "radioss"}),
+            ),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "CalculiX 근거만 존재 [근거: calculix-contact:c0001]"},
+            final_text="CalculiX 근거만 존재 [근거: calculix-contact:c0001]",
+        ),
+    ])
+    monkeypatch.setattr(experts, "get_provider", lambda _pid=None: mixed_provider)
+    disc_mixed = tmp_path / "mixed_hit_zero.json"
+    doc_mz = discussions.create_discussion(disc_mixed)
+    doc_mz = discussions.ask_discussion(
+        disc_mixed,
+        "Compare CalculiX and Radioss contact",
+        template_id="theory",
+        question_scope="theory",
+        retrieval_assessment_profile_ref=profile_ref,
+        expected_revision=doc_mz["revision"],
+    )
+    mz_shas = {d.get("query_plan_sha256") for d in (doc_mz["turns"][-1].get("retrieval_decisions") or [])}
+    rad_sha = canonical_sha256(prepare_query("contact interface", explicit_facets={"solver": "radioss"}).to_dict())
+    assert q1_sha in mz_shas and rad_sha in mz_shas

@@ -214,3 +214,23 @@ def test_rp_handoff_avoids_duplicate_and_prefixed_filename_collision(tmp_path):
         staged = Path(out["handoff_dir"]) / item["relative_path"]
         assert staged.is_file()
         assert rp_consumer._sha256_file(staged) == item["sha256"]
+
+    # Case-variant collision on Windows NTFS: Mesh.vtu + mesh.vtu must not overwrite
+    runs_cf = tmp_path / "runs_cf"
+    cf_run_dir = runs_cf / "run-cf"
+    cf_derived = runs_cf / ".derived" / "run-cf" / "op1" / "artifacts"
+    cf_run_dir.mkdir(parents=True)
+    cf_derived.mkdir(parents=True)
+    (cf_run_dir / "Mesh.vtu").write_bytes(b"<VTKFile>UPPER</VTKFile>")
+    (cf_derived / "mesh.vtu").write_bytes(b"<VTKFile>LOWER</VTKFile>")
+    out_cf = rp_consumer.prepare_rp_handoff(
+        SimpleNamespace(id="run-cf", solver_id="opencourant", workdir=cf_run_dir, units={}, unit_source="declared"),
+        tmp_path / "rp_out_cf",
+        launch_id="collision-cf-1",
+    )
+    m_cf = json.loads(Path(out_cf["handoff_file"]).read_text(encoding="utf-8"))
+    assert len(m_cf["files"]) == 2
+    assert len({f["relative_path"].casefold() for f in m_cf["files"]}) == 2
+    for item in m_cf["files"]:
+        staged = Path(out_cf["handoff_dir"]) / item["relative_path"]
+        assert rp_consumer._sha256_file(staged) == item["sha256"]

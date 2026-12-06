@@ -231,7 +231,8 @@ def _enforce_messages_char_budget(
         excess = _total() - max_chars
         progressed = False
         tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("content")]
-        for idx in tool_indices:
+        latest_tool = tool_indices[-1] if tool_indices else -1
+        for idx in tool_indices[:-1]:
             cur_len = len(str(out[idx]["content"]))
             if cur_len > 8:
                 progressed = _trim_at(idx, min(excess, cur_len))
@@ -239,12 +240,32 @@ def _enforce_messages_char_budget(
                     break
         if progressed:
             continue
-        non_sys = [i for i in range(len(out) - 1, -1, -1) if out[i].get("role") != "system" and isinstance(out[i].get("content"), str) and out[i].get("content")]
+        non_sys = [
+            i for i in range(len(out) - 1, -1, -1)
+            if out[i].get("role") in ("user", "assistant")
+            and isinstance(out[i].get("content"), str)
+            and out[i].get("content")
+        ]
         for idx in non_sys:
             cur_len = len(str(out[idx]["content"]))
-            progressed = _trim_at(idx, min(excess, cur_len))
-            if progressed:
-                break
+            min_keep = 64 if cur_len > 128 and cur_len - excess >= 64 else 0
+            can_drop = min(excess, cur_len - min_keep)
+            if can_drop > 0:
+                progressed = _trim_at(idx, can_drop)
+                if progressed:
+                    break
+        if progressed:
+            continue
+        if latest_tool >= 0 and isinstance(out[latest_tool].get("content"), str) and out[latest_tool]["content"]:
+            cur_len = len(str(out[latest_tool]["content"]))
+            keep_budget = max(0, cur_len - excess)
+            raw_tool = str(out[latest_tool]["content"])
+            wrapped = json.dumps({"truncated": True, "excerpt": raw_tool[: max(0, keep_budget - 40)]}, ensure_ascii=False)
+            if len(wrapped) <= keep_budget:
+                out[latest_tool]["content"] = wrapped
+                progressed = True
+            else:
+                progressed = _trim_at(latest_tool, min(excess, cur_len))
         if not progressed:
             for idx in range(len(out)):
                 if isinstance(out[idx].get("content"), str) and out[idx].get("content"):
@@ -1130,17 +1151,21 @@ def run_grounded_request(
             )
         except TimeoutError as exc:
             provider_elapsed += max(0.0, time.monotonic() - call_started)
+            safe_timeout = _redact_secret_text(
+                str(exc),
+                secrets=[str(getattr(provider, "api_key", "") or "")],
+            )
             events.append({
                 "stage": "provider",
                 "status": "timed_out",
                 "round": rounds,
-                "error": str(exc),
+                "error": safe_timeout,
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(
                 status="timed_out",
                 reply="",
-                error=str(exc) or "공급자 호출 시간이 초과되었습니다.",
+                error=safe_timeout or "공급자 호출 시간이 초과되었습니다.",
                 rounds=rounds,
                 tool_call_count=calls_used,
                 provider_seconds=provider_elapsed,
@@ -1151,11 +1176,15 @@ def run_grounded_request(
             )
         except RuntimeError as exc:
             provider_elapsed += max(0.0, time.monotonic() - call_started)
+            safe_rt = _redact_secret_text(
+                str(exc),
+                secrets=[str(getattr(provider, "api_key", "") or "")],
+            )
             if "cancel" in str(exc).lower():
                 return GroundedRunResult(
                     status="cancelled",
                     reply="",
-                    error=str(exc),
+                    error=safe_rt,
                     rounds=rounds,
                     tool_call_count=calls_used,
                     provider_seconds=provider_elapsed,
