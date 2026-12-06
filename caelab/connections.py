@@ -100,6 +100,11 @@ PROGRAMS: tuple[ProgramSpec, ...] = (
         ("paraview",),
         "결과 후처리의 본선 프로그램.",
     ),
+    ProgramSpec(
+        "opencourant_rp", "OpenCourantRP", "postprocessor", "CAELAB_OPENCOURANT_RP",
+        ("OpenCourantRP.exe", "opencourantrp.exe", "OpenCourantRP", "opencourantrp"),
+        "OpenCourantRP 외부 후처리 연동 슬롯 (선택 프로그램).",
+    ),
 )
 
 

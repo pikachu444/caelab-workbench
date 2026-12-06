@@ -1165,6 +1165,8 @@ def search_corpus(
     query_language: str = "auto",
     explicit_facets: Mapping[str, Any] | None = None,
     source_review_refs: Sequence[ArtifactRefV1 | Mapping[str, Any]] = (),
+    check_cancelled: Callable[[], Any] | None = None,
+    deadline: float | None = None,
 ) -> tuple[QueryPlan, list[CorpusChunkSpec], RetrievalDecisionV1]:
     """Search a built corpus index using QueryPlan + cae-small-bm25-hash-v1 and return RetrievalDecisionV1."""
     facets = dict(explicit_facets or {})
@@ -1173,13 +1175,20 @@ def search_corpus(
     if edition and "edition" not in facets:
         facets["edition"] = edition
 
+    class _CancelEventProxy:
+        @staticmethod
+        def is_set() -> bool:
+            return check_cancelled is not None and bool(check_cancelled())
+
+    cancel_proxy = _CancelEventProxy() if check_cancelled is not None else None
     plan = prepare_query(question, query_language=query_language, explicit_facets=facets or None)
-    index, _ = load_corpus_bundle(root_or_index_dir)
+    index, _ = load_corpus_bundle(root_or_index_dir, check_cancelled=check_cancelled)
     target_solver = normalize_solver(facets.get("solver"))
     target_edition = facets.get("edition")
     hits = search_hybrid_with_plan(
         index, plan, embedder=rag.HashingEmbedder(), reranker=rag.LexicalReranker(),
         limit=limit, solver=target_solver, edition=target_edition,
+        cancel_event=cancel_proxy, deadline=deadline,
     )
     matched_specs = [chunk.corpus_chunk for chunk in hits]
     # Keep mismatches in the decision only, where their source tags explain the empty results.

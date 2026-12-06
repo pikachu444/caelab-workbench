@@ -141,9 +141,27 @@ class ExpertProvider:
 
     id = "base"
     name = "전문가 공급자"
+    model = ""
+    endpoint = ""
 
     def availability(self) -> tuple[bool, str]:
         return False, "구성되지 않았습니다."
+
+    def capabilities(self):
+        from .provider_steps import ProviderCapabilities
+
+        ok, reason = self.availability()
+        return ProviderCapabilities(
+            provider_id=getattr(self, "id", "base"),
+            model_id=str(getattr(self, "model", "") or ""),
+            transport_mode="prompt_only",
+            supported_tool_schema_version=None,
+            max_context=None,
+            configured=bool(ok),
+            probe_status="unsupported" if ok else "not_run",
+            verification_level="contract-verified",
+            probe_reason=None if ok else (reason or None),
+        )
 
     def discuss(self, prompt: str) -> str:  # pragma: no cover - interface
         raise NotImplementedError
@@ -167,18 +185,74 @@ class UnavailableProvider(ExpertProvider):
 
 
 class OpenScienceProvider(ExpertProvider):
-    """Prompt-only use of the operator's existing signed-in Windows CLI."""
+    """OpenScience Windows CLI transport (prompt_only default; optional structured_action)."""
 
     id = "openscience"
     name = "OpenScience (ChatGPT 구독)"
 
-    def __init__(self):
+    def __init__(self, *, structured_action: bool | None = None):
         from .openscience import SubscriptionTransport
+
         self.transport = SubscriptionTransport()
         self.model = self.transport.model
+        if structured_action is None:
+            flag = os.environ.get("CAELAB_OPENSCIENCE_STRUCTURED_ACTION", "").strip().lower()
+            self.structured_action = flag in {"1", "true", "yes"}
+        else:
+            self.structured_action = bool(structured_action)
 
     def availability(self) -> tuple[bool, str]:
         return self.transport.availability()
+
+    def capabilities(self):
+        from .provider_steps import (
+            ProviderCapabilities,
+            compute_probe_fingerprint,
+            get_cached_probe,
+        )
+        from .query_tools import TOOL_SCHEMA_VERSION
+
+        ok, reason = self.availability()
+        if not self.structured_action:
+            return ProviderCapabilities(
+                provider_id=self.id,
+                model_id=str(self.model or ""),
+                transport_mode="prompt_only",
+                supported_tool_schema_version=None,
+                max_context=None,
+                configured=bool(ok),
+                probe_status="unsupported" if ok else "not_run",
+                verification_level="contract-verified",
+                probe_reason="프롬프트 전용 모드 (structured_action 비활성화)" if ok else reason,
+            )
+        fp = compute_probe_fingerprint(
+            provider_id=self.id,
+            endpoint="cli://openscience",
+            model_id=str(self.model or ""),
+            transport_mode="structured_action",
+        )
+        cached = get_cached_probe(fp) if ok else None
+        return ProviderCapabilities(
+            provider_id=self.id,
+            model_id=str(self.model or ""),
+            transport_mode="structured_action",
+            supported_tool_schema_version=TOOL_SCHEMA_VERSION,
+            max_context=None,
+            configured=bool(ok),
+            probe_status=cached["probe_status"] if cached else "not_run",
+            last_probe_at=cached.get("last_probe_at") if cached else None,
+            verification_level=cached.get("verification_level", "contract-verified") if cached else "contract-verified",
+            probe_fingerprint=fp,
+            probe_reason=cached.get("probe_reason") if cached else (None if ok else reason),
+        )
+
+    def step(self, messages, *, tools, deadline=None, cancel=None):
+        if not self.structured_action:
+            raise RuntimeError("structured_action is disabled on this OpenScienceProvider")
+        from .provider_steps import OpenScienceStructuredAdapter
+
+        adapter = OpenScienceStructuredAdapter(self.discuss)
+        return adapter.step(messages, tools=tools, deadline=deadline, cancel=cancel)
 
     def discuss(self, prompt: str) -> str:
         return self.transport.discuss(prompt)
@@ -187,7 +261,40 @@ class OpenScienceProvider(ExpertProvider):
         self.transport.cancel()
 
 
-class OpenAICompatibleProvider(ExpertProvider):
+class _NativeToolsCapabilityMixin:
+    """Shared ProviderCapabilities & probe-fingerprint computation for tool-capable providers."""
+
+    def _native_capabilities(self, *, endpoint: str, model: str, ok: bool, reason: str):
+        from .provider_steps import (
+            ProviderCapabilities,
+            compute_probe_fingerprint,
+            get_cached_probe,
+        )
+        from .query_tools import TOOL_SCHEMA_VERSION
+
+        fp = compute_probe_fingerprint(
+            provider_id=self.id,
+            endpoint=endpoint,
+            model_id=model,
+            transport_mode="native_tools",
+        )
+        cached = get_cached_probe(fp) if ok else None
+        return ProviderCapabilities(
+            provider_id=self.id,
+            model_id=model,
+            transport_mode="native_tools",
+            supported_tool_schema_version=TOOL_SCHEMA_VERSION,
+            max_context=None,
+            configured=bool(ok),
+            probe_status=cached["probe_status"] if cached else "not_run",
+            last_probe_at=cached.get("last_probe_at") if cached else None,
+            verification_level=cached.get("verification_level", "contract-verified") if cached else "contract-verified",
+            probe_fingerprint=fp,
+            probe_reason=cached.get("probe_reason") if cached else (None if ok else reason),
+        )
+
+
+class OpenAICompatibleProvider(_NativeToolsCapabilityMixin, ExpertProvider):
     """OpenAI-compatible chat endpoint (local LLM included).
 
     Enabled only by explicit env configuration:
@@ -198,20 +305,55 @@ class OpenAICompatibleProvider(ExpertProvider):
 
     id = "openai_compatible"
     name = "OpenAI 호환 엔드포인트"
+    _default_endpoint = ""
+    _default_model = ""
+    _require_api_key = False
+    _env_key_names: tuple[str, ...] = ()
 
     def __init__(self) -> None:
-        self.endpoint = os.environ.get("CAELAB_EXPERT_ENDPOINT", "").rstrip("/")
-        self.model = os.environ.get("CAELAB_EXPERT_MODEL", "")
-        self.api_key = os.environ.get("CAELAB_EXPERT_API_KEY", "")
+        env_endpoint = os.environ.get("CAELAB_EXPERT_ENDPOINT", "").strip().rstrip("/")
+        env_model = os.environ.get("CAELAB_EXPERT_MODEL", "").strip()
+        self.endpoint = env_endpoint or self._default_endpoint
+        self.model = env_model or self._default_model
+        key = os.environ.get("CAELAB_EXPERT_API_KEY", "").strip()
+        if not key:
+            for env_name in self._env_key_names:
+                candidate = os.environ.get(env_name, "").strip()
+                if candidate:
+                    key = candidate
+                    break
+        self.api_key = key
         self.timeout_seconds = 300
 
     def availability(self) -> tuple[bool, str]:
         if not self.endpoint or not self.model:
             return False, (
-                "엔드포인트가 설정되지 않았습니다 "
-                "(CAELAB_EXPERT_ENDPOINT, CAELAB_EXPERT_MODEL 환경변수)."
+                f"{self.name} 엔드포인트 또는 모델이 설정되지 않았습니다 "
+                "(CAELAB_EXPERT_ENDPOINT, CAELAB_EXPERT_MODEL)."
             )
+        if self._require_api_key and not self.api_key:
+            envs = ", ".join(("CAELAB_EXPERT_API_KEY", *self._env_key_names))
+            return False, f"{self.name} API 키가 설정되지 않았습니다 ({envs})."
         return True, f"엔드포인트 {self.endpoint}, 모델 {self.model}"
+
+    def capabilities(self):
+        ok, reason = self.availability()
+        return self._native_capabilities(endpoint=self.endpoint, model=self.model, ok=ok, reason=reason)
+
+    def _adapter(self):
+        from .provider_steps import ChatToolsAdapter
+
+        return ChatToolsAdapter(
+            endpoint=self.endpoint,
+            model=self.model,
+            api_key=self.api_key,
+        )
+
+    def step(self, messages, *, tools, deadline=None, cancel=None):
+        ok, reason = self.availability()
+        if not ok:
+            raise RuntimeError(reason)
+        return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel)
 
     def discuss(self, prompt: str) -> str:
         ok, reason = self.availability()
@@ -239,21 +381,220 @@ class OpenAICompatibleProvider(ExpertProvider):
         return data["choices"][0]["message"]["content"]
 
 
+class LocalLLMProvider(OpenAICompatibleProvider):
+    """Local OpenAI-compatible server (Ollama / vLLM / LM Studio)."""
+
+    id = "local_llm"
+    name = "로컬 LLM (Ollama · OpenAI 호환)"
+    _default_endpoint = "http://127.0.0.1:11434/v1"
+    _default_model = "llama3.1"
+    _require_api_key = False
+    _env_key_names = ()
+
+
+class OpenAIProvider(OpenAICompatibleProvider):
+    """OpenAI API provider with native function calling."""
+
+    id = "openai"
+    name = "OpenAI"
+    _default_endpoint = "https://api.openai.com/v1"
+    _default_model = "gpt-4o-mini"
+    _require_api_key = True
+    _env_key_names = ("OPENAI_API_KEY",)
+
+
+class OpenRouterProvider(OpenAICompatibleProvider):
+    """OpenRouter OpenAI-compatible API provider with native tool calling."""
+
+    id = "openrouter"
+    name = "OpenRouter"
+    _default_endpoint = "https://openrouter.ai/api/v1"
+    _default_model = "openai/gpt-4o-mini"
+    _require_api_key = True
+    _env_key_names = ("OPENROUTER_API_KEY",)
+
+
+class AnthropicProvider(_NativeToolsCapabilityMixin, ExpertProvider):
+    """Anthropic Claude Messages API provider with native tool calling."""
+
+    id = "anthropic"
+    name = "Anthropic Claude"
+
+    def __init__(self) -> None:
+        self.endpoint = (os.environ.get("CAELAB_EXPERT_ENDPOINT", "").strip() or "https://api.anthropic.com").rstrip("/")
+        self.model = os.environ.get("CAELAB_EXPERT_MODEL", "").strip() or "claude-sonnet-4-20250514"
+        self.api_key = (
+            os.environ.get("CAELAB_EXPERT_API_KEY", "").strip()
+            or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        )
+        self.timeout_seconds = 300
+
+    def availability(self) -> tuple[bool, str]:
+        if not self.endpoint or not self.model:
+            return False, "Anthropic Claude 엔드포인트 또는 모델이 설정되지 않았습니다."
+        if not self.api_key:
+            return False, "Anthropic Claude API 키가 설정되지 않았습니다 (CAELAB_EXPERT_API_KEY, ANTHROPIC_API_KEY)."
+        return True, f"Anthropic {self.endpoint}, 모델 {self.model}"
+
+    def capabilities(self):
+        ok, reason = self.availability()
+        return self._native_capabilities(endpoint=self.endpoint, model=self.model, ok=ok, reason=reason)
+
+    def _adapter(self):
+        from .provider_steps import AnthropicMessagesAdapter
+
+        return AnthropicMessagesAdapter(endpoint=self.endpoint, model=self.model, api_key=self.api_key)
+
+    def step(self, messages, *, tools, deadline=None, cancel=None):
+        ok, reason = self.availability()
+        if not ok:
+            raise RuntimeError(reason)
+        return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel)
+
+    def discuss(self, prompt: str) -> str:
+        ok, reason = self.availability()
+        if not ok:
+            raise RuntimeError(reason)
+        step = self._adapter().step(
+            [
+                {"role": "system", "content": "당신은 CAE 전문가입니다. 주어진 근거 안의 수치만 인용하고, 계산값을 새로 만들지 마세요."},
+                {"role": "user", "content": prompt},
+            ],
+            tools=(),
+            deadline=None,
+            cancel=None,
+        )
+        if step.protocol_error:
+            raise RuntimeError(step.protocol_error)
+        return step.final_text or ""
+
+
+class GeminiProvider(_NativeToolsCapabilityMixin, ExpertProvider):
+    """Google Gemini API provider with native function calling."""
+
+    id = "gemini"
+    name = "Google Gemini"
+
+    def __init__(self) -> None:
+        self.endpoint = (
+            os.environ.get("CAELAB_EXPERT_ENDPOINT", "").strip()
+            or "https://generativelanguage.googleapis.com"
+        ).rstrip("/")
+        self.model = os.environ.get("CAELAB_EXPERT_MODEL", "").strip() or "gemini-2.5-flash"
+        self.api_key = (
+            os.environ.get("CAELAB_EXPERT_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+        )
+        self.timeout_seconds = 300
+
+    def availability(self) -> tuple[bool, str]:
+        if not self.endpoint or not self.model:
+            return False, "Google Gemini 엔드포인트 또는 모델이 설정되지 않았습니다."
+        if not self.api_key:
+            return False, "Google Gemini API 키가 설정되지 않았습니다 (CAELAB_EXPERT_API_KEY, GEMINI_API_KEY)."
+        return True, f"Gemini {self.endpoint}, 모델 {self.model}"
+
+    def capabilities(self):
+        ok, reason = self.availability()
+        return self._native_capabilities(endpoint=self.endpoint, model=self.model, ok=ok, reason=reason)
+
+    def _adapter(self):
+        from .provider_steps import GeminiGenerateContentAdapter
+
+        return GeminiGenerateContentAdapter(endpoint=self.endpoint, model=self.model, api_key=self.api_key)
+
+    def step(self, messages, *, tools, deadline=None, cancel=None):
+        ok, reason = self.availability()
+        if not ok:
+            raise RuntimeError(reason)
+        return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel)
+
+    def discuss(self, prompt: str) -> str:
+        ok, reason = self.availability()
+        if not ok:
+            raise RuntimeError(reason)
+        step = self._adapter().step(
+            [
+                {"role": "system", "content": "당신은 CAE 전문가입니다. 주어진 근거 안의 수치만 인용하고, 계산값을 새로 만들지 마세요."},
+                {"role": "user", "content": prompt},
+            ],
+            tools=(),
+            deadline=None,
+            cancel=None,
+        )
+        if step.protocol_error:
+            raise RuntimeError(step.protocol_error)
+        return step.final_text or ""
+
+
+PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
+    {"id": "none", "name": "사용 안 함", "default_endpoint": "", "default_model": "", "env_key": "", "needs_key": "optional"},
+    {"id": "openai", "name": "OpenAI (API 키)", "default_endpoint": "https://api.openai.com/v1", "default_model": "gpt-4o-mini", "env_key": "OPENAI_API_KEY", "needs_key": "required"},
+    {"id": "anthropic", "name": "Anthropic Claude (API 키)", "default_endpoint": "https://api.anthropic.com", "default_model": "claude-sonnet-4-20250514", "env_key": "ANTHROPIC_API_KEY", "needs_key": "required"},
+    {"id": "gemini", "name": "Google Gemini (API 키)", "default_endpoint": "https://generativelanguage.googleapis.com", "default_model": "gemini-2.5-flash", "env_key": "GEMINI_API_KEY", "needs_key": "required"},
+    {"id": "openrouter", "name": "OpenRouter (API 키)", "default_endpoint": "https://openrouter.ai/api/v1", "default_model": "openai/gpt-4o-mini", "env_key": "OPENROUTER_API_KEY", "needs_key": "required"},
+    {"id": "local_llm", "name": "로컬 LLM (Ollama · OpenAI 호환)", "default_endpoint": "http://127.0.0.1:11434/v1", "default_model": "llama3.1", "env_key": "", "needs_key": "optional"},
+    {"id": "openai_compatible", "name": "OpenAI 호환 엔드포인트 (직접 입력)", "default_endpoint": "", "default_model": "", "env_key": "CAELAB_EXPERT_API_KEY", "needs_key": "optional"},
+    {"id": "openscience", "name": "OpenScience (ChatGPT 구독)", "default_endpoint": "", "default_model": "", "env_key": "", "needs_key": "optional"},
+)
+
+
+def list_provider_presets() -> list[dict[str, str]]:
+    """Return UI descriptors for user-selectable AI expert providers."""
+    return [dict(item) for item in PROVIDER_PRESETS]
+
+
+def configure_provider_runtime(
+    *,
+    provider_id: str,
+    endpoint: str = "",
+    model: str = "",
+    api_key: str = "",
+) -> dict[str, Any]:
+    """Configure runtime env vars safely without writing secrets to disk or discussion JSON."""
+    pid = (provider_id or "none").strip()
+    os.environ["CAELAB_EXPERT_PROVIDER"] = pid
+    os.environ["CAELAB_EXPERT_ENDPOINT"] = (endpoint or "").strip()
+    os.environ["CAELAB_EXPERT_MODEL"] = (model or "").strip()
+    os.environ["CAELAB_EXPERT_API_KEY"] = api_key or ""
+    return current_provider_configuration()
+
+
+def current_provider_configuration() -> dict[str, Any]:
+    """Return runtime provider configuration without exposing raw secret strings."""
+    return {
+        "provider_id": os.environ.get("CAELAB_EXPERT_PROVIDER", "").strip() or "none",
+        "endpoint": os.environ.get("CAELAB_EXPERT_ENDPOINT", "").strip(),
+        "model": os.environ.get("CAELAB_EXPERT_MODEL", "").strip(),
+        "has_api_key": bool(os.environ.get("CAELAB_EXPERT_API_KEY", "").strip()),
+    }
+
+
 def get_provider(provider_id: str | None = None) -> ExpertProvider:
     """Resolve the configured provider; default is honestly unavailable."""
-    chosen = provider_id or os.environ.get("CAELAB_EXPERT_PROVIDER", "")
+    chosen = (provider_id or os.environ.get("CAELAB_EXPERT_PROVIDER", "")).strip()
     if chosen == "none":
         return UnavailableProvider("선택한 전문가 공급자가 없습니다.")
     if chosen == "openscience":
         return OpenScienceProvider()
     if chosen == "openai_compatible":
         return OpenAICompatibleProvider()
+    if chosen == "local_llm":
+        return LocalLLMProvider()
+    if chosen == "openai":
+        return OpenAIProvider()
+    if chosen == "openrouter":
+        return OpenRouterProvider()
+    if chosen == "anthropic":
+        return AnthropicProvider()
+    if chosen == "gemini":
+        return GeminiProvider()
     if chosen:
         return UnavailableProvider(f"알 수 없는 전문가 공급자입니다: {chosen}")
     return UnavailableProvider(
-        "설정된 전문가 공급자가 없습니다. CAELAB_EXPERT_PROVIDER 환경변수로 "
-        "openscience 또는 openai_compatible을 지정하세요. 임의로 유료 API를 "
-        "사용하지 않습니다."
+        "설정된 전문가 공급자가 없습니다. 연결 설정 또는 CAELAB_EXPERT_PROVIDER 환경변수로 "
+        "공급자를 지정하세요. 임의로 유료 API를 사용하지 않습니다."
     )
 
 

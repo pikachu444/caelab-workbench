@@ -6,6 +6,7 @@ import copy
 import html
 import hashlib
 import inspect
+import json
 import os
 import queue
 import sys
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
+from caelab.assist import experts, provider_steps
 from caelab.workbench import Workbench
 from .theme import (UI_FONT_STACK, MONO_FONT_STACK, build_stylesheet, current_theme_mode, get_palette,
                     register_theme_listener, status_badge_style, theme_toggle_label, toggle_theme_mode)
@@ -153,6 +155,11 @@ class ExpertWindow(QMainWindow):
         heading_font.setBold(True)
         self.heading.setFont(heading_font)
         top.addWidget(self.heading, 1)
+        self.trace_button = QPushButton('도구·근거 추적')
+        self.trace_button.setObjectName('trace_drawer_button')
+        self.trace_button.setToolTip('요청별 도구 호출, 인용 출처, 검증 수준(실공급자 검증 vs 계약 검증)을 확인합니다.')
+        self.trace_button.clicked.connect(self.show_trace_drawer)
+        top.addWidget(self.trace_button)
         self.settings = QPushButton('연결 설정')
         self.settings.clicked.connect(self.configure_provider)
         top.addWidget(self.settings)
@@ -200,7 +207,8 @@ class ExpertWindow(QMainWindow):
         self.scope_combo = QComboBox()
         self.scope_combo.setObjectName('scope_combo')
         self.scope_combo.setAccessibleName('이번 질문의 범위')
-        self.scope_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.scope_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.scope_combo.setMinimumContentsLength(10)
         self.scope_combo.setToolTip('결과·사례 분석은 첨부 자료와 함께 질문하고, 이론·문헌 자문은 첨부 없이 일반 이론·문헌을 질문합니다.')
         for label, value in _QUESTION_SCOPE_LABELS:
             self.scope_combo.addItem(label, value)
@@ -209,12 +217,26 @@ class ExpertWindow(QMainWindow):
         options_line.addWidget(QLabel('다음 역할'))
         self.role = QComboBox()
         self.role.setAccessibleName('이번 질문의 전문가 역할')
-        self.role.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.role.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.role.setMinimumContentsLength(10)
         self.role.setToolTip('지금 작성하는 다음 질문에 적용됩니다. 이전 답변의 역할은 바뀌지 않습니다.')
         for template in self.workbench.expert_templates():
             self.role.addItem(template.name, template.id)
         self.role.currentIndexChanged.connect(self._on_role_changed)
         options_line.addWidget(self.role)
+        options_line.addWidget(QLabel('관련성 판정'))
+        self.retrieval_profile_combo = QComboBox()
+        self.retrieval_profile_combo.setObjectName('retrieval_profile_combo')
+        self.retrieval_profile_combo.setAccessibleName('근거 관련성 판정 프로필')
+        self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.retrieval_profile_combo.setMinimumContentsLength(10)
+        self.retrieval_profile_combo.setToolTip('문헌 검색 후보에 적용할 검증 프로필(retrieval_assessment_profile_ref)을 선택합니다.')
+        for idx, entry in enumerate(provider_steps.list_retrieval_profiles()):
+            self.retrieval_profile_combo.addItem(entry['label'], entry['ref'])
+            if entry.get('tooltip'):
+                self.retrieval_profile_combo.setItemData(idx, entry['tooltip'], Qt.ToolTipRole)
+        self.retrieval_profile_combo.currentIndexChanged.connect(self._on_retrieval_profile_changed)
+        options_line.addWidget(self.retrieval_profile_combo)
         options_line.addStretch(1)
         composer_layout.addLayout(options_line)
         self.question = QuestionEdit()
@@ -420,16 +442,47 @@ class ExpertWindow(QMainWindow):
                 return template
         return None
 
+    def _current_retrieval_profile_ref(self):
+        data = self.retrieval_profile_combo.currentData() if hasattr(self, 'retrieval_profile_combo') else None
+        return copy.deepcopy(data) if isinstance(data, dict) else None
+
+    def _sync_retrieval_profile_widget(self, profile_ref):
+        if not hasattr(self, 'retrieval_profile_combo'):
+            return
+        combo = self.retrieval_profile_combo
+        combo.blockSignals(True)
+        try:
+            target = None
+            if isinstance(profile_ref, dict) and 'profile_id' in profile_ref and 'content_sha256' in profile_ref:
+                target = {'profile_id': profile_ref['profile_id'], 'content_sha256': profile_ref['content_sha256']}
+            found = -1
+            for idx in range(combo.count()):
+                if combo.itemData(idx) == target:
+                    found = idx
+                    break
+            if found < 0 and target is not None:
+                combo.addItem(f"사용자 지정 ({target['profile_id']})", target)
+                found = combo.count() - 1
+            combo.setCurrentIndex(max(0, found))
+        finally:
+            combo.blockSignals(False)
+
+    def _on_retrieval_profile_changed(self, _index=None):
+        self._sync_draft_context_in_document()
+
     def _sync_draft_context_in_document(self):
         if not isinstance(self.document, dict):
             return
         scope = self._current_scope()
         role_id = self.role.currentData() or ('theory' if scope == 'theory' else 'convergence')
-        if self.document.get('schema_version') == 2 or 'question_scope' in self.document or scope == 'theory':
+        profile_ref = self._current_retrieval_profile_ref()
+        if (self.document.get('schema_version') == 2 or 'question_scope' in self.document
+                or scope == 'theory' or profile_ref is not None):
             self.document['question_scope'] = scope
             draft_ctx = dict(self.document.get('draft_context') or {})
             draft_ctx['question_scope'] = scope
             draft_ctx['template_id'] = role_id
+            draft_ctx['retrieval_assessment_profile_ref'] = profile_ref
             self.document['draft_context'] = draft_ctx
 
     def _sync_scope_and_role_widgets(self, scope: str, template_id: str | None = None):
@@ -512,6 +565,8 @@ class ExpertWindow(QMainWindow):
         )
         template_id = draft_ctx.get('template_id') if isinstance(draft_ctx, dict) else None
         self._sync_scope_and_role_widgets(scope, template_id=template_id)
+        profile_ref = draft_ctx.get('retrieval_assessment_profile_ref') if isinstance(draft_ctx, dict) else None
+        self._sync_retrieval_profile_widget(profile_ref)
         self.question.setPlainText(document.get('draft_question', ''))
         self._loaded_v1_draft = self._editable_draft() if document.get('v1_disk_sha256') else None
         self._start_asset_verification()
@@ -577,6 +632,7 @@ class ExpertWindow(QMainWindow):
             self.question.toPlainText(), self.document.get('title'),
             copy.deepcopy(self.document.get('constraints')), self.document.get('selected_evidence_id'),
             self.document.get('provider_id'), self._current_scope(), self.role.currentData(),
+            self._current_retrieval_profile_ref(),
         )
 
     def _save_before_leaving(self):
@@ -594,13 +650,16 @@ class ExpertWindow(QMainWindow):
             candidate = copy.deepcopy(self.document)
             candidate['draft_question'] = self.question.toPlainText()
             scope = self._current_scope()
-            if candidate.get('schema_version') == 2 or 'question_scope' in candidate or scope == 'theory':
+            profile_ref = self._current_retrieval_profile_ref()
+            if (candidate.get('schema_version') == 2 or 'question_scope' in candidate
+                    or scope == 'theory' or profile_ref is not None):
                 candidate['question_scope'] = scope
                 draft_ctx = dict(candidate.get('draft_context') or {})
                 draft_ctx['question_scope'] = scope
                 role_id = self.role.currentData()
                 if role_id:
                     draft_ctx['template_id'] = role_id
+                draft_ctx['retrieval_assessment_profile_ref'] = profile_ref
                 if self._native_analysis_framing and scope == 'case_analysis':
                     draft_ctx['native_analysis_framing'] = self._native_analysis_framing
                 candidate['draft_context'] = draft_ctx
@@ -887,7 +946,8 @@ class ExpertWindow(QMainWindow):
         provider_ok = getattr(self, '_provider_available', False)
         for action in self._edit_actions:
             action.setEnabled(not busy)
-        for widget in (self.use_source, self.capture, self.import_button, self.scope_combo, self.role, self.settings, self.recheck):
+        for widget in (self.use_source, self.capture, self.import_button, self.scope_combo, self.role,
+                       self.retrieval_profile_combo, self.settings, self.recheck):
             widget.setEnabled(not busy and not live)
         for widget in (self.check_proposal, self.reject_proposal):
             widget.setEnabled(not busy and not live and bool(self.proposal_choice.currentData()))
@@ -941,25 +1001,98 @@ class ExpertWindow(QMainWindow):
         if not self._ensure_document():
             return
         configuration = self.workbench.expert_provider_configuration()
+        presets = experts.list_provider_presets()
+        preset_map = {item['id']: item for item in presets}
+        default_endpoints = {item['default_endpoint'] for item in presets if item['default_endpoint']}
+        default_models = {item['default_model'] for item in presets if item['default_model']}
+
         dialog = QDialog(self)
         dialog.setWindowTitle('전문가 공급자 설정')
+        dialog.resize(520, 320)
         form = QFormLayout(dialog)
         choice = QComboBox()
-        for label, value in [('선택하지 않음', 'none'), ('OpenAI 호환 엔드포인트', 'openai_compatible'),
-                             ('OpenScience 구독', 'openscience')]:
-            choice.addItem(label, value)
-        choice.setCurrentIndex(max(0, choice.findData(self.document.get('provider_id') or configuration['provider_id'])))
+        choice.setObjectName('provider_choice')
+        for preset in presets:
+            choice.addItem(preset['name'], preset['id'])
+        current_id = self.document.get('provider_id') or configuration['provider_id'] or 'none'
+        choice.setCurrentIndex(max(0, choice.findData(current_id)))
         form.addRow('공급자', choice)
         fields = {}
-        for key, label in [('endpoint', '엔드포인트'), ('model', '모델'), ('api_key', 'API 키')]:
+        for key, label, obj_name in [
+            ('endpoint', '엔드포인트', 'provider_endpoint_edit'),
+            ('model', '모델', 'provider_model_edit'),
+            ('api_key', 'API 키', 'provider_api_key_edit'),
+        ]:
             field = QLineEdit(configuration[key])
+            field.setObjectName(obj_name)
             if key == 'api_key':
                 field.setEchoMode(QLineEdit.Password)
+                field.setPlaceholderText('실행 중 메모리에만 보관 (discussion.json에 저장 안 함)')
             form.addRow(label, field)
             fields[key] = field
-        hint = QLabel('주소·모델·키는 이 창의 실행 동안만 유지합니다. 공급자 선택은 대화에 저장합니다.\n'
-                      'OpenScience는 기존 Windows 로그인·설치 설정을 사용하며, 모델 공란은 기존 선택을 유지합니다.\n'
-                      '설정 저장만으로 모델을 호출하지 않습니다.')
+
+        probe_row = QHBoxLayout()
+        probe_button = QPushButton('도구 호출 연결 시험')
+        probe_button.setObjectName('probe_provider_tools_button')
+        probe_label = QLabel('도구 연결 시험: 미실행 (설정 저장만으로 지원 확인이 되지 않습니다)')
+        probe_label.setObjectName('probe_status_label')
+        probe_label.setWordWrap(True)
+        probe_row.addWidget(probe_button)
+        probe_row.addWidget(probe_label, 1)
+        form.addRow('도구 지원', probe_row)
+
+        def _sync_preset_fields(_idx=None):
+            pid = choice.currentData() or 'none'
+            preset = preset_map.get(pid, {})
+            is_manual_fields = pid not in ('none', 'openscience')
+            for edit in fields.values():
+                edit.setEnabled(is_manual_fields)
+            ep_cur = fields['endpoint'].text().strip()
+            md_cur = fields['model'].text().strip()
+            if is_manual_fields:
+                if not ep_cur or ep_cur in default_endpoints:
+                    fields['endpoint'].setText(preset.get('default_endpoint', ''))
+                if not md_cur or md_cur in default_models:
+                    fields['model'].setText(preset.get('default_model', ''))
+                env_name = preset.get('env_key', '')
+                if pid == 'local_llm':
+                    fields['api_key'].setPlaceholderText('로컬 LLM(Ollama 등)은 비워 둘 수 있습니다')
+                elif env_name:
+                    fields['api_key'].setPlaceholderText(f'비워 두면 환경변수({env_name})를 사용합니다 (디스크 미저장)')
+            probe_button.setEnabled(pid not in ('none',))
+
+        def _run_probe():
+            pid = choice.currentData() or 'none'
+            snapshot = {k: os.environ.get(k) for k in (
+                'CAELAB_EXPERT_PROVIDER', 'CAELAB_EXPERT_ENDPOINT',
+                'CAELAB_EXPERT_MODEL', 'CAELAB_EXPERT_API_KEY',
+            )}
+            try:
+                experts.configure_provider_runtime(
+                    provider_id=pid,
+                    endpoint=fields['endpoint'].text().strip(),
+                    model=fields['model'].text().strip(),
+                    api_key=fields['api_key'].text().strip(),
+                )
+                temp_provider = experts.get_provider(pid)
+                caps = provider_steps.probe_provider_tools(temp_provider)
+            finally:
+                for env_k, prev in snapshot.items():
+                    if prev is None:
+                        os.environ.pop(env_k, None)
+                    else:
+                        os.environ[env_k] = prev
+            badge = '실공급자 검증(live-provider-verified)' if caps.probe_status == 'passed' else f'계약 검증({caps.verification_level})'
+            probe_label.setText(f'{badge} · 상태: {caps.probe_status} · {caps.probe_reason or ""}')
+
+        choice.currentIndexChanged.connect(_sync_preset_fields)
+        probe_button.clicked.connect(_run_probe)
+        _sync_preset_fields()
+
+        hint = QLabel(
+            '주소·모델·API 키는 이 프로그램 실행 동안만 환경변수로 유지하며 discussion.json에 저장하지 않습니다.\n'
+            '공급자 선택(provider_id)만 대화에 기록합니다. 설정 저장만으로 모델 호출이나 도구 시험을 실행하지 않습니다.'
+        )
         hint.setWordWrap(True)
         form.addRow(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -968,10 +1101,119 @@ class ExpertWindow(QMainWindow):
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
             return
-        self.workbench.configure_expert_provider(**{key: field.text().strip() for key, field in fields.items()})
-        self.document['provider_id'] = choice.currentData()
+        chosen_pid = choice.currentData() or 'none'
+        cfg_values = {key: field.text().strip() for key, field in fields.items()}
+        experts.configure_provider_runtime(provider_id=chosen_pid, **cfg_values)
+        self.workbench.configure_expert_provider(**cfg_values)
+        os.environ['CAELAB_EXPERT_PROVIDER'] = chosen_pid
+        self.document['provider_id'] = chosen_pid
         self.save_document()
         self.refresh_provider()
+
+    def show_trace_drawer(self):
+        if not self._ensure_document():
+            return
+        turns = list(self.document.get('turns') or [])
+        dialog = QDialog(self)
+        dialog.setObjectName('expert_trace_dialog')
+        dialog.setWindowTitle('도구·근거 추적 및 검증 수준')
+        dialog.resize(720, 520)
+        layout = QVBoxLayout(dialog)
+
+        selector_row = QHBoxLayout()
+        selector_row.addWidget(QLabel('확인할 질문'))
+        turn_combo = QComboBox()
+        turn_combo.setObjectName('trace_turn_combo')
+        if not turns:
+            turn_combo.addItem('기록된 질문이 없습니다', None)
+        else:
+            for idx, turn in enumerate(turns, 1):
+                q_preview = str(turn.get('question', '')).splitlines()[0][:55]
+                turn_combo.addItem(f"#{idx} [{turn.get('status', '')}] {q_preview}", turn)
+            turn_combo.setCurrentIndex(len(turns) - 1)
+        selector_row.addWidget(turn_combo, 1)
+        layout.addLayout(selector_row)
+
+        summary_label = QLabel()
+        summary_label.setObjectName('trace_verification_badge')
+        summary_label.setWordWrap(True)
+        layout.addWidget(summary_label)
+
+        detail_view = QPlainTextEdit()
+        detail_view.setObjectName('trace_detail_view')
+        detail_view.setReadOnly(True)
+        layout.addWidget(detail_view, 1)
+
+        def _render_turn(_idx=None):
+            turn = turn_combo.currentData()
+            if not isinstance(turn, dict):
+                summary_label.setText('대화 기록이 아직 없습니다.')
+                detail_view.setPlainText('')
+                return
+            caps = turn.get('provider_capabilities') or {}
+            limits = turn.get('capability_limits') or {}
+            budget = turn.get('budget_used') or {}
+            ver_level = caps.get('verification_level') or limits.get('verification_level') or 'contract-verified'
+            probe_status = caps.get('probe_status', 'not_run')
+            transport = caps.get('transport_mode') or limits.get('transport_mode') or 'prompt_only'
+            badge_text = (
+                '검증 수준: 실공급자 검증 완료 (live-provider-verified)'
+                if ver_level == 'live-provider-verified' and probe_status == 'passed'
+                else '검증 수준: 계약 검증 (contract-verified · 실공급자 도구 시험 미통과 또는 프롬프트 전용)'
+            )
+            summary_label.setText(
+                f"{badge_text}\n"
+                f"공급자: {turn.get('provider_id')} · 모델: {turn.get('provider_model') or '-'} · "
+                f"전송 방식: {transport} · 도구 시험: {probe_status}\n"
+                f"예산 사용: 반복 {budget.get('rounds', 0)}회 / 4회, "
+                f"도구 호출 {budget.get('tool_calls', 0)}회 / 6회, "
+                f"총 {budget.get('total_seconds', 0.0):.2f}초 / 85초"
+            )
+            lines = []
+            cites = turn.get('citations') or {}
+            lines.append('[인용 검증]')
+            lines.append(f"  제공된 ID: {cites.get('shown_ids', [])}")
+            lines.append(f"  검증됨: {cites.get('verified', [])}")
+            lines.append(f"  미검증: {cites.get('unverified', [])}")
+            lines.append('')
+            lines.append('[검색 판정 (RetrievalDecisionV1)]')
+            for dec in turn.get('retrieval_decisions') or []:
+                lines.append(
+                    f"  - 프로필: {dec.get('assessment_profile_id')} | 상태: {dec.get('status')} | "
+                    f"미충족: {dec.get('missing_evidence', [])} | 한계: {dec.get('limitations', [])}"
+                )
+            lines.append('')
+            lines.append('[추적 이벤트 체인 (trace.json)]')
+            trace_ref = turn.get('tool_trace_ref')
+            if self.assets and isinstance(trace_ref, dict) and isinstance(trace_ref.get('path'), str):
+                trace_file = self.assets / trace_ref['path']
+                if trace_file.is_file():
+                    try:
+                        trace_obj = json.loads(trace_file.read_text(encoding='utf-8'))
+                        for ev_ref in trace_obj.get('events') or []:
+                            ev_path = self.assets / ev_ref.get('path', '')
+                            if ev_path.is_file():
+                                ev = json.loads(ev_path.read_text(encoding='utf-8'))
+                                lines.append(
+                                    f"  seq={ev.get('seq')} stage={ev.get('stage')} status={ev.get('status')} "
+                                    + (f"call={ev.get('call')} err={ev.get('error')}" if 'call' in ev else '')
+                                )
+                    except Exception as exc:
+                        lines.append(f"  추적 파일 읽기 오류: {exc}")
+                else:
+                    lines.append('  추적 파일이 디스크에 없습니다.')
+            else:
+                lines.append('  기록된 추적 참조가 없습니다.')
+            detail_view.setPlainText('\n'.join(lines))
+
+        turn_combo.currentIndexChanged.connect(_render_turn)
+        _render_turn()
+
+        close_box = QDialogButtonBox(QDialogButtonBox.Close)
+        close_box.rejected.connect(dialog.reject)
+        close_box.accepted.connect(dialog.accept)
+        layout.addWidget(close_box)
+        dialog.exec()
 
     def edit_context(self):
         if not self._ensure_document():
@@ -1230,9 +1472,13 @@ class ExpertWindow(QMainWindow):
         )
         try:
             sig = inspect.signature(workbench.ask_expert_discussion)
-            if ('question_scope' in sig.parameters
-                    or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())):
+            supports_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+            if 'question_scope' in sig.parameters or supports_var_kw:
                 ask_kwargs['question_scope'] = scope
+            if 'retrieval_assessment_profile_ref' in sig.parameters or supports_var_kw:
+                profile_ref = self._current_retrieval_profile_ref()
+                if profile_ref is not None:
+                    ask_kwargs['retrieval_assessment_profile_ref'] = profile_ref
         except (TypeError, ValueError):
             if scope == 'theory':
                 ask_kwargs['question_scope'] = scope

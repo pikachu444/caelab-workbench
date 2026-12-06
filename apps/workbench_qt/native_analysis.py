@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFrame, QHeaderView, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
                               QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                               QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolBar,
                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -278,6 +278,9 @@ class NativeAnalysisWindow(QMainWindow):
         self.expert_action = self.tools_menu.addAction("AI 전문가 자문 및 토론 요청…")
         self.expert_action.setShortcut(QKeySequence("Ctrl+E"))
         self.expert_action.triggered.connect(self.request_expert_debate)
+        self.rp_action = self.tools_menu.addAction("OpenCourantRP 내보내기…")
+        self.rp_action.setObjectName("export_opencourant_rp_action")
+        self.rp_action.triggered.connect(self.export_opencourant_rp)
         toolbar = QToolBar("해석", self)
         toolbar.setMovable(False)
         self.addToolBar(toolbar)
@@ -662,6 +665,66 @@ class NativeAnalysisWindow(QMainWindow):
     def _on_toggle_raw_summary(self, checked: bool) -> None:
         self.result_text.setVisible(checked)
         self.btn_toggle_raw_summary.setText("텍스트 요약 숨기기" if checked else "텍스트 요약 보기")
+
+    def export_opencourant_rp(self, staging_dir: str | Path | None = None) -> dict | None:
+        """Stage OC-ANIM-1 VTK / OC-TH4-1 / deck artifacts into `.post/<launch_id>/` for OpenCourantRP."""
+        from caelab.native import rp_consumer
+
+        run = self._runs.get(self._displayed_run_id)
+        frame_index = self.frame_selector.currentData() if run else None
+        source = staging_dir
+        if source is None and run is not None:
+            try:
+                info = rp_consumer.discover_rp_staging_files(run, frame_index=frame_index)
+                if any(role in {"vtk", "history", "deck"} for role, _ in info["files"]):
+                    source = run
+            except Exception:
+                source = None
+        if source is None:
+            start_dir = str(run.workdir if run is not None else Path(self.project.path).parent)
+            chosen_dir = QFileDialog.getExistingDirectory(
+                self, "OpenCourantRP로 내보낼 결과·입력 폴더 선택", start_dir
+            )
+            if not chosen_dir:
+                return None
+            source = Path(chosen_dir)
+
+        output_root = (
+            Path(self.project.run_store)
+            if getattr(self.project, "run_store", None)
+            else (Path(run.workdir).parent if run is not None else Path(source).parent)
+        )
+        try:
+            handoff = rp_consumer.prepare_rp_handoff(
+                source, output_root, frame_index=frame_index
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "OpenCourantRP 내보내기 실패", _display_reason(exc, "내보낼 VTK/이력/입력 파일을 확인하세요."))
+            return None
+
+        if not handoff["rp_available"]:
+            QMessageBox.information(
+                self,
+                "OpenCourantRP 내보내기 완료 (미설치)",
+                (
+                    f"전달 번들을 준비했습니다: {handoff['handoff_file']}\n"
+                    f"복사된 파일: {handoff['copied_count']}개\n"
+                    f"프로그램 상태: {handoff['rp_status']} ({handoff['rp_reason']})"
+                ),
+            )
+            return handoff
+
+        reply = QMessageBox.question(
+            self,
+            "OpenCourantRP 실행",
+            (
+                f"전달 번들을 준비했습니다: {handoff['handoff_file']}\n"
+                f"OpenCourantRP({handoff['executable']})를 바로 실행할까요?"
+            ),
+        )
+        if reply == QMessageBox.Yes:
+            rp_consumer.launch_rp_handoff(handoff)
+        return handoff
 
     def _update_unit_badges(self):
         mode = getattr(self, '_theme_mode', None)
