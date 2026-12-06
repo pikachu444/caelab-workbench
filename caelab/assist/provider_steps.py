@@ -227,19 +227,37 @@ def _enforce_messages_char_budget(
             out[idx]["content"] = raw[:target_len]
         return True
 
+    def _shrink_tool_json(idx: int, reduce_by: int) -> bool:
+        raw = out[idx].get("content")
+        if not isinstance(raw, str) or len(raw) <= 2:
+            return False
+        keep_budget = max(2, len(raw) - reduce_by)
+        if keep_budget < 19:
+            candidate = "{}"
+        elif keep_budget < 34:
+            candidate = json.dumps({"truncated": True}, ensure_ascii=False)
+        else:
+            take = max(0, keep_budget - 34)
+            while True:
+                candidate = json.dumps(
+                    {"truncated": True, "excerpt": raw[:take]},
+                    ensure_ascii=False,
+                )
+                if len(candidate) <= keep_budget or take == 0:
+                    break
+                take = max(0, take - max(1, len(candidate) - keep_budget))
+            if len(candidate) > keep_budget:
+                candidate = json.dumps({"truncated": True}, ensure_ascii=False)
+                if len(candidate) > keep_budget:
+                    candidate = "{}"
+        if len(candidate) >= len(raw):
+            return False
+        out[idx]["content"] = candidate
+        return True
+
     while _total() > max_chars:
         excess = _total() - max_chars
         progressed = False
-        tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("content")]
-        latest_tool = tool_indices[-1] if tool_indices else -1
-        for idx in tool_indices[:-1]:
-            cur_len = len(str(out[idx]["content"]))
-            if cur_len > 8:
-                progressed = _trim_at(idx, min(excess, cur_len))
-                if progressed:
-                    break
-        if progressed:
-            continue
         non_sys = [
             i for i in range(len(out) - 1, -1, -1)
             if out[i].get("role") in ("user", "assistant")
@@ -256,20 +274,42 @@ def _enforce_messages_char_budget(
                     break
         if progressed:
             continue
-        if latest_tool >= 0 and isinstance(out[latest_tool].get("content"), str) and out[latest_tool]["content"]:
-            cur_len = len(str(out[latest_tool]["content"]))
-            keep_budget = max(0, cur_len - excess)
-            raw_tool = str(out[latest_tool]["content"])
-            wrapped = json.dumps({"truncated": True, "excerpt": raw_tool[: max(0, keep_budget - 40)]}, ensure_ascii=False)
-            if len(wrapped) <= keep_budget:
-                out[latest_tool]["content"] = wrapped
-                progressed = True
+        trailing_tools: set[int] = set()
+        for idx in range(len(out) - 1, -1, -1):
+            if out[idx].get("role") == "tool":
+                trailing_tools.add(idx)
             else:
-                progressed = _trim_at(latest_tool, min(excess, cur_len))
+                break
+        tool_indices = [
+            i for i, m in enumerate(out)
+            if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("content")
+        ]
+        older_tools = [i for i in tool_indices if i not in trailing_tools]
+        active_tools = [i for i in tool_indices if i in trailing_tools]
+        for idx in older_tools + active_tools:
+            if _shrink_tool_json(idx, excess):
+                progressed = True
+                break
+        if progressed:
+            continue
+        for idx in non_sys:
+            cur_len = len(str(out[idx]["content"]))
+            if cur_len > 0:
+                progressed = _trim_at(idx, min(excess, cur_len))
+                if progressed:
+                    break
+        if progressed:
+            continue
+        for idx in range(len(out)):
+            if out[idx].get("role") != "tool" and isinstance(out[idx].get("content"), str) and out[idx].get("content"):
+                cur_len = len(str(out[idx]["content"]))
+                progressed = _trim_at(idx, min(excess, cur_len))
+                if progressed:
+                    break
         if not progressed:
-            for idx in range(len(out)):
-                if isinstance(out[idx].get("content"), str) and out[idx].get("content"):
-                    cur_len = len(str(out[idx]["content"]))
+            for idx in tool_indices:
+                cur_len = len(str(out[idx]["content"]))
+                if cur_len > 0:
                     progressed = _trim_at(idx, min(excess, cur_len))
                     if progressed:
                         break

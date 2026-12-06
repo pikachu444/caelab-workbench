@@ -780,6 +780,36 @@ def test_w2_codex_qa_regressions(tmp_path: Path, monkeypatch):
     tool_msgs = [m for m in follow_provider.seen_messages[-1] if m.get("role") == "tool"]
     assert tool_msgs and json.loads(tool_msgs[-1]["content"])["status"] == "ok"
 
+    # 3b. 2-tool batch with 59,999-char user + 1-char system keeps BOTH tool JSON outputs intact & parseable
+    batch_provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}},
+                {"id": "t2", "type": "function", "function": {"name": "evidence_describe", "arguments": "{}"}},
+            ]},
+            tool_calls=(
+                query_tools.ToolCallV1("t1", "evidence.describe", {"section": "summary"}),
+                query_tools.ToolCallV1("t2", "evidence.describe", {"section": "overview"}),
+            ),
+        ),
+        provider_steps.ProviderStep(
+            assistant_message={"role": "assistant", "content": "이중 도구 완료"},
+            final_text="이중 도구 완료",
+        ),
+    ])
+    batch_res = provider_steps.run_grounded_request(
+        provider=batch_provider,
+        dispatcher=ev_disp,
+        system_prompt="S",
+        user_prompt="U" * 59_999,
+    )
+    assert batch_res.status == "completed"
+    for call_msgs in batch_provider.seen_messages:
+        assert sum(len(str(m.get("content") or "")) for m in call_msgs) <= query_tools.MAX_PROMPT_CHARS
+    batch_tools = [m for m in batch_provider.seen_messages[-1] if m.get("role") == "tool"]
+    assert len(batch_tools) == 2
+    assert all(json.loads(m["content"])["status"] == "ok" for m in batch_tools)
+
     # 4a. knowledge_search without a built corpus handles check_cancelled cleanly without TypeError
     fb_disp = query_tools.QueryToolDispatcher(
         question_scope="theory",
