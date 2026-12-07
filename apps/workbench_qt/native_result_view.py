@@ -60,12 +60,57 @@ def _load_frame(load, run, frame_index, completed, token):
 
 
 class _NativeViewport(Viewport):
+    _DEFAULT_FIT_ZOOM = 1.22
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lut = None
+        self._camera_initialized = False
+
     def clear_native(self):
         self.display_grid = None
         self._scalar_bar = None
         self._edge_actor = None
+        self._lut = None
+        self._camera_initialized = False
         if self._renderer is not None:
             self._renderer.RemoveAllViewProps()
+            self._render()
+
+    def _sync_render_window_size(self) -> None:
+        if self._vtk_widget is not None and self.width() > 32 and self.height() > 32:
+            rw = self._vtk_widget.GetRenderWindow()
+            target = (int(self.width()), int(self.height()))
+            if tuple(rw.GetSize()) != target:
+                rw.SetSize(*target)
+
+    def reset_camera(self, *, use_default_iso: bool = False) -> None:
+        if not self.available or self._renderer is None:
+            return
+        self._sync_render_window_size()
+        camera = self._renderer.GetActiveCamera()
+        if use_default_iso or not getattr(self, '_camera_initialized', False):
+            focal = camera.GetFocalPoint()
+            dist = max(float(camera.GetDistance()), 1.0)
+            camera.SetPosition(focal[0] + dist, focal[1] + 0.6 * dist, focal[2] + 0.8 * dist)
+            camera.SetViewUp(0.0, 0.0, 1.0)
+            self._camera_initialized = True
+        self._renderer.ResetCamera()
+        if self.display_grid is not None and self.display_grid.GetNumberOfPoints() > 0:
+            camera.Zoom(self._DEFAULT_FIT_ZOOM)
+            self._renderer.ResetCameraClippingRange()
+        self._render()
+
+    def set_camera_preset(self, name: str) -> None:
+        if not self.available or self._renderer is None:
+            return
+        self._sync_render_window_size()
+        self._camera_initialized = True
+        super().set_view(name)
+        if self.display_grid is not None and self.display_grid.GetNumberOfPoints() > 0:
+            camera = self._renderer.GetActiveCamera()
+            camera.Zoom(self._DEFAULT_FIT_ZOOM)
+            self._renderer.ResetCameraClippingRange()
             self._render()
 
     def show_component(self, original, name=None, component=0, *, title='', scale=0.0):
@@ -116,20 +161,25 @@ class _NativeViewport(Viewport):
             grid.SetPoints(points)
         self.display_grid = grid
         self._scalar_bar = None
+        self._lut = None
+        if values is not None and vtk is not None:
+            lut = vtk.vtkLookupTable()
+            # Engineering convention: low=Blue (0.667) -> Cyan -> Green -> Yellow -> high=Red (0.0)
+            lut.SetHueRange(0.667, 0.0)
+            lut.SetNanColor(0.55, 0.55, 0.55, 1.0)
+            valid = values[np.isfinite(values)]
+            low, high = (float(valid.min()), float(valid.max())) if len(valid) else (0.0, 1.0)
+            lut.SetRange(low, high)
+            lut.Build()
+            self._lut = lut
         if self.available:
             self._renderer.RemoveAllViewProps()
             mapper = vtk.vtkDataSetMapper()
             mapper.SetInputData(grid)
-            if values is None:
+            if values is None or self._lut is None:
                 mapper.ScalarVisibilityOff()
             else:
-                lut = vtk.vtkLookupTable()
-                lut.SetNanColor(0.55, 0.55, 0.55, 1.0)
-                valid = values[np.isfinite(values)]
-                low, high = (float(valid.min()), float(valid.max())) if len(valid) else (0.0, 1.0)
-                lut.SetRange(low, high)
-                lut.Build()
-                mapper.SetLookupTable(lut)
+                mapper.SetLookupTable(self._lut)
                 mapper.SetScalarRange(low, high)
                 mapper.SetScalarModeToUsePointData()
             actor = vtk.vtkActor()
@@ -166,9 +216,11 @@ class _NativeViewport(Viewport):
 
 class NativeResultView(QWidget):
     """Only the latest selection may install background-read frame data."""
-    def __init__(self, load, parent=None):
+    def __init__(self, load, parent=None, *, show_units_in_source: bool = True):
         super().__init__(parent)
         self._load = load
+        self._show_units_in_source = bool(show_units_in_source)
+        self._needs_camera_fit = False
         self._key = None
         self._token = 0
         self._pending = None
@@ -219,6 +271,7 @@ class NativeResultView(QWidget):
 
     def _clear(self, message):
         self.frame_data = self.native_grid = None
+        self._needs_camera_fit = False
         self.component.blockSignals(True)
         self.component.clear()
         self.component.blockSignals(False)
@@ -310,8 +363,9 @@ class NativeResultView(QWidget):
                               if frame.get(key) is not None)
         if (time := frame.get("time")) is not None:
             metadata = f"시간 {time:.6g} {data.units.get('time', '단위 미확인')}"
+        unit_suffix = f' · {units_text}' if self._show_units_in_source else ''
         self.source.setText(f"프레임 {frame['index'] + 1}" + (f' ({metadata})' if metadata else '')
-                            + f' · {parse_label}{old} · {units_text}')
+                            + f' · {parse_label}{old}{unit_suffix}')
         self.source.setToolTip(data.stale_reason if data.stale else '')
         displacement = grid.GetPointData().GetArray('DISP')
         indices = _component_indices(displacement, _DISPLACEMENT)
@@ -321,7 +375,33 @@ class NativeResultView(QWidget):
             fixed_label = '변형 형상' if frame['geometry_state'] == 'deformed' else '저장 형상'
             self.scale_combo.setItemText(0, fixed_label)
         self._show_component()
-        self.viewport.reset_camera()
+        self.viewport.reset_camera(use_default_iso=True)
+        self._needs_camera_fit = not (
+            self.isVisible() and self.viewport.width() >= 200 and self.viewport.height() >= 150
+        )
+        if self.isVisible() and self._needs_camera_fit:
+            QTimer.singleShot(0, self.ensure_camera_fitted)
+
+    def ensure_camera_fitted(self) -> bool:
+        if self._stopped or self.native_grid is None or not self._needs_camera_fit:
+            return False
+        if not self.isVisible() or self.viewport.width() < 120 or self.viewport.height() < 120:
+            return False
+        self._needs_camera_fit = False
+        self.viewport.reset_camera(use_default_iso=True)
+        return True
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if self._needs_camera_fit:
+            self.ensure_camera_fitted()
+            if self._needs_camera_fit:
+                QTimer.singleShot(0, self.ensure_camera_fitted)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if self._needs_camera_fit and self.isVisible():
+            self.ensure_camera_fitted()
 
     def _show_component(self):
         if self.native_grid is None:
