@@ -1,5 +1,16 @@
 # 현재 상태
 
+## Wave 1 — 결과 판독 UX 보정 (`WB-04`) · 모달 테스트 가드 (`WB-06`) · Windows 설치기 Gmsh 포함 (`WB-08`) — 2026-12-07
+
+1. **`WB-04` (`#122`) — 결과 뷰어 판독 오인 위험 4건 해소 (`apps/workbench_qt/native_result_view.py`, `native_analysis.py`)**
+   - VTK 컬러바 LookupTable을 파랑(최소)→시안→초록→노랑→빨강(최대)(`SetHueRange(0.667, 0.0)`) 및 NaN 회색으로 정렬하고, 스칼라바 표시 형식·여백을 정리했습니다.
+   - `최대 응력` KPI 카드와 `메시 규모` 카드를 분리해 응력장 부재 시 `'응력 출력 없음'`을 명확히 표시하고, 스칼라 `최대 Von Mises 응력` vs `최대 응력 성분 절대값` 측정량을 구분했습니다.
+   - `결과` 탭에서 입력 덱과 단위가 같을 때 상단 중복 `unit_badge`를 숨기고(`show_units_in_source=False`·요약 중복 제거), 비활성 탭(`입력 덱`/`로그`)에서 `결과` 탭 전환 및 첫 표시 후 3D 등각 카메라 `ensure_camera_fitted()` 자동 맞춤과 요약 도크 폭(`[890, 470]`, 최소 `410px`)을 보정했습니다.
+
+2. **`WB-06` (`#124`) & `WB-08` (`#126`) — GUI 모달 멈춤 가드 및 Windows 소스 설치기 Prep `[gui,cad]` 통합**
+   - `tests/conftest.py`에 예상치 못한 블로킹 `QMessageBox` 호출을 즉시 반환시키며 제목·본문과 함께 테스트를 실패 처리하는 autouse 가드를 추가했습니다(`tests/test_wb06_modal_guard.py`, `monkeypatch` 명시 테스트 보존).
+   - `scripts/install_and_run_windows.ps1`에서 형제 `caelab-prep` 설치 대상을 `[gui,cad]`로 상향하고 `import gmsh` 상태 검사 및 환경 해시 스탬프를 연동해 Gmsh 누락 환경을 자동 복구하도록 개선했습니다(`tests/test_wb08_windows_install.py`).
+
 ## v1.0 2단계 — 통합 Windows 단일 패키징 · FHD/QHD 최대화 GUI 점검 — 2026-12-07
 
 1. **통합 Windows 단일 배포 파이프라인 (`CAELab_v1.0_Portable.zip` + `CAELab_v1.0_Setup.exe`)**
