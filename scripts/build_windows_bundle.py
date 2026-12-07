@@ -106,6 +106,11 @@ def unified_prep_checks(bundle: Path) -> dict[str, bool]:
     }
 
 
+def _bundle_checks_ok(static_checks: dict[str, bool], prep_checks: dict[str, bool] | None) -> bool:
+    """Return True only when Workbench checks and (if bundled) Prep checks all pass."""
+    return all(static_checks.values()) and (prep_checks is None or all(prep_checks.values()))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path,
@@ -204,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         inventory = [_file_record(path, bundle) for path in sorted(bundle.rglob("*")) if path.is_file()]
         checks = _static_checks(bundle)
         checks['optional_package_metadata'] = False
+        prep_checks = manifest.get("unified_prep_checks")
         manifest.update(bundle_root=str(bundle), static_checks=checks, inventory=inventory,
                         bundle_file_count=len(inventory), bundle_bytes=sum(item["bytes"] for item in inventory))
         provenance = json.loads((output / 'build/workbench_bundle/collected-package-provenance.json').read_text(encoding='utf-8'))
@@ -213,10 +219,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"Collected distribution differs from fixed build input: {package['name']}")
         manifest['bundled_optional_packages'] = provenance
         checks['optional_package_metadata'] = True
-        manifest['status'] = 'built_static_only' if all(checks.values()) else 'static_checks_failed'
+        all_ok = _bundle_checks_ok(checks, prep_checks)
+        manifest['status'] = 'built_static_only' if all_ok else 'static_checks_failed'
         save_manifest()
         print(f"Static bundle manifest: {manifest_path}", flush=True)
-        return 0 if all(checks.values()) else 1
+        return 0 if all_ok else 1
     except (OSError, ValueError, KeyError, TypeError) as error:
         manifest.update(status="build_error", error=str(error))
         save_manifest()

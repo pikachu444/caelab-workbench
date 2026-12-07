@@ -569,7 +569,7 @@ class NativeAnalysisWindow(QMainWindow):
         summary_scroll.setWidget(summary_panel)
 
         result_main_split.addWidget(summary_scroll)
-        result_main_split.setSizes([820, 520])
+        result_main_split.setSizes([980, 420])
         result_main_split.setStretchFactor(0, 7)
         result_main_split.setStretchFactor(1, 3)
         result_layout.addWidget(result_main_split, 1)

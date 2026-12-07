@@ -25,11 +25,11 @@ jobs:
           path: caelab-workbench
           fetch-depth: 0
 
-      - name: Checkout caelab-prep (main)
+      - name: Checkout caelab-prep (pinned verified Stage 1 main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: pikachu444/caelab-prep
-          ref: main
+          ref: 3849a5f1b9169edef1deca7796b44b6a147ee6fe
           path: caelab-prep
           fetch-depth: 1
 
@@ -66,7 +66,7 @@ jobs:
             --source-revision "$srcRev" `
             --require-installer
 
-      - name: Verify isolated Korean-space execution (PYTHONPATH/PYTHONHOME cleared, PYTHONNOUSERSITE=1)
+      - name: Verify isolated Korean-space execution & live Setup.exe install (PYTHONPATH/PYTHONHOME cleared, PYTHONNOUSERSITE=1)
         shell: pwsh
         run: |
           $outDir = Join-Path $env:RUNNER_TEMP "caelab_v1_out"
@@ -82,27 +82,53 @@ jobs:
             if ($shaActual -ne $shaExpected) { throw "SHA-256 mismatch for $artifact" }
           }
 
+          function Test-UnifiedRoot([string]$AppDir, [string]$Tag) {
+            $wbExe = Join-Path $AppDir "CAELabWorkbench.exe"
+            $prepExe = Join-Path $AppDir "CAELabPrep.exe"
+            if (-not (Test-Path $wbExe) -or -not (Test-Path $prepExe)) { throw "Unified EXEs missing under $AppDir" }
+            $unrelated = Join-Path $env:RUNNER_TEMP "unrelated_${Tag}"
+            New-Item -ItemType Directory -Path $unrelated -Force | Out-Null
+            Push-Location $unrelated
+            try {
+              Remove-Item Env:PYTHONPATH, Env:PYTHONHOME, Env:CAELAB_PREP, Env:CAELAB_INSTALL_REGISTRY -ErrorAction SilentlyContinue
+              $env:PYTHONNOUSERSITE = "1"
+              $helpOut = (& $prepExe --help | Out-String)
+              if ($LASTEXITCODE -ne 0 -or ($helpOut -notmatch "usage:")) {
+                throw "[$Tag] CAELabPrep.exe --help failed or produced no usage output (exit=$LASTEXITCODE): $helpOut"
+              }
+              $diagPrep = Join-Path $env:RUNNER_TEMP "diag_prep_${Tag}"
+              $diagReg = Join-Path $env:RUNNER_TEMP "diag_reg_${Tag}"
+              $diagWb = Join-Path $env:RUNNER_TEMP "diag_wb_${Tag}"
+              & $prepExe --caelab-prep-diagnostics --output "$diagPrep"
+              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Prep diagnostics failed ($LASTEXITCODE)" }
+              & $wbExe --caelab-registry-check --output "$diagReg"
+              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Registry check failed ($LASTEXITCODE)" }
+              & $wbExe --caelab-diagnostics --output "$diagWb"
+              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Workbench diagnostics failed ($LASTEXITCODE)" }
+              $prepReport = Get-Content -Raw (Join-Path $diagPrep "prep-diagnostics.json") | ConvertFrom-Json
+              $regReport = Get-Content -Raw (Join-Path $diagReg "registry-check.json") | ConvertFrom-Json
+              $wbReport = Get-Content -Raw (Join-Path $diagWb "diagnostics.json") | ConvertFrom-Json
+              if ($prepReport.status -ne "passed") { throw "[$Tag] Prep diagnostics status is $($prepReport.status)" }
+              if ($regReport.status -ne "passed" -or -not $regReport.matches_sibling) { throw "[$Tag] Registry discovery failed: $($regReport | ConvertTo-Json -Compress)" }
+              if ($wbReport.status -ne "passed") { throw "[$Tag] Workbench diagnostics status is $($wbReport.status)" }
+              Write-Host "[$Tag] Prep:" ($prepReport | ConvertTo-Json -Compress)
+              Write-Host "[$Tag] Reg:" ($regReport | ConvertTo-Json -Compress)
+              Write-Host "[$Tag] WB:" ($wbReport | ConvertTo-Json -Compress)
+            } finally {
+              Pop-Location
+            }
+          }
+
           $isoRoot = Join-Path $env:RUNNER_TEMP "CAELab 검증 v1.0"
           python -m zipfile -e "$zip" "$isoRoot"
-          $appDir = Join-Path $isoRoot "CAELabWorkbench"
-          $wbExe = Join-Path $appDir "CAELabWorkbench.exe"
-          $prepExe = Join-Path $appDir "CAELabPrep.exe"
-          if (-not (Test-Path $wbExe) -or -not (Test-Path $prepExe)) { throw "Unified EXEs missing" }
+          Test-UnifiedRoot (Join-Path $isoRoot "CAELabWorkbench") "portable"
 
-          $diagWb = Join-Path $env:RUNNER_TEMP "diag_wb"
-          $diagPrep = Join-Path $env:RUNNER_TEMP "diag_prep"
-          Remove-Item Env:PYTHONPATH, Env:PYTHONHOME, Env:CAELAB_PREP, Env:CAELAB_INSTALL_REGISTRY -ErrorAction SilentlyContinue
-          $env:PYTHONNOUSERSITE = "1"
-          & $prepExe --caelab-prep-diagnostics --output "$diagPrep"
-          if ($LASTEXITCODE -ne 0) { throw "Prep diagnostics failed ($LASTEXITCODE)" }
-          & $wbExe --caelab-diagnostics --output "$diagWb"
-          if ($LASTEXITCODE -ne 0) { throw "Workbench diagnostics failed ($LASTEXITCODE)" }
-          $prepReport = Get-Content -Raw (Join-Path $diagPrep "prep-diagnostics.json") | ConvertFrom-Json
-          $wbReport = Get-Content -Raw (Join-Path $diagWb "diagnostics.json") | ConvertFrom-Json
-          if ($prepReport.status -ne "passed") { throw "Prep diagnostics status is $($prepReport.status)" }
-          if ($wbReport.status -ne "passed") { throw "Workbench diagnostics status is $($wbReport.status)" }
-          Write-Host "Prep Diagnostics:" ($prepReport | ConvertTo-Json -Compress)
-          Write-Host "WB Diagnostics:" ($wbReport | ConvertTo-Json -Compress)
+          $setupDir = Join-Path $env:RUNNER_TEMP "CAELab 설치 검증 v1.0"
+          $instProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$setupDir" -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) { throw "CAELab_v1.0_Setup.exe silent install failed with exit code $($instProc.ExitCode)" }
+          $installedWb = Get-ChildItem -Path $setupDir -Filter "CAELabWorkbench.exe" -Recurse | Select-Object -First 1
+          if (-not $installedWb) { throw "Installed CAELabWorkbench.exe not found under $setupDir" }
+          Test-UnifiedRoot $installedWb.DirectoryName "installed"
 
       - name: Upload Windows v1.0 Release Artifacts
         uses: actions/upload-artifact@v4

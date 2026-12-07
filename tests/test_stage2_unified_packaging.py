@@ -61,13 +61,62 @@ def test_unified_install_registry_resolves_prep_from_korean_space_directory(tmp_
     other_cwd.mkdir()
     monkeypatch.chdir(other_cwd)
     monkeypatch.delenv("CAELAB_PREP", raising=False)
-    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", str(reg_path))
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
     monkeypatch.setattr(connections.shutil, "which", lambda _cmd: None)
     monkeypatch.setattr(connections, "host_platform", lambda: "windows")
+    fake_wb = install_dir / ("CAELabWorkbench.exe" if os.name == "nt" else "CAELabWorkbench")
+    fake_wb.write_bytes(b"MZ")
+    monkeypatch.setattr(desktop_entry.sys, "executable", str(fake_wb))
 
-    statuses = {s.spec.id: s for s in connections.program_statuses()}
-    assert statuses["caelab_prep"].available is True
-    assert Path(statuses["caelab_prep"].path).resolve() == prep_exe.resolve()
+    reg_out = tmp_path / "reg_check"
+    rc = desktop_entry.main(["--caelab-registry-check", "--output", str(reg_out)])
+    report = json.loads((reg_out / "registry-check.json").read_text(encoding="utf-8"))
+    assert rc == 0, report
+    assert report["status"] == "passed", report
+    assert report["caelab_prep_available"] is True
+    assert Path(report["caelab_prep_path"]).resolve() == prep_exe.resolve()
+
+
+def test_build_windows_bundle_gates_on_prep_checks():
+    static_ok = {"a": True, "b": True}
+    assert builder._bundle_checks_ok(static_ok, None) is True
+    assert builder._bundle_checks_ok(static_ok, {"prep_executable": True, "v3_kernel_dll": False}) is False
+    assert builder._bundle_checks_ok(static_ok, {"prep_executable": True, "v3_kernel_dll": True}) is True
+
+
+def test_workbench_bundle_spec_keeps_workbench_gui_and_prep_console():
+    spec_text = (builder.SOURCE / "scripts" / "workbench_bundle.spec").read_text(encoding="utf-8")
+    assert 'name="CAELabWorkbench"' in spec_text
+    prep_block = spec_text.split('name="CAELabPrep"', 1)[1].split(")", 1)[0]
+    assert "console=True" in prep_block
+
+
+def test_pyproject_declares_v1_and_release_rejects_old_version(tmp_path, monkeypatch):
+    import tomllib
+
+    pyproject = tomllib.loads((builder.SOURCE / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.0.0"
+
+    out_dir = tmp_path / "bad_ver_out"
+
+    def fake_old_version_build(argv):
+        out_arg = Path(argv[argv.index("--output") + 1])
+        out_arg.mkdir(parents=True, exist_ok=True)
+        (out_arg / "build-manifest.json").write_text(
+            json.dumps({"project": {"name": "caelab-workbench", "version": "0.1.0"}, "unified_prep_checks": {}}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(builder, "main", fake_old_version_build)
+    with pytest.raises(RuntimeError, match="v1.0.x"):
+        releaser.build_v1_release(
+            output=out_dir,
+            base_revision="b" * 40,
+            source_revision="a" * 40,
+            require_prep=False,
+            require_installer=False,
+        )
 
 
 def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path, monkeypatch):

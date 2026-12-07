@@ -143,7 +143,7 @@ if _has_prep:
         [],
         exclude_binaries=True,
         name="CAELabPrep",
-        console=False,
+        console=True,
         debug=False,
         strip=False,
         upx=False,

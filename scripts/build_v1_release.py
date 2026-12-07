@@ -81,6 +81,9 @@ def build_v1_release(
 
     manifest_path = candidate_dir / "build-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    app_version = (manifest.get("project") or {}).get("version")
+    if not isinstance(app_version, str) or not app_version.startswith("1.0."):
+        raise RuntimeError(f"Expected CAELab v1.0.x project version in manifest, got {app_version!r}")
     prep_checks = manifest.get("unified_prep_checks")
     if require_prep and (not isinstance(prep_checks, dict) or not all(prep_checks.values())):
         raise RuntimeError(f"Unified Prep packaging checks failed: {prep_checks!r}")
@@ -92,6 +95,7 @@ def build_v1_release(
     portable_sha = _write_sha256(portable_out)
 
     result: dict = {
+        "app_version": app_version,
         "manifest": str(manifest_path),
         "portable_zip": str(portable_out),
         "portable_sha256_file": str(portable_sha),
@@ -114,6 +118,11 @@ def build_v1_release(
         setup_sha = _write_sha256(setup_out)
         result["setup_exe"] = str(setup_out)
         result["setup_sha256_file"] = str(setup_sha)
+
+    setup_iss = installer_dir / "setup.iss"
+    iss_text = setup_iss.read_text(encoding="utf-8-sig")
+    if f"AppVersion={app_version}" not in iss_text:
+        raise RuntimeError(f"setup.iss does not declare expected AppVersion={app_version}")
 
     (dist_dir / "release-summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result
