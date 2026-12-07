@@ -101,7 +101,8 @@ def test_prepare_rp_handoff_from_run_and_manual_folder_and_poll_receipt(tmp_path
     bad_exe.write_text("@echo off\n", encoding="utf-8")
     assert rp_consumer.opencourant_rp_status(bad_exe)["available"] is False
     fake_exe = tmp_path / "OpenCourantRP.exe"
-    fake_exe.write_text("stub", encoding="utf-8")
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
 
     manual_res = rp_consumer.prepare_rp_handoff(manual_dir, tmp_path / "out", rp_exe=fake_exe, launch_id="rp-manual-1")
     assert manual_res["rp_available"] is True
