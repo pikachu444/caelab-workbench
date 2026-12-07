@@ -274,7 +274,10 @@ def test_prep_entry_dispatches_worker_module_and_rejects_arbitrary_modules(tmp_p
     rc_bad = prep_entry.main(["-m", "os"])
     assert rc_bad == 2
 
-    if importlib.util.find_spec("caelab_prep.adapters.gmsh_worker") is None:
+    if (
+        importlib.util.find_spec("caelab_prep") is None
+        or importlib.util.find_spec("caelab_prep.adapters.gmsh_worker") is None
+    ):
         pytest.skip("caelab_prep not installed in this environment")
     assert {
         "caelab_prep.adapters.gmsh_worker",
