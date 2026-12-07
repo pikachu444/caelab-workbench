@@ -79,6 +79,38 @@ def _static_checks(bundle: Path) -> dict[str, bool]:
     }
 
 
+def write_unified_install_registry(bundle: Path) -> Path:
+    """Write relative-path registry linking bundled CAELabPrep.exe without machine paths."""
+    registry_path = bundle / "caelab-install-registry.json"
+    payload = {
+        "schema": 1,
+        "root": ".",
+        "env": {"CAELAB_PREP": "CAELabPrep.exe"},
+        "programs": {"caelab_prep": {"path": "CAELabPrep.exe"}},
+        "runtime_env": {},
+    }
+    registry_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return registry_path
+
+
+def unified_prep_checks(bundle: Path) -> dict[str, bool]:
+    """Check unified CAELabPrep + Mesher V3 + Gmsh + OpenMP runtime payload inside bundle."""
+    internal = bundle / "_internal"
+    dlls = [path for path in bundle.rglob("*") if path.is_file() and path.suffix.lower() == ".dll"]
+    return {
+        "prep_executable": (bundle / "CAELabPrep.exe").is_file(),
+        "install_registry": (bundle / "caelab-install-registry.json").is_file(),
+        "v3_kernel_dll": (internal / "caelab_prep/adapters/mesher_v3/caelab_v3_kernel.dll").is_file(),
+        "openmp_dll": any(path.name.lower() == "vcomp140.dll" for path in dlls),
+        "gmsh_dll": any(path.name.lower().startswith("gmsh-") and path.suffix.lower() == ".dll" for path in dlls),
+    }
+
+
+def _bundle_checks_ok(static_checks: dict[str, bool], prep_checks: dict[str, bool] | None) -> bool:
+    """Return True only when Workbench checks and (if bundled) Prep checks all pass."""
+    return all(static_checks.values()) and (prep_checks is None or all(prep_checks.values()))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path,
@@ -171,9 +203,13 @@ def main(argv: list[str] | None = None) -> int:
             save_manifest()
             return 1
         bundle = output / "dist" / APP_NAME
+        if (bundle / "CAELabPrep.exe").is_file():
+            write_unified_install_registry(bundle)
+            manifest["unified_prep_checks"] = unified_prep_checks(bundle)
         inventory = [_file_record(path, bundle) for path in sorted(bundle.rglob("*")) if path.is_file()]
         checks = _static_checks(bundle)
         checks['optional_package_metadata'] = False
+        prep_checks = manifest.get("unified_prep_checks")
         manifest.update(bundle_root=str(bundle), static_checks=checks, inventory=inventory,
                         bundle_file_count=len(inventory), bundle_bytes=sum(item["bytes"] for item in inventory))
         provenance = json.loads((output / 'build/workbench_bundle/collected-package-provenance.json').read_text(encoding='utf-8'))
@@ -183,10 +219,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"Collected distribution differs from fixed build input: {package['name']}")
         manifest['bundled_optional_packages'] = provenance
         checks['optional_package_metadata'] = True
-        manifest['status'] = 'built_static_only' if all(checks.values()) else 'static_checks_failed'
+        all_ok = _bundle_checks_ok(checks, prep_checks)
+        manifest['status'] = 'built_static_only' if all_ok else 'static_checks_failed'
         save_manifest()
         print(f"Static bundle manifest: {manifest_path}", flush=True)
-        return 0 if all(checks.values()) else 1
+        return 0 if all_ok else 1
     except (OSError, ValueError, KeyError, TypeError) as error:
         manifest.update(status="build_error", error=str(error))
         save_manifest()

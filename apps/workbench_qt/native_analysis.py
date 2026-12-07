@@ -302,6 +302,7 @@ class NativeAnalysisWindow(QMainWindow):
         self.timeout.setRange(1, 604800)
         self.timeout.setValue(3600)
         self.timeout.setSuffix(" 초")
+        self.timeout.setMinimumWidth(112)
         self.timeout.setToolTip("최대 실행 시간. 이 시간이 지나면 이 창에서 시작한 계산을 종료합니다.")
         toolbar.addWidget(QLabel("  제한 시간 "))
         toolbar.addWidget(self.timeout)
@@ -568,9 +569,9 @@ class NativeAnalysisWindow(QMainWindow):
         summary_scroll.setWidget(summary_panel)
 
         result_main_split.addWidget(summary_scroll)
-        result_main_split.setSizes([820, 520])
-        result_main_split.setStretchFactor(0, 3)
-        result_main_split.setStretchFactor(1, 2)
+        result_main_split.setSizes([980, 420])
+        result_main_split.setStretchFactor(0, 7)
+        result_main_split.setStretchFactor(1, 3)
         result_layout.addWidget(result_main_split, 1)
 
         output_tabs = QTabWidget()

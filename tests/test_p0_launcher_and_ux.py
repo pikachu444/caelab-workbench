@@ -28,7 +28,8 @@ def test_packaging_declares_material_tool_and_console_entry():
     spec = (ROOT / "scripts/workbench_bundle.spec").read_text(encoding="utf-8")
     for name in ("pyvisco", "pyvisco.prony", "pyvisco.shift", "apps.workbench_qt.material_study"):
         assert f'"{name}"' in spec
-    assert 'module_collection_mode={"pyvisco": "pyz+py"}' in spec
+    assert 'collection_modes = {"pyvisco": "pyz+py"}' in spec
+    assert "module_collection_mode=collection_modes" in spec
 
 
 def test_desktop_material_dispatch_and_environment_registry(tmp_path, monkeypatch):

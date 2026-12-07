@@ -1,0 +1,157 @@
+name: Windows v1.0 Packaging
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "apps/**"
+      - "caelab/**"
+      - "pyproject.toml"
+      - ".github/workflows/windows-release-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-package:
+    name: Unified Windows v1.0 Portable + Setup EXE
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout caelab-workbench
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: caelab-workbench
+          fetch-depth: 0
+
+      - name: Checkout caelab-prep (pinned verified Stage 1 main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pikachu444/caelab-prep
+          ref: 3849a5f1b9169edef1deca7796b44b6a147ee6fe
+          path: caelab-prep
+          fetch-depth: 1
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+
+      - name: Install build & runtime dependencies (with native CAELab Prep V3 DLL)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -e "./caelab-prep[gui,cad]"
+          python -m pip install -e "./caelab-workbench[dev,gui,rag,mdo]" pyvisco==2.1.3 pyinstaller==6.17.0
+          python -c "from caelab_prep.adapters.mesher_v3 import kernel_bridge; assert kernel_bridge.is_native_loaded(), 'Native V3 DLL failed'"
+
+      - name: Run packaging contract tests
+        working-directory: caelab-workbench
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python -m pytest -q tests/test_windows_bundle_archive.py tests/test_windows_installer.py tests/test_desktop_entry.py tests/test_bundle_external_launch.py tests/test_stage2_unified_packaging.py --tb=short
+
+      - name: Build unified CAELab_v1.0_Portable.zip and CAELab_v1.0_Setup.exe
+        shell: pwsh
+        run: |
+          $srcRev = git -C caelab-workbench rev-parse HEAD
+          $baseRev = git -C caelab-workbench rev-parse HEAD~1
+          if (-not $baseRev) { $baseRev = $srcRev }
+          $outDir = Join-Path $env:RUNNER_TEMP "caelab_v1_out"
+          python caelab-workbench/scripts/build_v1_release.py `
+            --output "$outDir" `
+            --base-revision "$baseRev" `
+            --source-revision "$srcRev" `
+            --require-installer
+
+      - name: Verify isolated Korean-space execution & live Setup.exe install (PYTHONPATH/PYTHONHOME cleared, PYTHONNOUSERSITE=1)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "caelab_v1_out"
+          $zip = Join-Path $outDir "release\CAELab_v1.0_Portable.zip"
+          $setup = Join-Path $outDir "release\CAELab_v1.0_Setup.exe"
+          if (-not (Test-Path $setup)) { throw "CAELab_v1.0_Setup.exe missing" }
+          $hdr = [System.IO.File]::ReadAllBytes($setup)[0..1]
+          if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { throw "Setup EXE lacks MZ header" }
+
+          foreach ($artifact in @($zip, $setup)) {
+            $shaExpected = (Get-Content "$artifact.sha256").Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)[0].ToLowerInvariant()
+            $shaActual = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($shaActual -ne $shaExpected) { throw "SHA-256 mismatch for $artifact" }
+          }
+
+          $runnerTemp = $env:RUNNER_TEMP
+          $pyVerify = '
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          app_dir, tag, temp_root = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          wb_exe, prep_exe = app_dir / "CAELabWorkbench.exe", app_dir / "CAELabPrep.exe"
+          assert wb_exe.is_file() and prep_exe.is_file()
+          unrelated = temp_root / ("unrelated_" + tag)
+          unrelated.mkdir(parents=True, exist_ok=True)
+          env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME", "CAELAB_PREP", "CAELAB_INSTALL_REGISTRY"}}
+          env["PYTHONNOUSERSITE"] = "1"
+          help_res = subprocess.run([str(prep_exe), "--help"], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+          assert help_res.returncode == 0 and "usage:" in help_res.stdout.lower(), (help_res.returncode, help_res.stdout, help_res.stderr)
+          worker_res = subprocess.run([str(prep_exe), "-m", "caelab_prep.adapters.gmsh_worker", "--help"], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+          assert worker_res.returncode == 0 and "usage:" in worker_res.stdout.lower(), (worker_res.returncode, worker_res.stdout, worker_res.stderr)
+          msh_file = unrelated / "tri.msh"
+          msh_file.write_text("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n3\n1 0 0 0\n2 1 0 0\n3 0 1 0\n$EndNodes\n$Elements\n1\n1 2 2 1 1 1 2 3\n$EndElements\n", encoding="utf-8")
+          msh_res = subprocess.run([str(prep_exe), "-m", "caelab_prep.adapters.msh_worker", str(msh_file)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+          assert msh_res.returncode == 0 and json.loads(msh_res.stdout)["ok"] is True, (msh_res.returncode, msh_res.stdout, msh_res.stderr)
+          diag_prep, diag_reg, diag_wb = temp_root / ("diag_prep_" + tag), temp_root / ("diag_reg_" + tag), temp_root / ("diag_wb_" + tag)
+          r1 = subprocess.run([str(prep_exe), "--caelab-prep-diagnostics", "--output", str(diag_prep)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+          assert r1.returncode == 0, (r1.returncode, r1.stdout, r1.stderr)
+          r2 = subprocess.run([str(wb_exe), "--caelab-registry-check", "--output", str(diag_reg)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+          assert r2.returncode == 0, (r2.returncode, r2.stdout, r2.stderr)
+          gl_shim = app_dir / "opengl32.dll"
+          gl_src = app_dir / "_internal" / "PySide6" / "opengl32sw.dll"
+          placed_shim = False
+          if not gl_shim.exists() and gl_src.is_file():
+              shutil.copy2(gl_src, gl_shim)
+              placed_shim = True
+              print(f"[{tag}] Using CI-only Mesa opengl32sw.dll shim for GPU-less runner WGL rendering")
+          try:
+              r3 = subprocess.run([str(wb_exe), "--caelab-diagnostics", "--output", str(diag_wb)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+          finally:
+              if placed_shim:
+                  gl_shim.unlink(missing_ok=True)
+          assert r3.returncode == 0, (r3.returncode, r3.stdout, r3.stderr)
+          prep_rep, reg_rep, wb_rep = [json.loads(p.read_text(encoding="utf-8")) for p in (diag_prep / "prep-diagnostics.json", diag_reg / "registry-check.json", diag_wb / "diagnostics.json")]
+          assert prep_rep["status"] == "passed", prep_rep
+          assert reg_rep["status"] == "passed" and reg_rep["matches_sibling"] and reg_rep["adjacent_registry_matched"], reg_rep
+          assert wb_rep["status"] == "passed", wb_rep
+          print("[" + tag + "] Prep:", json.dumps(prep_rep, ensure_ascii=True))
+          print("[" + tag + "] Reg:", json.dumps(reg_rep, ensure_ascii=True))
+          print("[" + tag + "] WB:", json.dumps(wb_rep, ensure_ascii=True))
+          '
+
+          $isoRoot = Join-Path $runnerTemp "CAELab 검증 v1.0"
+          python -m zipfile -e "$zip" "$isoRoot"
+          python -c $pyVerify (Join-Path $isoRoot "CAELabWorkbench") "portable" "$runnerTemp"
+          if ($LASTEXITCODE -ne 0) { throw "Portable Korean-space verification failed ($LASTEXITCODE)" }
+
+          $setupDir = Join-Path $runnerTemp "CAELab 설치 검증 v1.0"
+          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$setupDir`"")
+          $instProc = Start-Process -FilePath $setup -ArgumentList $instArgs -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) { throw "CAELab_v1.0_Setup.exe silent install failed with exit code $($instProc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $setupDir "payloads"))) { throw "Installed payloads directory missing under $setupDir" }
+          $installedWb = Get-ChildItem -Path $setupDir -Filter "CAELabWorkbench.exe" -Recurse | Select-Object -First 1
+          if (-not $installedWb) { throw "Installed CAELabWorkbench.exe not found under $setupDir" }
+          python -c $pyVerify $installedWb.DirectoryName "installed" "$runnerTemp"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Setup.exe Korean-space verification failed ($LASTEXITCODE)" }
+
+      - name: Upload Windows v1.0 Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: caelab-v1.0-windows-artifacts
+          path: |
+            ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Portable.zip
+            ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Portable.zip.sha256
+            ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Setup.exe
+            ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Setup.exe.sha256
+            ${{ runner.temp }}/caelab_v1_out/release/release-summary.json
+          retention-days: 30
