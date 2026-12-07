@@ -645,7 +645,9 @@ def test_engineering_field_labels_preserve_rows_values_and_unknown_names(analysi
     for row, (field, unit, label) in enumerate(expected):
         assert [window.field_table.item(row, column).text() for column in range(5)] == [field, label, '0', '2.5', unit]
         assert f'  {label}: 0 ~ 2.5' in window.result_text.toPlainText()
-    assert window.kpi_nodes_value.text() == '최대 2.5 MPa · 4 절점'
+    assert window.kpi_stress_title.text() == '최대 응력 성분 절대값'
+    assert window.kpi_stress_value.text() == '2.5 MPa'
+    assert window.kpi_nodes_value.text() == '4 절점'
     assert 'DAT 최종 프레임 · 단계 0 / 값 0' in window.result_text.toPlainText()
     assert 'None' not in window.result_text.toPlainText()
     assert parsed == original
@@ -826,7 +828,9 @@ def test_multipart_stress_dat_800x650_minimum_size_hint_and_1440x900_split_and_e
     window.refresh_runs()
     app.processEvents()
 
-    assert window.kpi_nodes_value.text() == '최대 185.2 MPa · 4,880 절점'
+    assert window.kpi_stress_title.text() == '최대 응력 성분 절대값'
+    assert window.kpi_stress_value.text() == '185.2 MPa'
+    assert window.kpi_nodes_value.text() == '4,880 절점'
     assert window.kpi_dat_value.text() == '평형 확인 (∑F ≈ 0)'
     msh = window.minimumSizeHint()
     assert msh.width() <= 800 and msh.height() <= 650, (msh.width(), msh.height())

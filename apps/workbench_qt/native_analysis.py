@@ -9,10 +9,11 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
-                              QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-                              QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolBar,
-                              QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QGridLayout,
+                              QHeaderView, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+                              QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget,
+                              QTableWidget, QTableWidgetItem, QToolBar, QTreeWidget, QTreeWidgetItem,
+                              QVBoxLayout, QWidget)
 from PySide6.QtCore import QRect, Qt, QTimer
 
 from caelab.workbench import Workbench
@@ -415,11 +416,14 @@ class NativeAnalysisWindow(QMainWindow):
         log_layout.addWidget(self.log, 1)
 
         from .native_result_view import NativeResultView
-        self.native_view = NativeResultView(self.workbench.read_native_frame)
+        self.native_view = NativeResultView(
+            self.workbench.read_native_frame,
+            show_units_in_source=False,
+        )
         self.native_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.native_view.setMinimumWidth(300)
 
-        result_panel = QWidget()
+        self.result_panel = result_panel = QWidget()
         result_layout = QVBoxLayout(result_panel)
         result_layout.setContentsMargins(4, 4, 4, 4)
         result_layout.setSpacing(0)
@@ -461,13 +465,15 @@ class NativeAnalysisWindow(QMainWindow):
         frame_line.addWidget(self.frame_selector, 1)
         summary_layout.addLayout(frame_line)
 
-        kpis = QHBoxLayout()
-        kpis.setSpacing(6)
-        for title, attr in (
-            ("최대 변위 |U|max", "kpi_disp_value"),
-            ("최대 응력 · 절점 규모", "kpi_nodes_value"),
-            ("합력 평형 · 에너지 검산", "kpi_dat_value"),
-        ):
+        kpis = QGridLayout()
+        kpis.setHorizontalSpacing(6)
+        kpis.setVerticalSpacing(5)
+        for idx, (title, title_attr, val_attr) in enumerate((
+            ("최대 변위 |U|max", "kpi_disp_title", "kpi_disp_value"),
+            ("최대 응력", "kpi_stress_title", "kpi_stress_value"),
+            ("메시 규모", "kpi_nodes_title", "kpi_nodes_value"),
+            ("합력 평형 · 에너지 검산", "kpi_dat_title", "kpi_dat_value"),
+        )):
             card = QFrame()
             card.setObjectName("kpiCard")
             card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -479,14 +485,17 @@ class NativeAnalysisWindow(QMainWindow):
             title_lbl.setObjectName("mutedLabel")
             title_lbl.setWordWrap(True)
             title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            setattr(self, title_attr, title_lbl)
             card_layout.addWidget(title_lbl)
             value = QLabel("미확인")
             value.setObjectName("cardTitle")
             value.setWordWrap(True)
             value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            setattr(self, attr, value)
+            setattr(self, val_attr, value)
             card_layout.addWidget(value)
-            kpis.addWidget(card, 1)
+            kpis.addWidget(card, idx // 2, idx % 2)
+        kpis.setColumnStretch(0, 1)
+        kpis.setColumnStretch(1, 1)
         summary_layout.addLayout(kpis)
 
         field_header = QLabel("물리량 성분별 분포 범위")
@@ -563,13 +572,13 @@ class NativeAnalysisWindow(QMainWindow):
         summary_scroll.setFrameShape(QFrame.NoFrame)
         summary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         summary_scroll.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        summary_scroll.setMinimumWidth(340)
+        summary_scroll.setMinimumWidth(410)
         summary_scroll.setMinimumHeight(180)
         summary_scroll.viewport().setStyleSheet("background: transparent;")
         summary_scroll.setWidget(summary_panel)
 
         result_main_split.addWidget(summary_scroll)
-        result_main_split.setSizes([980, 420])
+        result_main_split.setSizes([890, 470])
         result_main_split.setStretchFactor(0, 7)
         result_main_split.setStretchFactor(1, 3)
         result_layout.addWidget(result_main_split, 1)
@@ -579,6 +588,7 @@ class NativeAnalysisWindow(QMainWindow):
         output_tabs.addTab(input_tabs, "입력 덱")
         output_tabs.addTab(log_panel, "로그")
         output_tabs.addTab(result_panel, "결과")
+        output_tabs.currentChanged.connect(self._on_output_tab_changed)
         layout.addWidget(output_tabs, 1)
         self.setCentralWidget(container)
         self._theme_mode = current_theme_mode()
@@ -727,12 +737,19 @@ class NativeAnalysisWindow(QMainWindow):
             rp_consumer.launch_rp_handoff(handoff)
         return handoff
 
+    def _on_output_tab_changed(self, _index: int) -> None:
+        self._update_unit_badges()
+        if hasattr(self, "result_panel") and self.output_tabs.currentWidget() is self.result_panel:
+            self.native_view.ensure_camera_fitted()
+            QTimer.singleShot(0, self.native_view.ensure_camera_fitted)
+
     def _update_unit_badges(self):
         mode = getattr(self, '_theme_mode', None)
         reference = self.workbench.input_file(self.project, self.node_id)
+        displayed_run = self._runs.get(self._displayed_run_id)
         for badge, units, exists in ((self.unit_badge, reference.units if reference else {}, reference is not None),
-                                     (self.result_unit_badge, getattr(self._runs.get(self._displayed_run_id), 'units', {}),
-                                      self._displayed_run_id in self._runs)):
+                                     (self.result_unit_badge, getattr(displayed_run, 'units', {}),
+                                      displayed_run is not None)):
             tone = 'ready' if units else 'warning' if exists else 'neutral'
             if units.get('mass'):
                 keys = ('mass', 'length', 'time', 'force')
@@ -746,6 +763,19 @@ class NativeAnalysisWindow(QMainWindow):
                 text = f'{text} ({stress_unit})' if text else stress_unit
             badge.setText(f'단위: {text}' if text else '단위 미확인' if exists else '자료 없음')
             badge.setStyleSheet(status_badge_style(tone, mode))
+        if displayed_run is not None:
+            raw_src = str(getattr(displayed_run, 'unit_source', '') or '').strip()
+            src_ko = _UNIT_SOURCE_LABELS.get(raw_src.lower(), raw_src) or '미확인'
+            self.result_unit_badge.setToolTip(f'단위 출처: {src_ko}')
+        else:
+            self.result_unit_badge.setToolTip('')
+        on_result_tab = hasattr(self, 'output_tabs') and self.output_tabs.currentIndex() == 2
+        hide_dup_header_unit = (
+            on_result_tab
+            and displayed_run is not None
+            and self.unit_badge.text() == self.result_unit_badge.text()
+        )
+        self.unit_badge.setVisible(not hide_dup_header_unit)
 
     @staticmethod
     def _result_table(headers):
@@ -779,10 +809,14 @@ class NativeAnalysisWindow(QMainWindow):
         self.energy_container.hide()
         self.warnings_label.clear()
         self.warnings_label.hide()
-        for value in (self.kpi_disp_value, self.kpi_nodes_value, self.kpi_dat_value):
+        self.kpi_stress_title.setText('최대 응력')
+        self.kpi_stress_value.setToolTip('')
+        for value in (self.kpi_disp_value, self.kpi_stress_value, self.kpi_nodes_value, self.kpi_dat_value):
             value.setText('미확인')
         self.result_unit_badge.setText('자료 없음')
+        self.result_unit_badge.setToolTip('')
         self.result_unit_badge.setStyleSheet(status_badge_style('neutral', getattr(self, '_theme_mode', None)))
+        self.unit_badge.setVisible(True)
 
     def _update_log_summary(self):
         text = self.log.toPlainText()
@@ -1140,7 +1174,7 @@ class NativeAnalysisWindow(QMainWindow):
         stress_unit = _effective_stress_unit(run.units)
         frame = next((frame for frame in result.get("frames", [])
                       if frame.get("index") == self.frame_selector.currentData()), None)
-        lines = [f"선언 단위: {_unit_text(run.units)}"]
+        lines: list[str] = []
         if result.get("native_files"):
             lines.append("원본 결과: " + ", ".join(result["native_files"]))
         raw_cyc = run_summary.get("total_cycles") if run_summary.get("total_cycles") is not None else run_summary.get("cycle")
@@ -1150,27 +1184,72 @@ class NativeAnalysisWindow(QMainWindow):
             value = summary.get("max_displacement")
             self.kpi_disp_value.setText('미확인' if value is None else f"{value:.4g} {run.units.get('length', '(단위 미확인)')}")
             mesh_nodes = summary.get('mesh_node_count')
+            mesh_elems = (
+                summary.get('mesh_element_count')
+                if summary.get('mesh_element_count') is not None
+                else summary.get('element_count')
+            )
+            vm_peak: float | None = None
+            raw_vm = summary.get('max_von_mises')
+            if isinstance(raw_vm, (int, float)) and not isinstance(raw_vm, bool) and math.isfinite(raw_vm):
+                vm_peak = float(raw_vm)
+            has_vm_field = False
+            has_stress_field = False
             peak_stress: float | None = None
             for item in frame.get("fields", []):
-                if item.get('name') == 'STRESS':
+                fname = str(item.get('name', ''))
+                fupper = fname.upper()
+                if fupper in {'VON_MISES', 'VONM', 'MISES', '2DELEM_VON_MISES', '3DELEM_VON_MISES'} or 'VON_MISES' in fupper or 'VONM' in fupper:
+                    has_vm_field = True
+                    for comp in item.get('summary', {}).get('components', []):
+                        for bound in (comp.get('maximum'), comp.get('minimum')):
+                            if isinstance(bound, (int, float)) and not isinstance(bound, bool) and math.isfinite(bound):
+                                val_b = abs(float(bound))
+                                vm_peak = val_b if vm_peak is None or val_b > vm_peak else vm_peak
+                elif fname == 'STRESS':
+                    has_stress_field = True
                     for comp in item.get('summary', {}).get('components', []):
                         for bound in (comp.get('minimum'), comp.get('maximum')):
                             if isinstance(bound, (int, float)) and not isinstance(bound, bool) and math.isfinite(bound):
                                 mag = abs(float(bound))
                                 peak_stress = mag if peak_stress is None or mag > peak_stress else peak_stress
-            if peak_stress is not None and mesh_nodes is not None:
-                self.kpi_nodes_value.setText(
-                    f"최대 {peak_stress:.4g} {stress_unit or ''} · {mesh_nodes:,} 절점".replace("  ", " ")
-                )
+
+            if vm_peak is not None:
+                self.kpi_stress_title.setText('최대 Von Mises 응력')
+                vm_txt = f"{vm_peak:.4g} {stress_unit}".strip() if stress_unit else f"{vm_peak:.4g}"
+                self.kpi_stress_value.setText(vm_txt)
+                self.kpi_stress_value.setToolTip('프레임 내 최대 등가(Von Mises) 응력입니다.')
+            elif has_vm_field:
+                self.kpi_stress_title.setText('최대 Von Mises 응력')
+                self.kpi_stress_value.setText('미확인')
+                self.kpi_stress_value.setToolTip('')
+            elif has_stress_field:
+                self.kpi_stress_title.setText('최대 응력 성분 절대값')
+                if peak_stress is not None:
+                    comp_txt = f"{peak_stress:.4g} {stress_unit}".strip() if stress_unit else f"{peak_stress:.4g}"
+                    self.kpi_stress_value.setText(comp_txt)
+                    self.kpi_stress_value.setToolTip('절점 응력 텐서 성분(Sxx~Szx) 중 최대 절대값입니다 (스칼라 Von Mises 응력과 구분).')
+                else:
+                    self.kpi_stress_value.setText('미확인')
+                    self.kpi_stress_value.setToolTip('')
+            else:
+                self.kpi_stress_title.setText('최대 응력')
+                self.kpi_stress_value.setText('응력 출력 없음')
+                self.kpi_stress_value.setToolTip('이 결과 프레임에는 응력장이 포함되어 있지 않습니다.')
+
+            if mesh_nodes is not None and mesh_elems is not None:
+                self.kpi_nodes_value.setText(f"{int(mesh_nodes):,} 절점 · {int(mesh_elems):,} 요소")
             elif mesh_nodes is not None:
-                self.kpi_nodes_value.setText(f"{mesh_nodes:,} 절점")
+                self.kpi_nodes_value.setText(f"{int(mesh_nodes):,} 절점")
             elif valid_cyc is not None:
                 self.kpi_nodes_value.setText(f"사이클 {valid_cyc:,}")
             else:
                 self.kpi_nodes_value.setText('미확인')
+
             label = "판독된 절점 중 최대 변위" if summary.get("displacement_node_count", 0) < summary.get("mesh_node_count", 0) else "최대 변위"
             lines.append("최대 변위: 미확인" if value is None else
                          f"{label}: {value:.8g} {run.units.get('length', '(단위 미확인)')}")
+            lines.append(f"{self.kpi_stress_title.text()}: {self.kpi_stress_value.text()}")
             for item in frame.get("fields", []):
                 field_name = item.get('name', '')
                 field_label = _FIELD_LABELS.get(field_name, field_name)
@@ -1205,6 +1284,9 @@ class NativeAnalysisWindow(QMainWindow):
                 lines.append(f"교환 파일: {Path(frame['vtu_file']).name}")
         else:
             lines.append("판독한 결과 프레임이 없습니다. 원본 출력과 로그를 확인하세요.")
+            self.kpi_stress_title.setText('최대 응력')
+            self.kpi_stress_value.setText('미확인')
+            self.kpi_stress_value.setToolTip('')
             if valid_cyc is not None:
                 self.kpi_nodes_value.setText(f"사이클 {valid_cyc:,}")
             else:
