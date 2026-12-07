@@ -268,7 +268,7 @@ def test_registry_check_fails_when_sibling_prep_missing(tmp_path, monkeypatch):
     assert report["matches_sibling"] is False
 
 
-def test_prep_entry_dispatches_worker_module_and_rejects_arbitrary_modules(capsys):
+def test_prep_entry_dispatches_worker_module_and_rejects_arbitrary_modules(tmp_path, capsys):
     import importlib.util
 
     rc_bad = prep_entry.main(["-m", "os"])
@@ -276,7 +276,29 @@ def test_prep_entry_dispatches_worker_module_and_rejects_arbitrary_modules(capsy
 
     if importlib.util.find_spec("caelab_prep.adapters.gmsh_worker") is None:
         pytest.skip("caelab_prep not installed in this environment")
-    rc_ok = prep_entry.main(["-m", "caelab_prep.adapters.gmsh_worker", "--help"])
+    assert {
+        "caelab_prep.adapters.gmsh_worker",
+        "caelab_prep.adapters.msh_worker",
+        "caelab_prep.adapters.hybrid_hex_core_worker",
+        "caelab_prep.adapters.mesher_v3.quality_audit",
+        "caelab_prep.application.mesh_candidates",
+        "caelab_prep.application.structured_mesh_worker",
+    }.issubset(prep_entry._WORKER_MODULES)
+
+    rc_ok = prep_entry.main(["-B", "-m", "caelab_prep.adapters.gmsh_worker", "--help"])
     captured = capsys.readouterr()
     assert rc_ok == 0
     assert "usage:" in captured.out.lower()
+
+    msh_file = tmp_path / "tri.msh"
+    msh_file.write_text(
+        "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n"
+        "$Nodes\n3\n1 0 0 0\n2 1 0 0\n3 0 1 0\n$EndNodes\n"
+        "$Elements\n1\n1 2 2 1 1 1 2 3\n$EndElements\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc_msh = prep_entry.main(["-m", "caelab_prep.adapters.msh_worker", str(msh_file)])
+    out_msh = capsys.readouterr().out
+    assert rc_msh == 0
+    assert json.loads(out_msh)["ok"] is True

@@ -14,7 +14,11 @@ from apps.workbench_qt.desktop_entry import configure_install_registry
 
 _WORKER_MODULES = frozenset({
     "caelab_prep.adapters.gmsh_worker",
+    "caelab_prep.adapters.msh_worker",
+    "caelab_prep.adapters.hybrid_hex_core_worker",
     "caelab_prep.adapters.mesher_v3.quality_audit",
+    "caelab_prep.application.mesh_candidates",
+    "caelab_prep.application.structured_mesh_worker",
 })
 
 
@@ -149,6 +153,8 @@ def _run_prep_diagnostics(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     configure_install_registry()
     args = list(sys.argv[1:] if argv is None else argv)
+    while args and args[0] == "-B":
+        args.pop(0)
     if args and args[0] == "--caelab-prep-diagnostics":
         return _run_prep_diagnostics(args[1:])
     if args and args[0] == "-m":
