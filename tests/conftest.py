@@ -19,7 +19,8 @@ from caelab.model.schema import (
 
 _QT_WIDGETS = "PySide6.QtWidgets"
 _MODAL_DIALOGS = pytest.StashKey[list[tuple[str, str, str]]]()
-_TEST_PASSED = pytest.StashKey[bool]()
+_TEST_FAILED = pytest.StashKey[bool]()
+_CALL_DIALOG_COUNT = pytest.StashKey[int]()
 
 
 class _QtWidgetsImportGuard:
@@ -60,10 +61,15 @@ def _describe_dialogs(dialogs):
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item, call):
     report = yield
-    if report.when == "call":
-        item.stash[_TEST_PASSED] = report.passed
     dialogs = item.stash.get(_MODAL_DIALOGS, ())
-    if report.failed and report.when != "teardown" and dialogs:
+    if report.when == "call":
+        if report.skipped and dialogs:
+            report.outcome = "failed"
+            report.longrepr = f"AssertionError: Unexpected modal dialogs:\n{_describe_dialogs(dialogs)}"
+        item.stash[_CALL_DIALOG_COUNT] = len(dialogs)
+    if report.when in ("setup", "call") and report.failed:
+        item.stash[_TEST_FAILED] = True
+    if report.failed and dialogs:
         report.sections.append(("Unexpected modal dialogs", _describe_dialogs(dialogs)))
     return report
 
@@ -79,7 +85,7 @@ def _guard_unexpected_qmessagebox(request):
     with pytest.MonkeyPatch.context() as guard:
         def install(message_box):
             def capture(kind):
-                def dialog(parent, title, text, *args, **kwargs):
+                def dialog(parent, title="", text="", *args, **kwargs):
                     dialogs.append((kind, title, text))
                     return message_box.StandardButton.Ok
 
@@ -89,7 +95,7 @@ def _guard_unexpected_qmessagebox(request):
                 dialogs.append(("exec", box.windowTitle(), box.text()))
                 return 0
 
-            for kind in ("warning", "critical", "information", "question", "about"):
+            for kind in ("warning", "critical", "information", "question", "about", "aboutQt"):
                 guard.setattr(message_box, kind, capture(kind))
             guard.setattr(message_box, "exec", exec_dialog)
 
@@ -105,7 +111,8 @@ def _guard_unexpected_qmessagebox(request):
             finally:
                 sys.meta_path.remove(finder)
 
-    if dialogs and request.node.stash.get(_TEST_PASSED, False):
+    call_dialogs = request.node.stash.get(_CALL_DIALOG_COUNT, 0)
+    if dialogs and (not request.node.stash.get(_TEST_FAILED, False) or len(dialogs) > call_dialogs):
         raise AssertionError(f"Unexpected modal dialogs:\n{_describe_dialogs(dialogs)}")
 
 

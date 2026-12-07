@@ -28,11 +28,26 @@ def test_modal_guard(pytester, monkeypatch):
             app = QApplication([])
             for kind in ("warning", "critical", "information", "question", "about"):
                 assert getattr(QMessageBox, kind)(None, kind + " title", kind + " text") == QMessageBox.Ok
+            QMessageBox.aboutQt(None, "aboutQt title")
 
             box = QMessageBox()
             box.setWindowTitle("exec title")
             box.setText("exec text")
             assert box.exec() == 0
+
+
+        def test_modal_before_skip_fails():
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(None, "skip title", "skip text")
+            pytest.skip("masked by modal")
+
+
+        def test_teardown_modal_preserves_details(request):
+            from PySide6.QtWidgets import QMessageBox
+
+            request.addfinalizer(lambda: QMessageBox.critical(None, "teardown title", "teardown text"))
+            assert False, "teardown caller failure"
 
 
         def test_mock_takes_precedence(monkeypatch):
@@ -97,10 +112,14 @@ def test_modal_guard(pytester, monkeypatch):
 
     result = pytester.runpytest_subprocess("-q", "--basetemp", pytester.path / "tmp", timeout=60)
 
-    result.assert_outcomes(passed=4, failed=1, errors=2)
+    result.assert_outcomes(passed=4, failed=3, errors=3)
     output = result.stdout.str()
     for kind in ("warning", "critical", "information", "question", "about", "exec"):
         assert f"QMessageBox.{kind}('{kind} title'): {kind} text" in output
+    assert "QMessageBox.aboutQt('aboutQt title'): " in output
+    assert "QMessageBox.warning('skip title'): skip text" in output
+    assert "AssertionError: teardown caller failure" in output
+    assert "QMessageBox.critical('teardown title'): teardown text" in output
     assert "QMessageBox.warning('보류 시험 최종 확인'): confirmation save failed" in output
     assert "AssertionError: original failure" in output
     assert "QMessageBox.warning('secondary title'): secondary text" in output

@@ -51,6 +51,22 @@ _COMPONENT_LABELS = {
     'DISP': {'D1': 'Ux (D1)', 'D2': 'Uy (D2)', 'D3': 'Uz (D3)'},
     'STRESS': {'SXX': 'Sxx', 'SYY': 'Syy', 'SZZ': 'Szz', 'SXY': 'Sxy', 'SYZ': 'Syz', 'SZX': 'Szx'},
 }
+_RECOGNIZED_STRESS_COMPONENTS = frozenset({
+    'VON_MISES', 'VONM', 'MISES', 'VM',
+    'SXX', 'SYY', 'SZZ', 'SXY', 'SYZ', 'SZX',
+    'S11', 'S22', 'S33', 'S12', 'S23', 'S13',
+    'PRESSURE', 'TRESCA',
+})
+
+
+def _canonical_units(units: dict | None) -> dict[str, str]:
+    if not isinstance(units, dict):
+        return {}
+    return {
+        str(key).strip(): str(val).strip()
+        for key, val in units.items()
+        if val is not None and str(val).strip() != ''
+    }
 
 
 class _RunStatusLabel(QLabel):
@@ -770,9 +786,14 @@ class NativeAnalysisWindow(QMainWindow):
         else:
             self.result_unit_badge.setToolTip('')
         on_result_tab = hasattr(self, 'output_tabs') and self.output_tabs.currentIndex() == 2
+        ref_units = _canonical_units(reference.units if reference is not None else None)
+        run_units = _canonical_units(getattr(displayed_run, 'units', None) if displayed_run is not None else None)
         hide_dup_header_unit = (
             on_result_tab
+            and reference is not None
             and displayed_run is not None
+            and bool(ref_units)
+            and ref_units == run_units
             and self.unit_badge.text() == self.result_unit_badge.text()
         )
         self.unit_badge.setVisible(not hide_dup_header_unit)
@@ -1157,6 +1178,43 @@ class NativeAnalysisWindow(QMainWindow):
             self.frame_selector.blockSignals(False)
         self.show_result()
 
+    def _has_unsummarized_vtu_stress(self, run, frame: dict) -> bool:
+        stress_tokens = (
+            _RECOGNIZED_STRESS_COMPONENTS
+            | {'STRESS', 'SIGMA', 'CAUCHY_STRESS', '2DELEM_VON_MISES', '3DELEM_VON_MISES'}
+        )
+
+        def _is_stress_array_name(raw_name: str) -> bool:
+            up = raw_name.strip().upper()
+            if not up or up.startswith('COVERAGE_'):
+                return False
+            return up in stress_tokens or 'VON_MISES' in up or 'VONM' in up or 'STRESS' in up
+
+        grid = getattr(self.native_view, 'native_grid', None)
+        fdata = getattr(self.native_view, 'frame_data', None)
+        if grid is not None and fdata is not None and getattr(fdata, 'frame', None) == frame:
+            for attrs in (grid.GetPointData(), grid.GetCellData()):
+                if attrs is None:
+                    continue
+                for idx in range(attrs.GetNumberOfArrays()):
+                    if _is_stress_array_name(attrs.GetArrayName(idx) or ''):
+                        return True
+
+        vtu_rel = frame.get('vtu_file')
+        workdir = getattr(run, 'workdir', None)
+        if isinstance(vtu_rel, str) and vtu_rel and workdir:
+            vtu_path = Path(workdir) / vtu_rel
+            try:
+                if vtu_path.is_file() and vtu_path.stat().st_size <= 16 * 1024 * 1024:
+                    raw = vtu_path.read_bytes()
+                    for match in re.finditer(rb'\bName="([^"]+)"', raw):
+                        arr_name = match.group(1).decode('utf-8', errors='ignore')
+                        if _is_stress_array_name(arr_name):
+                            return True
+            except OSError:
+                pass
+        return False
+
     def show_result(self) -> None:
         run = self._runs.get(self._displayed_run_id)
         if run is None:
@@ -1207,8 +1265,19 @@ class NativeAnalysisWindow(QMainWindow):
                                 val_b = abs(float(bound))
                                 vm_peak = val_b if vm_peak is None or val_b > vm_peak else vm_peak
                 elif fname == 'STRESS':
-                    has_stress_field = True
-                    for comp in item.get('summary', {}).get('components', []):
+                    declared_comps = [
+                        str(c.get('name', '')).strip().upper()
+                        for c in item.get('components', [])
+                        if str(c.get('name', '')).strip()
+                    ]
+                    summary_comps = item.get('summary', {}).get('components', [])
+                    if not declared_comps or any(c in _RECOGNIZED_STRESS_COMPONENTS for c in declared_comps):
+                        has_stress_field = True
+                    for comp in summary_comps:
+                        comp_name = str(comp.get('name', '')).strip().upper()
+                        if comp_name not in _RECOGNIZED_STRESS_COMPONENTS:
+                            continue
+                        has_stress_field = True
                         for bound in (comp.get('minimum'), comp.get('maximum')):
                             if isinstance(bound, (int, float)) and not isinstance(bound, bool) and math.isfinite(bound):
                                 mag = abs(float(bound))
@@ -1233,9 +1302,26 @@ class NativeAnalysisWindow(QMainWindow):
                     self.kpi_stress_value.setText('미확인')
                     self.kpi_stress_value.setToolTip('')
             else:
+                run_solver = str(getattr(run, 'solver_id', '') or '').strip().lower()
+                summary_solver = str(run_summary.get('solver_id', '') or '').strip().lower()
+                is_radioss = (
+                    run_solver in {'radioss', 'openradioss', 'opencourant'}
+                    or summary_solver in {'radioss', 'openradioss', 'opencourant'}
+                )
+                unverified_stress_absence = (
+                    is_radioss
+                    or getattr(run, 'parse_state', None) != 'readable'
+                    or self._has_unsummarized_vtu_stress(run, frame)
+                )
                 self.kpi_stress_title.setText('최대 응력')
-                self.kpi_stress_value.setText('응력 출력 없음')
-                self.kpi_stress_value.setToolTip('이 결과 프레임에는 응력장이 포함되어 있지 않습니다.')
+                if unverified_stress_absence:
+                    self.kpi_stress_value.setText('응력 요약 없음')
+                    self.kpi_stress_value.setToolTip(
+                        '현재 프레임 요약에 응력장이 포함되지 않았습니다 (원본 VTU/애니메이션 파일 확인).'
+                    )
+                else:
+                    self.kpi_stress_value.setText('응력 출력 없음')
+                    self.kpi_stress_value.setToolTip('이 결과 프레임에는 응력장이 포함되어 있지 않습니다.')
 
             if mesh_nodes is not None and mesh_elems is not None:
                 self.kpi_nodes_value.setText(f"{int(mesh_nodes):,} 절점 · {int(mesh_elems):,} 요소")

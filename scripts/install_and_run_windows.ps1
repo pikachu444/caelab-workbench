@@ -75,8 +75,10 @@ function Test-Environment([string]$Uv) {
             $null = & $venvPython -m pip --version 2>$null
             if ($LASTEXITCODE -ne 0) { return $false }
         }
-        $imports = 'import PySide6, vtk, scipy, pyvisco, pypdf, pymoo, SALib, sklearn, caelab, apps.workbench_qt'
-        if ($hasPrep) { $imports += ', caelab_prep.ui.widgets, gmsh' }
+        $imports = "import sys, PySide6, vtk, scipy, pyvisco, pypdf, pymoo, SALib, sklearn, caelab, apps.workbench_qt"
+        if ($hasPrep) {
+            $imports += "; import caelab_prep.ui.widgets, gmsh; sys.exit(0 if getattr(gmsh, '__version__', '') == '4.15.2' else 1)"
+        }
         $null = & $venvPython -c $imports 2>$null
         return ($LASTEXITCODE -eq 0)
     } catch {

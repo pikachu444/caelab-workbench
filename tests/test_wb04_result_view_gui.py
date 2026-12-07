@@ -9,9 +9,12 @@ Covers all 4 engineering UX fixes on the 5-part crash assembly (4,059 nodes, 3,4
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -59,6 +62,56 @@ def _dispose(window, app: QApplication, wb: Workbench | None = None) -> None:
     app.processEvents()
     if wb is not None:
         wb.jobs.close()
+
+
+class _HeadlessVtkWidgetShim:
+    def __init__(self, rw) -> None:
+        self._rw = rw
+
+    def GetRenderWindow(self):  # noqa: N802
+        return self._rw
+
+
+def _ensure_headless_vtk_viewport(vp):
+    """Attach a real VTK RenderWindow + GenericRenderWindowInteractor when QT_QPA_PLATFORM=offscreen disables QVTK."""
+    if vtk is None:
+        return None, None
+    if vp.available and vp._renderer is not None and vp._vtk_widget is not None:
+        rw = vp._vtk_widget.GetRenderWindow()
+        return rw, rw.GetInteractor()
+    rw = vtk.vtkRenderWindow()
+    rw.SetOffScreenRendering(1)
+    iren = vtk.vtkGenericRenderWindowInteractor()
+    iren.SetRenderWindow(rw)
+    renderer = vtk.vtkRenderer()
+    rw.AddRenderer(renderer)
+    vp._renderer = renderer
+    vp._vtk_widget = _HeadlessVtkWidgetShim(rw)
+    vp._render = lambda: None
+    vp.available = True
+    vp._sync_render_window_size()
+    return rw, iren
+
+
+def _project_bounds_corners_normalized(vp) -> list[tuple[float, float]]:
+    rw = vp._vtk_widget.GetRenderWindow()
+    rw_w, rw_h = rw.GetSize()
+    assert rw_w > 1 and rw_h > 1
+    vp._renderer.ComputeAspect()
+    b = vp.display_grid.GetBounds()
+    corners = [
+        (bx, by, bz)
+        for bx in (b[0], b[1])
+        for by in (b[2], b[3])
+        for bz in (b[4], b[5])
+    ]
+    projected: list[tuple[float, float]] = []
+    for cx, cy, cz in corners:
+        vp._renderer.SetWorldPoint(cx, cy, cz, 1.0)
+        vp._renderer.WorldToDisplay()
+        dx, dy, _ = vp._renderer.GetDisplayPoint()
+        projected.append((dx / float(rw_w), dy / float(rw_h)))
+    return projected
 
 
 def _parse_crash_assembly_mesh(deck_dir: Path) -> tuple[dict[int, tuple[float, float, float]], dict[int, tuple[int, ...]], list[int]]:
@@ -246,14 +299,50 @@ def test_wb04_stress_and_mesh_kpi_cards_never_conflate_node_count_or_stress_meas
         window.show()
         _wait_until(app, lambda: window.native_view.frame_data is not None)
 
-        # 1) DISP-only 5-part OpenCourant crash run: stress card must explicitly report '응력 출력 없음'
+        # 1) DISP-only 5-part OpenCourant/OpenRadioss crash run: stress card must honestly report '응력 요약 없음'
         assert window.kpi_stress_title.text() == "최대 응력"
-        assert window.kpi_stress_value.text() == "응력 출력 없음"
+        assert window.kpi_stress_value.text() == "응력 요약 없음"
+        assert "현재 프레임 요약에 응력장이 포함되지 않았습니다" in window.kpi_stress_value.toolTip()
         assert "절점" not in window.kpi_stress_value.text()
         assert window.kpi_nodes_title.text() == "메시 규모"
         assert "4,059 절점" in window.kpi_nodes_value.text()
 
-        # 2) Multi-part assembly with nodal tensor STRESS components + multi-set reaction equilibrium (sum F = 0)
+        # 1b) Verified full CalculiX parse (parse_state == 'readable', non-Radioss, no unsummarized VTU stress) -> '응력 출력 없음'
+        run.solver_id = "calculix"
+        run.result = copy.deepcopy(run.result)
+        run.result["summary"]["solver_id"] = "calculix"
+        window._runs[run.id] = run
+        window._displayed_result = None
+        window._show_run(run)
+        app.processEvents()
+        assert window.kpi_stress_title.text() == "최대 응력"
+        assert window.kpi_stress_value.text() == "응력 출력 없음"
+        assert "이 결과 프레임에는 응력장이 포함되어 있지 않습니다." in window.kpi_stress_value.toolTip()
+
+        # 1c) Non-readable parse OR unsummarized stress array in VTU -> '응력 요약 없음' (never false '응력 출력 없음')
+        run.parse_state = "partial"
+        window._displayed_result = None
+        window._show_run(run)
+        app.processEvents()
+        assert window.kpi_stress_value.text() == "응력 요약 없음"
+
+        run.parse_state = "readable"
+        unsummarized_vtu = run.workdir / "results" / "unsummarized_stress.vtu"
+        unsummarized_vtu.write_text(
+            '<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="1" NumberOfCells="0">'
+            '<PointData><DataArray type="Float32" Name="STRESS" NumberOfComponents="6" format="ascii">'
+            '10 20 30 1 2 3</DataArray></PointData></Piece></UnstructuredGrid></VTKFile>',
+            encoding="utf-8",
+        )
+        run.result = copy.deepcopy(run.result)
+        run.result["frames"][1]["vtu_file"] = "results/unsummarized_stress.vtu"
+        window._displayed_result = None
+        window._show_run(run)
+        app.processEvents()
+        assert window.kpi_stress_value.text() == "응력 요약 없음"
+        run.solver_id = "radioss"
+
+        # 2) Multi-part assembly with nodal tensor STRESS components + unknown subcomponent + reaction equilibrium (sum F = 0)
         tensor_frame = {
             "index": 1,
             "step": 2,
@@ -268,8 +357,17 @@ def test_wb04_stress_and_mesh_kpi_cards_never_conflate_node_count_or_stress_meas
                 },
                 {
                     "name": "STRESS",
-                    "components": [{"name": "SXX"}, {"name": "SYY"}, {"name": "SZZ"}, {"name": "SXY"}, {"name": "SYZ"}, {"name": "SZX"}],
-                    "summary": {"components": [{"name": "SXX", "minimum": -215.4, "maximum": 185.2}]},
+                    "components": [
+                        {"name": "SXX"}, {"name": "SYY"}, {"name": "SZZ"},
+                        {"name": "SXY"}, {"name": "SYZ"}, {"name": "SZX"},
+                        {"name": "NON_STRESS_AUX"},
+                    ],
+                    "summary": {
+                        "components": [
+                            {"name": "SXX", "minimum": -215.4, "maximum": 185.2},
+                            {"name": "NON_STRESS_AUX", "minimum": -99999.0, "maximum": 99999.0},
+                        ]
+                    },
                 },
             ],
         }
@@ -374,6 +472,32 @@ def test_wb04_unit_display_deduplicated_across_result_tab_and_restored_on_input_
         assert window.result_unit_badge.isVisible()
         assert window.unit_badge.text() == expected_pill
         assert window.result_unit_badge.text() == "단위: m · N (Pa)"
+
+        # Differing time ('s' vs 'ms') or temperature ('K' vs 'C') must NEVER hide unit_badge
+        # even when short badge text ('단위: mm · N (MPa)') looks identical!
+        ref = wb.input_file(window.project, node_id)
+        assert ref is not None
+        ref.units = {"length": "mm", "force": "N", "time": "s"}
+        window._runs[window._displayed_run_id].units = {"length": "mm", "force": "N", "time": "ms"}
+        window.show_result()
+        app.processEvents()
+        assert window.unit_badge.text() == "단위: mm · N (MPa)"
+        assert window.result_unit_badge.text() == "단위: mm · N (MPa)"
+        assert window.unit_badge.isVisible()
+
+        ref.units = {"length": "mm", "force": "N", "temperature": "K"}
+        window._runs[window._displayed_run_id].units = {"length": "mm", "force": "N", "temperature": "C"}
+        window.show_result()
+        app.processEvents()
+        assert window.unit_badge.text() == "단위: mm · N (MPa)"
+        assert window.result_unit_badge.text() == "단위: mm · N (MPa)"
+        assert window.unit_badge.isVisible()
+
+        # When full canonical unit dict matches again, duplicate header badge hides on result tab
+        window._runs[window._displayed_run_id].units = {"length": "mm", "force": "N", "temperature": "K"}
+        window.show_result()
+        app.processEvents()
+        assert not window.unit_badge.isVisible()
     finally:
         _dispose(window, app, wb)
 
@@ -387,6 +511,7 @@ def test_wb04_hidden_tab_camera_autofit_and_3d_isometric_framing(
     wb, project_path, node_id, _ = build_crash_assembly_native_run(tmp_path)
     window = NativeAnalysisWindow(project_path, node_id, wb)
     try:
+        _ensure_headless_vtk_viewport(window.native_view.viewport)
         # Force frame load to complete while '결과' tab is HIDDEN (user viewing '로그' tab)
         window.output_tabs.setCurrentIndex(1)
         window.resize(1920, 1080)
@@ -403,34 +528,169 @@ def test_wb04_hidden_tab_camera_autofit_and_3d_isometric_framing(
 
         vp = window.native_view.viewport
         assert vp.width() >= 900 and vp.height() >= 500
-        if vp.available and vp._renderer is not None:
-            cam = vp._renderer.GetActiveCamera()
-            pos = np.array(cam.GetPosition(), dtype=float)
-            focal = np.array(cam.GetFocalPoint(), dtype=float)
-            offset = pos - focal
-            # Isometric direction: non-trivial X, Y, Z offsets (not flat top-down +Z)
-            assert offset[0] > 50.0 and offset[1] > 30.0 and offset[2] > 40.0, offset
+        assert vp.available and vp._renderer is not None
+        cam = vp._renderer.GetActiveCamera()
+        pos = np.array(cam.GetPosition(), dtype=float)
+        focal = np.array(cam.GetFocalPoint(), dtype=float)
+        offset = pos - focal
+        # Isometric direction: non-trivial X, Y, Z offsets (not flat top-down +Z)
+        assert offset[0] > 50.0 and offset[1] > 30.0 and offset[2] > 40.0, offset
 
-            # Project all 8 corners of the 5-part crash assembly bounding box to normalized display coords
-            b = vp.display_grid.GetBounds()
-            corners = [
-                (bx, by, bz)
-                for bx in (b[0], b[1])
-                for by in (b[2], b[3])
-                for bz in (b[4], b[5])
-            ]
-            xs_norm, ys_norm = [], []
-            rw_w, rw_h = vp._vtk_widget.GetRenderWindow().GetSize()
-            assert (rw_w, rw_h) == (vp.width(), vp.height())
-            for cx, cy, cz in corners:
-                vp._renderer.SetWorldPoint(cx, cy, cz, 1.0)
-                vp._renderer.WorldToDisplay()
-                dx, dy, _ = vp._renderer.GetDisplayPoint()
-                xs_norm.append(dx / max(1.0, rw_w))
-                ys_norm.append(dy / max(1.0, rw_h))
-            span_x = max(xs_norm) - min(xs_norm)
-            span_y = max(ys_norm) - min(ys_norm)
-            # Assembly fills the 3D viewport prominently without severe clipping
-            assert span_x >= 0.45 or span_y >= 0.45, (span_x, span_y)
+        # Project all 8 corners of the 5-part crash assembly bounding box to normalized display coords
+        rw_w, rw_h = vp._vtk_widget.GetRenderWindow().GetSize()
+        dpr = max(float(vp.devicePixelRatioF()), 1.0)
+        assert (rw_w, rw_h) == (round(vp.width() * dpr), round(vp.height() * dpr))
+        projected = _project_bounds_corners_normalized(vp)
+        xs_norm = [pt[0] for pt in projected]
+        ys_norm = [pt[1] for pt in projected]
+        assert min(xs_norm) >= 0.02 and max(xs_norm) <= 0.98, xs_norm
+        assert min(ys_norm) >= 0.02 and max(ys_norm) <= 0.98, ys_norm
+        span_x = max(xs_norm) - min(xs_norm)
+        span_y = max(ys_norm) - min(ys_norm)
+        # Assembly fills the 3D viewport prominently without clipping
+        assert span_x >= 0.45 or span_y >= 0.45, (span_x, span_y)
+    finally:
+        _dispose(window, app, wb)
+
+
+def test_wb04_camera_hidpi_unit_cube_noclip_and_preset_retention_across_frames(
+    app: QApplication, tmp_path: Path,
+) -> None:
+    if vtk is None:
+        pytest.skip("VTK is required for 3D camera projection verification")
+
+    # (a) Real QT_SCALE_FACTOR=1.5 subprocess verification: RenderWindow & interactor stay at physical size (1200x900)
+    probe_code = """
+import os, sys
+from PySide6.QtWidgets import QApplication
+from apps.workbench_qt.native_result_view import _NativeViewport
+from apps.workbench_qt.viewport import vtk
+
+app = QApplication([])
+vp = _NativeViewport()
+rw = vtk.vtkRenderWindow()
+rw.SetOffScreenRendering(1)
+iren = vtk.vtkGenericRenderWindowInteractor()
+iren.SetRenderWindow(rw)
+renderer = vtk.vtkRenderer()
+rw.AddRenderer(renderer)
+class _Shim:
+    def GetRenderWindow(self):
+        return rw
+vp._renderer = renderer
+vp._vtk_widget = _Shim()
+vp._render = lambda: None
+vp.available = True
+vp.resize(800, 600)
+vp.show()
+app.processEvents()
+vp._sync_render_window_size()
+dpr = float(vp.devicePixelRatioF())
+assert abs(dpr - 1.5) < 1e-3, f"Expected DPR 1.5, got {dpr}"
+assert tuple(rw.GetSize()) == (1200, 900), f"RenderWindow size {rw.GetSize()}"
+assert tuple(iren.GetSize()) == (1200, 900), f"Interactor size {iren.GetSize()}"
+vp.close()
+"""
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["QT_SCALE_FACTOR"] = "1.5"
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join([repo_root, str(Path(__file__).resolve().parent)])
+    proc = subprocess.run([sys.executable, "-c", probe_code], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"HiDPI probe failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+    # (b) Unit-cube [0, 1]^3 zero-clipping verification across isometric, front, top, and reset_camera
+    from apps.workbench_qt.native_result_view import _NativeViewport
+
+    cube_vp = _NativeViewport()
+    try:
+        _ensure_headless_vtk_viewport(cube_vp)
+        cube_vp.resize(800, 600)
+        cube_vp.show()
+        app.processEvents()
+
+        pts = vtk.vtkPoints()
+        for z in (0.0, 1.0):
+            for y in (0.0, 1.0):
+                for x in (0.0, 1.0):
+                    pts.InsertNextPoint(x, y, z)
+        cube = vtk.vtkUnstructuredGrid()
+        cube.SetPoints(pts)
+        hexa = vtk.vtkHexahedron()
+        for idx, pt_id in enumerate((0, 1, 3, 2, 4, 5, 7, 6)):
+            hexa.GetPointIds().SetId(idx, pt_id)
+        cube.InsertNextCell(hexa.GetCellType(), hexa.GetPointIds())
+        cube_vp.show_component(cube)
+
+        cube_vp.reset_camera(use_default_iso=True)
+        for preset in ("iso", "front", "top", None):
+            if preset is None:
+                cube_vp.reset_camera()
+            else:
+                cube_vp.set_camera_preset(preset)
+            projected = _project_bounds_corners_normalized(cube_vp)
+            for nx, ny in projected:
+                assert 0.0 < 0.02 <= nx <= 0.98 < 1.0, (preset, projected)
+                assert 0.0 < 0.02 <= ny <= 0.98 < 1.0, (preset, projected)
+    finally:
+        cube_vp.close()
+        cube_vp.deleteLater()
+
+    # (c) Switching frames within the same run preserves 'top' and 'front' orientations; switching run resets to iso
+    wb, project_path, node_id, run = build_crash_assembly_native_run(tmp_path)
+    window = NativeAnalysisWindow(project_path, node_id, wb)
+    try:
+        _ensure_headless_vtk_viewport(window.native_view.viewport)
+        window.resize(1920, 1080)
+        window.show()
+        _wait_until(app, lambda: window.native_view.frame_data is not None)
+        app.processEvents()
+        assert window.native_view.frame_data.frame["index"] == 1
+
+        vp = window.native_view.viewport
+        cam = vp._renderer.GetActiveCamera()
+
+        # Switch camera to 'top' (+Z axis) on frame 1
+        vp.set_camera_preset("top")
+        offset_top = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        assert abs(offset_top[0]) < 1e-3 and abs(offset_top[1]) < 1e-3 and offset_top[2] > 100.0, offset_top
+
+        # Switch frame_selector to frame 0 of the SAME run -> must preserve 'top' orientation!
+        idx_f0 = window.frame_selector.findData(0)
+        assert idx_f0 >= 0
+        window.frame_selector.setCurrentIndex(idx_f0)
+        _wait_until(
+            app,
+            lambda: window.native_view.frame_data is not None
+            and window.native_view.frame_data.frame["index"] == 0,
+        )
+        app.processEvents()
+        offset_after_f0 = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        up_after_f0 = np.array(cam.GetViewUp())
+        assert abs(offset_after_f0[0]) < 1e-3 and abs(offset_after_f0[1]) < 1e-3 and offset_after_f0[2] > 100.0, offset_after_f0
+        assert up_after_f0 == pytest.approx((0.0, 1.0, 0.0), abs=1e-3)
+
+        # Switch camera to 'front' (-Y/+0.15Z) on frame 0, then switch back to frame 1 -> must preserve 'front'!
+        vp.set_camera_preset("front")
+        idx_f1 = window.frame_selector.findData(1)
+        assert idx_f1 >= 0
+        window.frame_selector.setCurrentIndex(idx_f1)
+        _wait_until(
+            app,
+            lambda: window.native_view.frame_data is not None
+            and window.native_view.frame_data.frame["index"] == 1,
+        )
+        app.processEvents()
+        offset_after_f1 = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        assert abs(offset_after_f1[0]) < 1e-3 and offset_after_f1[1] < -100.0 and offset_after_f1[2] > 10.0, offset_after_f1
+
+        # Switching to a DIFFERENT run.id resets camera orientation back to default isometric
+        other_run = copy.deepcopy(run)
+        other_run.id = "d5" * 16
+        window.native_view.set_selection(other_run, 1)
+        _wait_until(app, lambda: window.native_view.frame_data is not None)
+        app.processEvents()
+        offset_new_run = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        assert offset_new_run[0] > 50.0 and offset_new_run[1] > 30.0 and offset_new_run[2] > 40.0, offset_new_run
     finally:
         _dispose(window, app, wb)

@@ -34,7 +34,10 @@ for name in (
     sys.modules[name] = ModuleType(name)
 
 if os.environ.get("WB08_GMSH_INSTALLED"):
-    sys.modules["gmsh"] = ModuleType("gmsh")
+    gmsh_mod = ModuleType("gmsh")
+    if "WB08_GMSH_VERSION" in os.environ:
+        gmsh_mod.__version__ = os.environ["WB08_GMSH_VERSION"]
+    sys.modules["gmsh"] = gmsh_mod
 else:
     sys.modules["gmsh"] = None
 """,
@@ -82,6 +85,10 @@ $hasPrep = Test-Path -LiteralPath $prepProject -PathType Leaf
 $withPrep = Get-EnvironmentStamp
 $missingGmshHealthy = Test-Environment $uv
 $env:WB08_GMSH_INSTALLED = '1'
+$unversionedGmshHealthy = Test-Environment $uv
+$env:WB08_GMSH_VERSION = '4.14.0'
+$wrongVersionGmshHealthy = Test-Environment $uv
+$env:WB08_GMSH_VERSION = '4.15.2'
 $withGmshHealthy = Test-Environment $uv
 foreach ($statement in $editableStatements) { . ([scriptblock]::Create($statement.Extent.Text)) }
 [IO.File]::AppendAllText($prepProject, ' changed', $utf8)
@@ -94,6 +101,8 @@ foreach ($statement in $editableStatements) { . ([scriptblock]::Create($statemen
     changedPrep = Get-EnvironmentStamp
     workbenchHealthy = $workbenchHealthy
     missingGmshHealthy = $missingGmshHealthy
+    unversionedGmshHealthy = $unversionedGmshHealthy
+    wrongVersionGmshHealthy = $wrongVersionGmshHealthy
     withGmshHealthy = $withGmshHealthy
 } | ConvertTo-Json -Compress
 """
@@ -105,6 +114,7 @@ foreach ($statement in $editableStatements) { . ([scriptblock]::Create($statemen
         "WB08_PYTHON": sys.executable,
     }
     env.pop("WB08_GMSH_INSTALLED", None)
+    env.pop("WB08_GMSH_VERSION", None)
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
@@ -119,6 +129,8 @@ foreach ($statement in $editableStatements) { . ([scriptblock]::Create($statemen
     assert probe["editable"] == ["-e", ".[gui,rag,mdo]", "-e", f"{prep}[gui,cad]"]
     assert probe["workbenchHealthy"] is True
     assert probe["missingGmshHealthy"] is False
+    assert probe["unversionedGmshHealthy"] is False
+    assert probe["wrongVersionGmshHealthy"] is False
     assert probe["withGmshHealthy"] is True
 
     def sha256(data):
