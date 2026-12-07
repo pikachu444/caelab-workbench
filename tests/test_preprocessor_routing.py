@@ -41,7 +41,7 @@ def test_exchange_document_and_deck_survive_save_copy_remove_restore(tmp_path):
     wb.restore_program_node(resumed, pre.id)
     assert resumed.nodes[pre.id].files["document"].path == str(paths["pmx"])
     assert paths["pmx"].read_text() == "original pmx"
-    assert json.loads(copied.read_text())["schema_version"] == 3
+    assert json.loads(copied.read_text())["schema_version"] == 4
     with pytest.raises(ValueError, match="역할"):
         resumed.connect(pre.id, solver.id, "document")
     wb.close()
