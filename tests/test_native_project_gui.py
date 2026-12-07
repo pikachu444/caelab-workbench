@@ -1231,11 +1231,11 @@ def test_explicit_program_add_menu_and_single_click_palette_add_real_programs(wi
     assert not window.toolbox_dock.isHidden()
     assert window.history_dock.isHidden()
     assert [action.text() for action in window.add_program_menu.actions()] == [
-        'FreeCAD', 'PrePoMax', 'CAELab Prep', 'Gmsh', 'CalculiX', 'OpenCourant', 'ParaView', '전문가']
+        'FreeCAD', 'PrePoMax', 'CAELab Prep', 'Gmsh', 'CalculiX', 'OpenCourant', 'ParaView', '재료 연구실', '전문가']
     expected = [
         ('geometry', 'freecad'), ('preprocessor', 'prepomax'), ('preprocessor', 'caelab_prep'),
         ('mesh', 'gmsh'), ('analysis', 'calculix'), ('analysis', 'opencourant'),
-        ('results', 'paraview'), ('expert', 'expert'),
+        ('results', 'paraview'), ('research', 'caelab_material_study'), ('expert', 'expert'),
     ]
     assert list(window.add_program_actions) == [program_id for _, program_id in expected]
     for row, (kind, program_id) in enumerate(expected):
@@ -1250,7 +1250,7 @@ def test_explicit_program_add_menu_and_single_click_palette_add_real_programs(wi
         assert len(selected) == 1
         node = window.project.nodes[selected[0].node_id]
         assert (node.kind, node.program_id) == (kind, program_id)
-    assert len(window.project.nodes) == 8
+    assert len(window.project.nodes) == 9
 
 
 def test_one_selected_program_can_connect_explicit_source_role_and_destination(window, tmp_path, monkeypatch):
@@ -1572,9 +1572,9 @@ def test_project_window_dark_default_and_light_theme_toggle(themed_window, app, 
     toolbar = next(bar for bar in window.findChildren(QToolBar) if bar.windowTitle() == "프로젝트")
     assert window.theme_action in window.view_menu.actions()
     assert window.theme_action not in toolbar.actions()
-    assert window.toolbox.count() == 8
-    assert [window.toolbox.item(i).text() for i in range(8)] == [
-        "FreeCAD", "PrePoMax", "CAELab Prep", "Gmsh", "CalculiX", "OpenCourant", "ParaView", "전문가",
+    assert window.toolbox.count() == 9
+    assert [window.toolbox.item(i).text() for i in range(9)] == [
+        "FreeCAD", "PrePoMax", "CAELab Prep", "Gmsh", "CalculiX", "OpenCourant", "ParaView", "재료 연구실", "전문가",
     ]
     for mode in ("light", "dark"):
         window.theme_action.trigger()

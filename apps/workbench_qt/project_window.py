@@ -84,7 +84,7 @@ def _child_ui_environment(*, theme_mode: str, language: str):
                 os.environ[key] = old_val
 
 _KIND_ICONS = {"geometry": "geometry", "preprocessor": "mesh", "mesh": "mesh", "analysis": "solver",
-               "results": "result", "expert": "expert"}
+               "results": "result", "expert": "expert", "research": "material"}
 
 SYSTEM_KINDS = [
     ("geometry", "FreeCAD", "CAD 형상 설계·STEP 내보내기"),
@@ -94,12 +94,17 @@ SYSTEM_KINDS = [
     ("analysis", "CalculiX", "구조 해석 (.inp)"),
     ("analysis", "OpenCourant", "명시적 동해석 (.rad)"),
     ("results", "ParaView", "결과 후처리"),
+    ("research", "재료 연구실", "실험 CSV 보정 · 물성 카드/적용"),
     ("expert", "전문가", "근거 기반 공학 논의"),
 ]
-_SYSTEM_PROGRAM_IDS = {"CAELab Prep": "caelab_prep", "OpenCourant": "opencourant"}
+_SYSTEM_PROGRAM_IDS = {
+    "CAELab Prep": "caelab_prep",
+    "OpenCourant": "opencourant",
+    "재료 연구실": "caelab_material_study",
+}
 _KIND_CATEGORIES = {
     "geometry": "형상 · CAD", "preprocessor": "전처리 · 해석 모델", "mesh": "메시", "analysis": "해석 · 계산",
-    "results": "후처리 · 결과", "expert": "전문가 · 논의",
+    "results": "후처리 · 결과", "research": "재료 · 물성 연구", "expert": "전문가 · 논의",
 }
 STATE_COLORS = {
     "unavailable": "#c9ced4",
@@ -621,7 +626,7 @@ class Connector(QGraphicsPathItem):
 
 
 _PROGRAM_IDS = {"geometry": "freecad", "preprocessor": "prepomax", "mesh": "gmsh", "analysis": "calculix",
-                "results": "paraview", "expert": "expert"}
+                "results": "paraview", "research": "caelab_material_study", "expert": "expert"}
 
 
 def _system_program_id(kind: str, title: str) -> str:
@@ -634,6 +639,7 @@ _FILE_FILTERS = {
     "mesh": "Gmsh / MED (*.geo *.msh *.med);;모든 파일 (*)",
     "analysis": "해석 입력 (*.inp *.comm *.rad *.k *.key);;CalculiX (*.inp);;Code_Aster (*.comm);;OpenRadioss (*.rad);;LS-DYNA (*.k *.key);;모든 파일 (*)",
     "results": "결과 파일 (*.vtu *.vtk *.pvd *.frd *.rmed *.med *.d3plot);;모든 파일 (*)",
+    "research": "재료 연구 문서 (*.caemat.json calibration.json);;모든 파일 (*)",
 }
 PROJECT_FILTER = "CAELAB 프로젝트 (*.json);;모든 파일 (*)"
 OUTPUT_FILTER = "작성한 출력 (*.step *.stp *.brep *.inp *.export *.comm *.rad *.k *.key *.msh *.med *.frd *.vtu *.vtk *.pvd);;모든 파일 (*)"
@@ -644,6 +650,7 @@ _DOCUMENT_FILTERS = {
     "freecad": "FreeCAD 편집 문서 (*.FCStd *.fcstd);;모든 파일 (*)",
     "solidcraft": "SolidCraft 편집 문서 (*.sc *.solidcraft);;모든 파일 (*)",
     "cadcraft": "CADCraft 도면 (*.dxf *.dwg *.dwt);;모든 파일 (*)",
+    "caelab_material_study": "재료 연구 문서 (*.caemat.json calibration.json);;모든 파일 (*)",
 }
 _PREPROCESSOR_INPUT_FILTERS = {
     "prepomax": "CAD 형상 / CalculiX 입력 (*.step *.stp *.brep *.inp);;모든 파일 (*)",
@@ -659,8 +666,8 @@ def _program_title(program_id: str, kind: str = '') -> str:
     if program_id == 'freecad' and kind == 'preprocessor':
         return 'FreeCAD FEM'
     return next((spec.name for spec in PROGRAMS if spec.id == program_id),
-                {'expert': '전문가 논의', 'radioss': 'OpenRadioss',
-                 'openradioss': 'OpenRadioss', 'lsdyna': 'LS-DYNA'}.get(program_id, program_id))
+                {'expert': '전문가 논의', 'caelab_material_study': '재료 연구실',
+                 'radioss': 'OpenRadioss', 'openradioss': 'OpenRadioss', 'lsdyna': 'LS-DYNA'}.get(program_id, program_id))
 
 
 def _problem_text(error) -> str:
@@ -739,6 +746,8 @@ def _problem_message(text: str) -> str | None:
         '선택하거나 연결한 INP 파일이 없습니다.': missing,
         '입력 확인 창을 열기 전에 프로젝트를 저장하세요.': '프로젝트를 먼저 저장한 뒤 프로그램을 여세요.',
         '프로젝트를 저장하고 전문가 상자를 선택하세요.': '프로젝트를 저장하고 전문가 상자를 선택하세요.',
+        '재료 연구실 창에서 편집 중인 연구가 있습니다. 창을 닫은 뒤 다른 이름으로 저장하세요. (STUDY_OPEN_FOR_EDIT)': '재료 연구실 창에서 편집 중인 연구가 있습니다. 해당 창을 닫은 뒤 다른 이름으로 저장하세요.',
+        '연결된 재료 연구 파일이 없습니다.': '재료 연구 파일을 등록하거나 열기 버튼으로 프로젝트 전용 연구를 만드세요.',
         'FreeCAD GUI에는 freecadcmd를 사용할 수 없습니다. GUI 실행 파일을 지정하세요.': '화면이 있는 FreeCAD 프로그램을 연결하세요. 명령행 도구로는 파일을 표시할 수 없습니다.',
         'ParaView GUI에는 pvpython/pvbatch를 사용할 수 없습니다. paraview 실행 파일을 지정하세요.': '화면이 있는 ParaView 프로그램을 연결하세요. 명령행 도구로는 파일을 표시할 수 없습니다.',
         '선택 실행에 열 수 있는 PVD/VTU 결과 파일이 없습니다.': '선택한 계산에 ParaView에서 열 수 있는 결과 파일이 없습니다. 해석창에서 결과 읽기 상태를 확인하거나 다른 계산을 선택하세요.',
@@ -752,6 +761,8 @@ def _problem_message(text: str) -> str | None:
           '실행 기록 객체가 필요합니다: ', '잘못된 실행 기록 ID: ', '잘못된 실행 상태: ', '선택한 실행 기록이 없습니다: ',
           '실행 폴더의 기록이 없습니다: ', '실행 기록 읽기 실패: ', '대화 근거 자산이 온전하지 않습니다: '),
          '저장된 계산·대화 기록이 없거나 온전히 읽히지 않습니다. 프로젝트와 함께 보관한 기록 폴더를 확인하세요.'),
+        (('재료 연구 무결성 확인 실패 (', '복사한 재료 연구 검증 실패 ('),
+         '재료 연구 파일이나 자료 폴더가 누락되었거나 손상되었습니다. 재료 연구실에서 상태를 확인하세요.'),
         (('지원하지 않는 프로젝트 schema_version: ',), '이 프로그램에서 읽을 수 없는 프로젝트 버전입니다. 호환되는 버전에서 다시 여세요.'),
         (('프로젝트 읽기 실패 (',), '프로젝트의 파일·상자·연결 정보를 읽지 못했습니다. 올바른 프로젝트 파일이나 보관한 사본을 선택하세요.'),
         (('입력 파일이 없습니다: ',), missing),
@@ -1761,10 +1772,27 @@ class ProjectWindow(QMainWindow):
             self.import_input_button.setText('형상·입력 가져오기' if node.program_id == 'prepomax' else '연결 입력 열기')
             self.import_input_button.setEnabled(reference is not None and self._file_status(reference) != 'missing'
                                                 and bool(program and program.available))
+        elif node.kind == 'research':
+            mat_ref = node.files.get('material_study') or node.files.get('document')
+            self.document_section.show()
+            self.document_hint.setText(
+                '실험 CSV 보정과 물성 카드·전처리 적용을 관리하는 재료 연구(.caemat.json)입니다. '
+                '지정하지 않고 열면 프로젝트 전용 연구를 자동으로 생성합니다.')
+            self.document_value.setText(self._summary_file_name(mat_ref.path)[0] if mat_ref else '')
+            self.document_value.setToolTip(self._file_tooltip(mat_ref.path) if mat_ref else '')
+            self.document_value.setPlaceholderText('열기 시 프로젝트 전용 연구 자동 생성')
+            mat_status = self._file_status(mat_ref) if mat_ref else 'needs_input'
+            mat_note = {'needs_input': '자동 생성 예정', 'changed': '변경됨', 'stale': '갱신 필요', 'missing': '누락'}.get(mat_status, '')
+            self.document_summary.setText(('재료 연구 문서 ' + mat_note).rstrip())
+            self.document_button.setText('변경…' if mat_ref else '기존 연구 등록…')
+            self.document_summary.setStyleSheet(
+                f"color: {p['status_error_fg']}; font-weight: 600;" if mat_status == 'missing' else
+                f"color: {p['status_warning_fg']}; font-weight: 600;" if mat_status in {'changed', 'stale'} else '')
+            self.import_input_button.setVisible(False)
         direct = self._file_owner(node.id) == (node.id, 'input')
         editable = node.kind != 'expert'
         self.output_section.setVisible(editable)
-        if node.kind == 'geometry':
+        if node.kind in {'geometry', 'research'}:
             self.input_section.setVisible(reference is not None)
         else:
             self.input_section.setVisible(True)
@@ -1860,11 +1888,14 @@ class ProjectWindow(QMainWindow):
             self.program_summary.setText('\n'.join(dict.fromkeys(filter(None, problems))))
         self.open_button.setText(self._default_label(box))
         self.open_button.setEnabled(not (program and not program.available and not self._needs_file(box))
-                                    or node.kind in {'analysis', 'expert'} or self._needs_upstream(box))
+                                    or node.kind in {'analysis', 'expert', 'research'} or self._needs_upstream(box))
         self.program_summary.setVisible(bool(self.program_summary.text()) and self.cad_editor.isHidden())
         self.run_summary.setVisible(bool(self.run_summary.text()))
 
     def _needs_file(self, box):
+        if box.kind == 'research':
+            mat_ref = self.project.nodes[box.node_id].files.get('material_study') or self.project.nodes[box.node_id].files.get('document')
+            return mat_ref is not None and self._file_status(mat_ref) == 'missing'
         if box.kind in {'preprocessor', 'geometry'}:
             document = self.project.nodes[box.node_id].files.get('document')
             if document is not None:
@@ -1885,6 +1916,8 @@ class ProjectWindow(QMainWindow):
         if self._needs_upstream(box):
             return self._owner_label(box.node_id)
         if self._needs_file(box):
+            if box.kind == 'research':
+                return '연구 문서 다시 지정…'
             if (box.kind in {'preprocessor', 'geometry'}
                     and self.project.nodes[box.node_id].files.get('document')):
                 return '편집 문서 다시 지정…'
@@ -1901,7 +1934,8 @@ class ProjectWindow(QMainWindow):
             title = _program_title(node.program_id, node.kind)
             return f'{title} 열기'
         return {'mesh': 'Gmsh 열기', 'analysis': '해석창 열기',
-                'results': f'{box.title} 열기', 'expert': '전문가 대화 열기'}.get(box.kind, '프로그램 열기')
+                'results': f'{box.title} 열기', 'research': '재료 연구실 열기',
+                'expert': '전문가 대화 열기'}.get(box.kind, '프로그램 열기')
 
     def _owner_label(self, node_id):
         owner_id, role = self._file_owner(node_id)
@@ -2029,9 +2063,14 @@ class ProjectWindow(QMainWindow):
         project, program_id, context_epoch = self.project, node.program_id, self._cad_context_epoch
         if role == 'output' and not self.output_button.isEnabled():
             return False
-        if role == 'document':
-            title = 'CAD 편집 문서 지정' if box.kind == 'geometry' else '전처리 편집 문서 지정'
-            file_filter = _DOCUMENT_FILTERS.get(node.program_id, '편집 문서 (*);;모든 파일 (*)')
+        if role in {'document', 'material_study'}:
+            if box.kind == 'research':
+                role = 'material_study'
+                title = '재료 연구 문서 지정'
+                file_filter = _DOCUMENT_FILTERS['caelab_material_study']
+            else:
+                title = 'CAD 편집 문서 지정' if box.kind == 'geometry' else '전처리 편집 문서 지정'
+                file_filter = _DOCUMENT_FILTERS.get(node.program_id, '편집 문서 (*);;모든 파일 (*)')
         elif role == 'output':
             title = '작성한 솔버 입력 지정' if box.kind == 'preprocessor' else '작성한 출력 지정'
             file_filter = ('RAD 솔버 입력 (*.rad);;모든 파일 (*)' if node.program_id == 'caelab_prep' else
@@ -2057,7 +2096,7 @@ class ProjectWindow(QMainWindow):
                     or node.program_id != program_id or self._cad_context_epoch != context_epoch):
                 return False
             return self._on_cad_document_registration_requested(node.id, path)
-        units = {} if role == 'document' else self._ask_file_units(path)
+        units = {} if role in {'document', 'material_study'} else self._ask_file_units(path)
         if units is None:
             return False
         return self.register_file(box.node_id, path, role, units)
@@ -2098,7 +2137,7 @@ class ProjectWindow(QMainWindow):
         self._sync_connections()
         self._reflect_programs()
         self._selection_changed()
-        role_name = {'input': '입력', 'output': '출력', 'document': '편집 문서'}.get(role, role)
+        role_name = {'input': '입력', 'output': '출력', 'document': '편집 문서', 'material_study': '재료 연구'}.get(role, role)
         self._message(f"{role_name} 파일을 등록했습니다: {self._summary_file_name(str(path))[0]}")
         return True
 
@@ -2259,7 +2298,12 @@ class ProjectWindow(QMainWindow):
         pairs = []
         for node in self.project.removed_nodes.values():
             title = _program_title(node.program_id, node.kind)
-            reference = node.files.get('document') or node.files.get('input') or node.files.get('output')
+            reference = (
+                node.files.get('material_study')
+                or node.files.get('document')
+                or node.files.get('input')
+                or node.files.get('output')
+            )
             label = f'{title} — {self._summary_file_name(reference.path)[0]}' if reference else title
             if node.kind == 'analysis' and self.project.path:
                 try:
@@ -2356,13 +2400,22 @@ class ProjectWindow(QMainWindow):
             box.unit_badge = ''
             box.unit_warning = False
         box.title = _program_title(node.program_id, node.kind)
-        display_reference = node.files.get('document') if node.kind in {'preprocessor', 'geometry'} else None
+        if node.kind == 'research':
+            display_reference = node.files.get('material_study') or node.files.get('document')
+        elif node.kind in {'preprocessor', 'geometry'}:
+            display_reference = node.files.get('document')
+        else:
+            display_reference = None
         display_reference = display_reference or reference
         box.file_label = self._summary_file_name(display_reference.path)[0] if display_reference else "선택 파일 없음"
         box.set_state(node.state, self._node_note(node, reference))
         execution_state = node.state in {'queued', 'preparing', 'running', 'failed', 'cancelled', 'interrupted'}
         if display_reference is None and not execution_state:
-            box.status_label = '결과 없음' if node.kind in {'results', 'expert'} else '입력 파일 미지정'
+            box.status_label = (
+                '새 연구 준비됨'
+                if node.kind == 'research'
+                else ('결과 없음' if node.kind in {'results', 'expert'} else '입력 파일 미지정')
+            )
         if reference and not execution_state:
             status = self._file_status(reference)
             if status in {'stale', 'changed', 'missing'}:
@@ -2401,6 +2454,13 @@ class ProjectWindow(QMainWindow):
                                     'missing': '편집 문서 누락', 'unknown': '편집 문서 확인 불가'}[document_status]
                 box.status_warning = document_status in {'stale', 'changed'}
                 box.status_error = document_status in {'missing', 'unknown'}
+        if not execution_state and node.kind == 'research' and node.files.get('material_study'):
+            study_status = self._file_status(node.files['material_study'])
+            if study_status in {'stale', 'changed', 'missing', 'unknown'}:
+                box.status_label = {'stale': '연구 문서 갱신 필요', 'changed': '연구 문서 변경됨',
+                                    'missing': '연구 문서 누락', 'unknown': '연구 문서 확인 불가'}[study_status]
+                box.status_warning = study_status in {'stale', 'changed'}
+                box.status_error = study_status in {'missing', 'unknown'}
         file_label = self._file_tooltip(display_reference.path) if display_reference else "입력 파일 없음"
         box.setToolTip(f"{box.title}\n{box.subtitle}\n{file_label}\n{self._node_note(node, reference)}")
 
@@ -2490,14 +2550,61 @@ class ProjectWindow(QMainWindow):
                 self.select_input_owner()
             elif self._needs_file(selected[0]):
                 node = self.project.nodes[selected[0].node_id]
-                role = ('document' if (selected[0].kind in {'preprocessor', 'geometry'} and node.files.get('document'))
-                        or (node.kind == 'geometry' and node.program_id in {'solidcraft', 'cadcraft'}) else 'input')
+                if selected[0].kind == 'research':
+                    role = 'material_study'
+                else:
+                    role = ('document' if (selected[0].kind in {'preprocessor', 'geometry'} and node.files.get('document'))
+                            or (node.kind == 'geometry' and node.program_id in {'solidcraft', 'cadcraft'}) else 'input')
                 self.choose_file(role)
             else:
                 self.open_box(selected[0])
 
+    def _open_native_material_study(self, node_id: str):
+        from caelab.connections import LaunchRequest
+        from caelab.materials.service import CalibrationStudyService
+        from caelab.process_entry import desktop_environment, module_command
+
+        if self.project.path is None or self.project.run_store is None:
+            raise ValueError("프로젝트를 저장하고 재료 연구실 상자를 선택하세요.")
+        node = self.project.nodes[node_id]
+        mat_ref = node.files.get("material_study")
+        if mat_ref is None:
+            study_path = (self.project.run_store / "materials" / node_id / "study.caemat.json").resolve()
+            if not study_path.exists():
+                study_path.parent.mkdir(parents=True, exist_ok=True)
+                with CalibrationStudyService.create(
+                    study_path,
+                    name=f"{self.project.name} 재료 연구",
+                    model="B-VIS-TRS-1",
+                    adapter="1.0.0",
+                ):
+                    pass
+            self.workbench.set_node_file(self.project, node_id, study_path, role="material_study")
+            if not self.save_project():
+                raise RuntimeError("프로젝트에 재료 연구 연결을 저장하지 못했습니다.")
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with _child_ui_environment(
+            theme_mode=current_theme_mode(),
+            language=current_ui_language("ko"),
+        ):
+            request = LaunchRequest(
+                module_command("apps.workbench_qt.material_study", "--project", str(self.project.path), "--node", node_id),
+                repo_root,
+                desktop_environment(),
+                "caelab_material_study",
+            )
+            launch = self.workbench.jobs.launch(request)
+        if launch.state == "failed":
+            node.state = "failed"
+            node.reason = launch.error or "재료 연구실 프로세스 실행 실패"
+        else:
+            node.state = "opened"
+            node.reason = ""
+        return launch
+
     def open_box(self, box: SystemBox, *, use_input: bool = False) -> None:
-        if box.kind in {"analysis", "expert"} and (self._dirty or self.project.path is None):
+        if box.kind in {"analysis", "expert", "research"} and (self._dirty or self.project.path is None):
             answer = QMessageBox.question(
                 self, "별도 프로그램 열기", "프로젝트를 저장한 뒤 별도 프로그램을 엽니다.",
                 QMessageBox.Save | QMessageBox.Cancel, QMessageBox.Save)
@@ -2508,6 +2615,8 @@ class ProjectWindow(QMainWindow):
                 launch = self.workbench.open_native_analysis(self.project, box.node_id)
             elif box.kind == "expert":
                 launch = self.workbench.open_native_expert(self.project, box.node_id)
+            elif box.kind == "research":
+                launch = self._open_native_material_study(box.node_id)
             elif box.kind == "results" and self.workbench.resolve_evidence_run(self.project, box.node_id):
                 launch = self.workbench.open_native_results(self.project, box.node_id)
             else:

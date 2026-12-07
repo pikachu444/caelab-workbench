@@ -12,9 +12,10 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 PROJECT_FILENAME = "project.json"
 NODE_STATES = {"needs_input", "ready", "changed", "missing", "stale", "opened", "failed"}
+FILE_ROLES = {"input", "output", "document", "mdo_study", "material_study"}
 
 
 def file_revision(path: str | Path) -> str | None:
@@ -35,6 +36,8 @@ class FileReference:
     units: dict[str, str] = field(default_factory=dict)
     unit_source: str = ""
     stale: bool = False
+    study_id: str | None = None
+    selected_evaluation_id: str | None = None
 
     @property
     def status(self) -> str:
@@ -104,18 +107,52 @@ class NativeProject:
                 node.files["output"].stale = True
             pending.extend(edge.target_id for edge in self.connections if edge.source_id == current)
 
-    def set_file(self, node_id: str, path: str | Path, role="input", units=None, unit_source="user") -> FileReference:
-        if role not in {"input", "output", "document"}:
+    def set_file(
+        self,
+        node_id: str,
+        path: str | Path,
+        role="input",
+        units=None,
+        unit_source="user",
+        *,
+        study_id: str | None = None,
+        selected_evaluation_id: str | None = None,
+    ) -> FileReference:
+        if role not in FILE_ROLES:
             raise ValueError(f"지원하지 않는 파일 역할: {role}")
+        if study_id is not None and (not isinstance(study_id, str) or not study_id.strip()):
+            raise ValueError("study_id는 비어 있지 않은 문자열이어야 합니다.")
+        if selected_evaluation_id is not None and (
+            not isinstance(selected_evaluation_id, str) or not selected_evaluation_id.strip()
+        ):
+            raise ValueError("selected_evaluation_id는 비어 있지 않은 문자열이어야 합니다.")
         node = self.nodes[node_id]
         resolved = str(Path(path).expanduser().resolve())
-        reference = FileReference(resolved, file_revision(resolved), dict(units or {}), unit_source)
+        if role == "material_study" and Path(resolved).is_file():
+            detected_id, detected_eval, err = _inspect_material_study_path(
+                Path(resolved), expected_study_id=study_id
+            )
+            if err is not None:
+                raise ValueError(f"재료 연구 파일을 연결할 수 없습니다 ({resolved}): {err}")
+            study_id = study_id or detected_id
+            if selected_evaluation_id is None:
+                selected_evaluation_id = detected_eval
+        reference = FileReference(
+            resolved,
+            file_revision(resolved),
+            dict(units or {}),
+            unit_source,
+            study_id=study_id,
+            selected_evaluation_id=selected_evaluation_id,
+        )
         previous = node.files.get(role)
-        if previous is None or (previous.path, previous.revision) != (reference.path, reference.revision):
+        if role != "mdo_study" and (
+            previous is None or (previous.path, previous.revision) != (reference.path, reference.revision)
+        ):
             self.invalidate(node_id, "파일 선택 또는 개정이 변경되었습니다.")
         node.files[role] = reference
-        if role == "document":
-            # Editing projects (PMX/HDF/FCStd) are distinct from exchange input
+        if role in {"document", "material_study"}:
+            # Editing projects (PMX/HDF/FCStd/.caemat.json) are distinct from exchange input
             # and exported solver decks. They never replace an incoming edge.
             node.state, node.reason = reference.status, ""
         if role == "input":
@@ -212,6 +249,9 @@ class NativeProject:
             node.files = {role: node.files[role] for role in edited.files}
             for role, reference in edited.files.items():
                 node.files[role].stale = reference.stale
+                node.files[role].study_id = reference.study_id
+                node.files[role].selected_evaluation_id = reference.selected_evaluation_id
+                node.files[role].revision = reference.revision
             node.state, node.reason = edited.state, edited.reason
         self.nodes = {key: originals[key] for key in candidate.nodes}
         self.removed_nodes = {key: originals[key] for key in candidate.removed_nodes}
@@ -220,8 +260,28 @@ class NativeProject:
 
     def refresh(self) -> list[str]:
         issues = []
+        material_failures: dict[str, tuple[str, str]] = {}
         for node in self.nodes.values():
             for role, reference in node.files.items():
+                if role == "material_study":
+                    if not Path(reference.path).is_file():
+                        reason = f"{node.id}.files.material_study: missing — {reference.path}"
+                        issues.append(reason)
+                        material_failures[node.id] = ("missing", reason)
+                    else:
+                        sid, sel_eval, err = _inspect_material_study_path(
+                            Path(reference.path), expected_study_id=reference.study_id
+                        )
+                        if err is not None:
+                            reason = f"{node.id}.files.material_study: {err} — {reference.path}"
+                            issues.append(reason)
+                            material_failures[node.id] = ("failed", reason)
+                        else:
+                            if reference.study_id is None and sid is not None:
+                                reference.study_id = sid
+                            reference.selected_evaluation_id = sel_eval
+                            reference.revision = file_revision(reference.path)
+                    continue
                 status = reference.status
                 if status != "ready":
                     reason = f"{node.id}.files.{role}: {status} — {reference.path}"
@@ -235,6 +295,18 @@ class NativeProject:
                     if role in {"input", "document"} or self.input_file(node.id) is reference:
                         node.state, node.reason = status, reason
         for node in self.nodes.values():
+            if node.kind == "research":
+                if node.id in material_failures:
+                    node.state, node.reason = material_failures[node.id]
+                    continue
+                mat_ref = node.files.get("material_study") or node.files.get("document") or self.input_file(node.id)
+                if mat_ref is None:
+                    node.state, node.reason = "needs_input", "연결된 재료 연구 파일이 없습니다."
+                elif mat_ref is not node.files.get("material_study") and mat_ref.status != "ready":
+                    node.state, node.reason = mat_ref.status, "연구 문서가 변경·누락되었거나 갱신이 필요합니다."
+                elif node.state not in {"stale", "failed", "opened"}:
+                    node.state, node.reason = "ready", ""
+                continue
             reference = self.input_file(node.id)
             document = node.files.get("document")
             if document is not None and document.status != "ready":
@@ -254,6 +326,57 @@ class NativeProject:
             issues.extend(RunStore(self.run_store, expected=self.run_store_expected).integrity_issues())
         self.issues = issues
         return issues
+
+
+def _inspect_material_study_path(
+    study_path: Path,
+    *,
+    expected_study_id: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Read-only integrity and study_id check for a linked .caemat.json / calibration.json manifest."""
+    from .materials.registry import MaterialStudyError
+    from .materials.service import CalibrationStudyService, _derive_study_paths
+
+    try:
+        manifest_path, data_root, _ = _derive_study_paths(study_path)
+        if not manifest_path.is_file():
+            return None, None, "missing"
+        if not data_root.is_dir():
+            return None, None, f"missing_data_root ({data_root})"
+        with CalibrationStudyService.open(manifest_path, read_only=True) as svc:
+            actual_id = svc.study_id
+            if expected_study_id is not None and actual_id != expected_study_id:
+                return actual_id, None, f"study_id_mismatch (expected {expected_study_id}, got {actual_id})"
+            report = svc.reconcile()
+            if report.applicability.get("corrupt_artifact_count", 0) > 0:
+                return actual_id, None, "corrupt_artifact"
+            raw_sel = svc._manifest.get("selected_evaluation_id")
+            if not isinstance(raw_sel, str) or not raw_sel.strip():
+                view_state = svc._manifest.get("view_state")
+                if isinstance(view_state, dict):
+                    vs_sel = view_state.get("selected_eval_id")
+                    if isinstance(vs_sel, str) and vs_sel.strip():
+                        raw_sel = vs_sel
+            selected_eval = raw_sel.strip() if isinstance(raw_sel, str) and raw_sel.strip() else None
+            return actual_id, selected_eval, None
+    except (MaterialStudyError, OSError, ValueError, KeyError, TypeError) as exc:
+        return None, None, f"corrupt ({exc})"
+
+
+def _serialize_file_reference(role: str, ref: dict) -> dict:
+    out = {
+        "path": ref["path"],
+        "revision": ref.get("revision"),
+        "units": dict(ref.get("units") or {}),
+        "unit_source": ref.get("unit_source", ""),
+        "stale": bool(ref.get("stale", False)),
+    }
+    if role == "material_study":
+        if ref.get("study_id") is not None:
+            out["study_id"] = ref["study_id"]
+        if ref.get("selected_evaluation_id") is not None:
+            out["selected_evaluation_id"] = ref["selected_evaluation_id"]
+    return out
 
 
 def _check_connections(nodes: dict, connections: list[Connection]) -> None:
@@ -299,7 +422,7 @@ def load_native_project(path: str | Path) -> NativeProject:
         path /= PROJECT_FILENAME
     try:
         data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2, SCHEMA_VERSION):
+        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2, 3, SCHEMA_VERSION):
             raise ValueError(f"지원하지 않는 프로젝트 schema_version: {data.get('schema_version') if isinstance(data, dict) else None}")
         if not isinstance(data.get("name"), str) or not isinstance(data.get("nodes"), dict) or not isinstance(data.get("connections"), list):
             raise ValueError("name/nodes/connections 자료 형식이 잘못되었습니다.")
@@ -331,17 +454,33 @@ def load_native_project(path: str | Path) -> NativeProject:
             if not isinstance(raw.get("files", {}), dict):
                 raise ValueError(f"nodes.{key}.files: 파일 사전이 필요합니다.")
             for role, ref in raw.get("files", {}).items():
-                if role not in {"input", "output", "document", "mdo_study"} or not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or not ref["path"].strip():
+                if role not in FILE_ROLES or not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or not ref["path"].strip():
                     raise ValueError(f"nodes.{key}.files.{role}: 파일 경로가 잘못되었습니다.")
                 revision = ref.get("revision")
                 if revision is not None and (not isinstance(revision, str) or len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision)):
                     raise ValueError(f"nodes.{key}.files.{role}.revision: SHA256 개정이 잘못되었습니다.")
                 if not isinstance(ref.get("units", {}), dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in ref.get("units", {}).items()) or not isinstance(ref.get("unit_source", ""), str) or not isinstance(ref.get("stale", False), bool):
                     raise ValueError(f"nodes.{key}.files.{role}: 단위·출처·상태 자료가 잘못되었습니다.")
+                study_id = ref.get("study_id")
+                if study_id is not None and (not isinstance(study_id, str) or not study_id.strip()):
+                    raise ValueError(f"nodes.{key}.files.{role}.study_id: 비어 있지 않은 문자열이 필요합니다.")
+                selected_eval_id = ref.get("selected_evaluation_id")
+                if selected_eval_id is not None and (
+                    not isinstance(selected_eval_id, str) or not selected_eval_id.strip()
+                ):
+                    raise ValueError(f"nodes.{key}.files.{role}.selected_evaluation_id: 비어 있지 않은 문자열이 필요합니다.")
                 file_path = Path(ref["path"]).expanduser()
                 if not file_path.is_absolute():
                     file_path = path.parent / file_path
-                node.files[role] = FileReference(str(file_path.resolve()), revision, dict(ref.get("units", {})), ref.get("unit_source", ""), ref.get("stale", False))
+                node.files[role] = FileReference(
+                    str(file_path.resolve()),
+                    revision,
+                    dict(ref.get("units", {})),
+                    ref.get("unit_source", ""),
+                    ref.get("stale", False),
+                    study_id=study_id if role == "material_study" else None,
+                    selected_evaluation_id=selected_eval_id if role == "material_study" else None,
+                )
             (project.removed_nodes if key in removed else project.nodes)[key] = node
         project.connections = [Connection(**edge) for edge in data["connections"]]
         _check_connections(project.nodes, project.connections)
@@ -370,6 +509,8 @@ def save_native_project(project: NativeProject, path: str | Path | None = None,
 
 
 def _save_native_project(project: NativeProject, path: str | Path | None = None) -> Path:
+    from contextlib import ExitStack
+    from filelock import FileLock, Timeout
     from .native.run_store import RunStore
     import shutil
     destination = Path(path or project.path or PROJECT_FILENAME).expanduser().resolve()
@@ -398,56 +539,140 @@ def _save_native_project(project: NativeProject, path: str | Path | None = None)
             "removed_nodes": {key: asdict(node) for key, node in project.removed_nodes.items()},
             "connections": [asdict(edge) for edge in project.connections]}
     serialized_nodes = {**data["nodes"], **data["removed_nodes"]}
-    rebased = []
-    if saving_as and source_store:
+    material_sources: list[tuple[str, dict, Path, Path]] = []
+    for key, node in serialized_nodes.items():
+        mat_ref = node["files"].get("material_study")
+        if mat_ref is not None:
+            from .materials.service import _derive_study_paths
+            src_manifest, src_data_root, _ = _derive_study_paths(mat_ref["path"])
+            if not src_manifest.is_file() or not src_data_root.is_dir():
+                raise ValueError(f"연결된 재료 연구 파일 또는 데이터 폴더가 없습니다: {src_manifest}")
+            sid, sel_eval, err = _inspect_material_study_path(
+                src_manifest, expected_study_id=mat_ref.get("study_id")
+            )
+            if err is not None:
+                raise ValueError(f"재료 연구 무결성 확인 실패 ({src_manifest}): {err}")
+            if sid is not None:
+                mat_ref["study_id"] = sid
+            if sel_eval is not None:
+                mat_ref["selected_evaluation_id"] = sel_eval
+            mat_ref["revision"] = file_revision(src_manifest)
+            material_sources.append((key, mat_ref, src_manifest, src_data_root))
+
+    rebased: list[tuple[str, str, str, str | None, str | None, str | None]] = []
+    external_study_copies: list[tuple[str, dict, Path, Path]] = []
+    if saving_as:
         for key, node in serialized_nodes.items():
             for role, ref in node["files"].items():
-                try:
-                    relative = Path(ref["path"]).relative_to(source_store)
-                except ValueError:
-                    continue
-                ref["path"] = str(target_store / relative)
-                rebased.append((key, role, ref["path"]))
-    for node in serialized_nodes.values():
-        for reference in node['files'].values():
-            absolute = Path(reference['path']).resolve()
-            reference['path'] = (absolute.relative_to(destination.parent).as_posix()
-                                 if absolute.is_relative_to(destination.parent) else str(absolute))
-    encoded = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+                if source_store:
+                    try:
+                        relative = Path(ref["path"]).relative_to(source_store)
+                    except ValueError:
+                        relative = None
+                    if relative is not None:
+                        ref["path"] = str(target_store / relative)
+                        rebased.append(
+                            (key, role, ref["path"], ref.get("revision"), ref.get("study_id"), ref.get("selected_evaluation_id"))
+                        )
+                        continue
+                if role == "material_study":
+                    src_manifest = Path(ref["path"]).resolve()
+                    dest_name = src_manifest.name if src_manifest.name.endswith(".caemat.json") else "study.caemat.json"
+                    dest_manifest = (target_store / "materials" / key / dest_name).resolve()
+                    external_study_copies.append((key, ref, src_manifest, dest_manifest))
+                    ref["path"] = str(dest_manifest)
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     copied = False
     created_empty_store = False
-    try:
-        if saving_as and source_store and source_store.exists():
-            RunStore(source_store, expected=project.run_store_expected).copy_to(target_store)
-            copied = True
-        elif not target_store.exists():
-            target_store.mkdir(parents=True, exist_ok=False)
-            created_empty_store = True
-        elif not target_store.is_dir():
-            raise ValueError(f'실행 저장소가 폴더가 아닙니다: {target_store}')
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent, prefix=destination.name + ".", suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, destination)
-    except Exception:
-        if copied:
-            shutil.rmtree(target_store)
-        elif created_empty_store:
-            try:
-                target_store.rmdir()  # never delete files another writer created
-            except OSError:
-                pass
-        raise
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    with ExitStack() as study_locks:
+        if saving_as and material_sources:
+            for _, _, _, src_data_root in sorted(material_sources, key=lambda item: str(item[3])):
+                try:
+                    study_locks.enter_context(FileLock(str(src_data_root / "study.lock"), timeout=0))
+                except Timeout as error:
+                    raise ValueError(
+                        "재료 연구실 창에서 편집 중인 연구가 있습니다. 창을 닫은 뒤 다른 이름으로 저장하세요. (STUDY_OPEN_FOR_EDIT)"
+                    ) from error
+        try:
+            if saving_as and source_store and source_store.exists():
+                RunStore(source_store, expected=project.run_store_expected).copy_to(target_store)
+                copied = True
+            elif not target_store.exists():
+                target_store.mkdir(parents=True, exist_ok=False)
+                created_empty_store = True
+            elif not target_store.is_dir():
+                raise ValueError(f'실행 저장소가 폴더가 아닙니다: {target_store}')
+
+            if saving_as and external_study_copies:
+                from .materials.service import CalibrationStudyService
+                for key, ref, src_manifest, dest_manifest in external_study_copies:
+                    dest_manifest.parent.mkdir(parents=True, exist_ok=True)
+                    with CalibrationStudyService.open(src_manifest, read_only=True) as svc:
+                        receipt = svc.save_as(dest_manifest, expected_revision=svc.snapshot().document_revision)
+                    ref["revision"] = receipt.document_revision
+                    rebased.append(
+                        (key, "material_study", str(dest_manifest), ref.get("revision"), ref.get("study_id"), ref.get("selected_evaluation_id"))
+                    )
+
+            if saving_as and material_sources:
+                for key, ref, _, _ in material_sources:
+                    copied_manifest = Path(ref["path"]).resolve()
+                    sid, sel_eval, err = _inspect_material_study_path(
+                        copied_manifest, expected_study_id=ref.get("study_id")
+                    )
+                    if err is not None:
+                        raise ValueError(f"복사한 재료 연구 검증 실패 ({copied_manifest}): {err}")
+                    ref["revision"] = file_revision(copied_manifest)
+                    if sid is not None:
+                        ref["study_id"] = sid
+                    if sel_eval is not None:
+                        ref["selected_evaluation_id"] = sel_eval
+
+            for node in serialized_nodes.values():
+                cleaned_files = {}
+                for role, reference in node["files"].items():
+                    absolute = Path(reference["path"]).resolve()
+                    reference["path"] = (
+                        absolute.relative_to(destination.parent).as_posix()
+                        if absolute.is_relative_to(destination.parent)
+                        else str(absolute)
+                    )
+                    cleaned_files[role] = _serialize_file_reference(role, reference)
+                node["files"] = cleaned_files
+            encoded = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent, prefix=destination.name + ".", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+        except Exception:
+            if copied or (created_empty_store and external_study_copies):
+                shutil.rmtree(target_store, ignore_errors=True)
+            elif created_empty_store:
+                try:
+                    target_store.rmdir()  # never delete files another writer created
+                except OSError:
+                    pass
+            raise
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     project.path = destination
     project.run_store = target_store
     project.run_store_expected = True
-    for key, role, new_path in rebased:
-        all_nodes[key].files[role].path = new_path
+    for key, role, new_path, new_rev, sid, sel_eval in rebased:
+        target_ref = all_nodes[key].files[role]
+        target_ref.path = new_path
+        if new_rev is not None:
+            target_ref.revision = new_rev
+        if role == "material_study":
+            target_ref.study_id = sid
+            target_ref.selected_evaluation_id = sel_eval
+    for key, _, _, _ in material_sources:
+        target_ref = all_nodes[key].files["material_study"]
+        target_ref.revision = file_revision(target_ref.path)
     return destination

@@ -16,8 +16,10 @@
 
 개발을 맡길 때는 [작업표](docs/specs/cae-research/IMPLEMENTATION_TASKS_ko.md)와 [상세 명세서 안내](docs/specs/cae-research/README.md)를 이용하세요. 이 문서들은 개발 방법을 설명하며 새 기능 전체의 구현 완료를 뜻하지 않습니다.
 
-## 현재 지원 범위
+## 현재 지원 범위 (`v1.0 Baseline` 1단계 통합)
 
+- **재료 연구 v4 (`D18`)**: `MaterialStudyWindow`에서 선형탄성(`B-ELAS-1`, 전단 변형률 규약 `engineering`/`tensor` 검증) 및 점탄성(`B-VIS-TRS-1`) 동정·검증과 v4 프로젝트 영속 저장·Prep 라이브 적용(`MPa`/`Mg/mm^3` 정규화)을 지원합니다.
+- **근거 기반 전문가 자문 (`D20`) 및 Prep→Workbench RP 실행 연결 (`D22`)**: `ExpertWindow`에서 근거 질의 도구(`cae-read-v1`), 오프라인 문헌 검색(취소·비밀 마스킹·유효 JSON 예산 절단 보장)과 대소문자 무감각 RP 입력 스테이징을 지원합니다.
 - CalculiX 입력 실행·결과 전달, FreeCAD FEM 호환 경로와 FreeCAD CAD → PrePoMax → CalculiX 연결을 제공합니다. PrePoMax Windows GUI부터 솔버까지의 전체 흐름은 미검증입니다.
 - 독립 전처리기 [CAELab Prep](https://github.com/pikachu444/caelab-prep)의 RAD·작업 문서 연결과 OpenRadioss/OpenCourant Starter→Engine 실행을 제공합니다. `anim_to_vtk`가 있으면 A### 결과의 형상과 출력된 절점 변위를 **선택 프레임 보기**에 전달합니다. 판독할 수 없는 프레임은 원본을 보존하고 해당 파일명을 표시합니다.
 - 독립 전문가 창은 사용자가 선택한 입력·로그·결과로 대화합니다. 공급자 설정이 필요하며 제안만으로 원본 수정이나 계산을 실행하지 않습니다.
