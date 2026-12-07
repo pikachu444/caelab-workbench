@@ -207,8 +207,7 @@ class ExpertWindow(QMainWindow):
         self.scope_combo = QComboBox()
         self.scope_combo.setObjectName('scope_combo')
         self.scope_combo.setAccessibleName('이번 질문의 범위')
-        self.scope_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.scope_combo.setMinimumContentsLength(10)
+        self.scope_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.scope_combo.setToolTip('결과·사례 분석은 첨부 자료와 함께 질문하고, 이론·문헌 자문은 첨부 없이 일반 이론·문헌을 질문합니다.')
         for label, value in _QUESTION_SCOPE_LABELS:
             self.scope_combo.addItem(label, value)
@@ -218,7 +217,7 @@ class ExpertWindow(QMainWindow):
         self.role = QComboBox()
         self.role.setAccessibleName('이번 질문의 전문가 역할')
         self.role.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.role.setMinimumContentsLength(10)
+        self.role.setMinimumContentsLength(8)
         self.role.setToolTip('지금 작성하는 다음 질문에 적용됩니다. 이전 답변의 역할은 바뀌지 않습니다.')
         for template in self.workbench.expert_templates():
             self.role.addItem(template.name, template.id)
@@ -229,7 +228,7 @@ class ExpertWindow(QMainWindow):
         self.retrieval_profile_combo.setObjectName('retrieval_profile_combo')
         self.retrieval_profile_combo.setAccessibleName('근거 관련성 판정 프로필')
         self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.retrieval_profile_combo.setMinimumContentsLength(10)
+        self.retrieval_profile_combo.setMinimumContentsLength(8)
         self.retrieval_profile_combo.setToolTip('문헌 검색 후보에 적용할 검증 프로필(retrieval_assessment_profile_ref)을 선택합니다.')
         for idx, entry in enumerate(provider_steps.list_retrieval_profiles()):
             self.retrieval_profile_combo.addItem(entry['label'], entry['ref'])
