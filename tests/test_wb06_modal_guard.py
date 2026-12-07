@@ -43,6 +43,18 @@ def test_modal_guard(pytester, monkeypatch):
             pytest.skip("masked by modal")
 
 
+        @pytest.fixture
+        def skip_in_setup_after_modal():
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(None, "setup skip title", "setup skip text")
+            pytest.skip("masked in fixture setup")
+
+
+        def test_modal_before_setup_skip_fails(skip_in_setup_after_modal):
+            pass
+
+
         def test_teardown_modal_preserves_details(request):
             from PySide6.QtWidgets import QMessageBox
 
@@ -112,12 +124,13 @@ def test_modal_guard(pytester, monkeypatch):
 
     result = pytester.runpytest_subprocess("-q", "--basetemp", pytester.path / "tmp", timeout=60)
 
-    result.assert_outcomes(passed=4, failed=3, errors=3)
+    result.assert_outcomes(passed=4, failed=3, errors=4)
     output = result.stdout.str()
     for kind in ("warning", "critical", "information", "question", "about", "exec"):
         assert f"QMessageBox.{kind}('{kind} title'): {kind} text" in output
     assert "QMessageBox.aboutQt('aboutQt title'): " in output
     assert "QMessageBox.warning('skip title'): skip text" in output
+    assert "QMessageBox.warning('setup skip title'): setup skip text" in output
     assert "AssertionError: teardown caller failure" in output
     assert "QMessageBox.critical('teardown title'): teardown text" in output
     assert "QMessageBox.warning('보류 시험 최종 확인'): confirmation save failed" in output

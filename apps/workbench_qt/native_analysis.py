@@ -1178,6 +1178,22 @@ class NativeAnalysisWindow(QMainWindow):
             self.frame_selector.blockSignals(False)
         self.show_result()
 
+    @staticmethod
+    def _normalize_frame_fields(raw_fields) -> list[dict]:
+        if isinstance(raw_fields, dict):
+            normalized: list[dict] = []
+            for key, value in raw_fields.items():
+                if isinstance(value, dict):
+                    entry = dict(value)
+                    entry.setdefault('name', str(key))
+                    normalized.append(entry)
+                else:
+                    normalized.append({'name': str(key)})
+            return normalized
+        if isinstance(raw_fields, (list, tuple)):
+            return [item for item in raw_fields if isinstance(item, dict)]
+        return []
+
     def _has_unsummarized_vtu_stress(self, run, frame: dict) -> bool:
         stress_tokens = (
             _RECOGNIZED_STRESS_COMPONENTS
@@ -1185,10 +1201,16 @@ class NativeAnalysisWindow(QMainWindow):
         )
 
         def _is_stress_array_name(raw_name: str) -> bool:
-            up = raw_name.strip().upper()
+            up = re.sub(r'[\s\-]+', '_', str(raw_name or '').strip().upper())
             if not up or up.startswith('COVERAGE_'):
                 return False
-            return up in stress_tokens or 'VON_MISES' in up or 'VONM' in up or 'STRESS' in up
+            return (
+                up in stress_tokens
+                or 'VON_MISES' in up
+                or 'VONM' in up
+                or 'MISES' in up
+                or 'STRESS' in up
+            )
 
         grid = getattr(self.native_view, 'native_grid', None)
         fdata = getattr(self.native_view, 'frame_data', None)
@@ -1200,17 +1222,30 @@ class NativeAnalysisWindow(QMainWindow):
                     if _is_stress_array_name(attrs.GetArrayName(idx) or ''):
                         return True
 
-        vtu_rel = frame.get('vtu_file')
+        vtu_rel = frame.get('vtu_file') or frame.get('vtu')
         workdir = getattr(run, 'workdir', None)
         if isinstance(vtu_rel, str) and vtu_rel and workdir:
             vtu_path = Path(workdir) / vtu_rel
             try:
-                if vtu_path.is_file() and vtu_path.stat().st_size <= 16 * 1024 * 1024:
-                    raw = vtu_path.read_bytes()
-                    for match in re.finditer(rb'\bName="([^"]+)"', raw):
-                        arr_name = match.group(1).decode('utf-8', errors='ignore')
-                        if _is_stress_array_name(arr_name):
-                            return True
+                if vtu_path.is_file():
+                    chunk_size = 1024 * 1024
+                    overlap = b''
+                    marker = b'<AppendedData'
+                    with vtu_path.open('rb') as stream:
+                        while True:
+                            chunk = stream.read(chunk_size)
+                            if not chunk:
+                                break
+                            buf = overlap + chunk
+                            app_idx = buf.find(marker)
+                            header_slice = buf[:app_idx] if app_idx >= 0 else buf
+                            for match in re.finditer(rb'\bName="([^"]+)"', header_slice):
+                                arr_name = match.group(1).decode('utf-8', errors='ignore')
+                                if _is_stress_array_name(arr_name):
+                                    return True
+                            if app_idx >= 0:
+                                break
+                            overlap = buf[-256:]
             except OSError:
                 pass
         return False
@@ -1254,27 +1289,33 @@ class NativeAnalysisWindow(QMainWindow):
             has_vm_field = False
             has_stress_field = False
             peak_stress: float | None = None
-            for item in frame.get("fields", []):
+            frame_fields = self._normalize_frame_fields(frame.get("fields", []))
+            for item in frame_fields:
                 fname = str(item.get('name', ''))
-                fupper = fname.upper()
+                fupper = re.sub(r'[\s\-]+', '_', fname.strip().upper())
                 if fupper in {'VON_MISES', 'VONM', 'MISES', '2DELEM_VON_MISES', '3DELEM_VON_MISES'} or 'VON_MISES' in fupper or 'VONM' in fupper:
                     has_vm_field = True
                     for comp in item.get('summary', {}).get('components', []):
+                        if not isinstance(comp, dict):
+                            continue
                         for bound in (comp.get('maximum'), comp.get('minimum')):
                             if isinstance(bound, (int, float)) and not isinstance(bound, bool) and math.isfinite(bound):
                                 val_b = abs(float(bound))
                                 vm_peak = val_b if vm_peak is None or val_b > vm_peak else vm_peak
-                elif fname == 'STRESS':
-                    declared_comps = [
-                        str(c.get('name', '')).strip().upper()
-                        for c in item.get('components', [])
-                        if str(c.get('name', '')).strip()
-                    ]
+                elif fupper == 'STRESS':
+                    declared_comps = []
+                    for c in item.get('components', []):
+                        cname = c.get('name', '') if isinstance(c, dict) else c
+                        cname_up = re.sub(r'[\s\-]+', '_', str(cname or '').strip().upper())
+                        if cname_up:
+                            declared_comps.append(cname_up)
                     summary_comps = item.get('summary', {}).get('components', [])
                     if not declared_comps or any(c in _RECOGNIZED_STRESS_COMPONENTS for c in declared_comps):
                         has_stress_field = True
                     for comp in summary_comps:
-                        comp_name = str(comp.get('name', '')).strip().upper()
+                        if not isinstance(comp, dict):
+                            continue
+                        comp_name = re.sub(r'[\s\-]+', '_', str(comp.get('name', '')).strip().upper())
                         if comp_name not in _RECOGNIZED_STRESS_COMPONENTS:
                             continue
                         has_stress_field = True
@@ -1336,12 +1377,18 @@ class NativeAnalysisWindow(QMainWindow):
             lines.append("최대 변위: 미확인" if value is None else
                          f"{label}: {value:.8g} {run.units.get('length', '(단위 미확인)')}")
             lines.append(f"{self.kpi_stress_title.text()}: {self.kpi_stress_value.text()}")
-            for item in frame.get("fields", []):
+            for item in frame_fields:
                 field_name = item.get('name', '')
                 field_label = _FIELD_LABELS.get(field_name, field_name)
                 component_labels = _COMPONENT_LABELS.get(field_name, {})
-                components = ", ".join(component_labels.get(component['name'], component['name']) for component in item.get("components", [])
-                                       if component.get("exist", 0) in (0, 2))
+                raw_comps = []
+                for component in item.get("components", []):
+                    if isinstance(component, dict):
+                        if component.get("exist", 0) in (0, 2):
+                            raw_comps.append(str(component.get('name', '')))
+                    elif isinstance(component, str):
+                        raw_comps.append(component)
+                components = ", ".join(component_labels.get(cname, cname) for cname in raw_comps if cname)
                 coverage = item.get("coverage", {})
                 if field_name == 'DISP':
                     field_unit = run.units.get('length') or '—'
@@ -1355,14 +1402,14 @@ class NativeAnalysisWindow(QMainWindow):
                     field_unit = run.units.get('temperature') or '—'
                 else:
                     field_unit = '—'
-                component_rows = item.get('summary', {}).get('components', [])
+                component_rows = [c for c in item.get('summary', {}).get('components', []) if isinstance(c, dict)]
                 for component in component_rows or [{}]:
                     low, high = component.get('minimum'), component.get('maximum')
                     component_name = component.get('name', components)
                     self._append_row(self.field_table, [field_label, component_labels.get(component_name, component_name),
                                      '?' if low is None else f'{low:.4g}', '?' if high is None else f'{high:.4g}', field_unit])
                 lines.append(f"{field_label} ({components}) — 판독 절점 {coverage.get('record_count', '?')} / 메시 절점 {coverage.get('mesh_node_count', '?')}")
-                for component in item.get("summary", {}).get("components", []):
+                for component in component_rows:
                     low, high = component.get("minimum"), component.get("maximum")
                     if low is not None and high is not None:
                         lines.append(f"  {component_labels.get(component['name'], component['name'])}: {low:.8g} ~ {high:.8g}")

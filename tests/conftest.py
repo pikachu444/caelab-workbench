@@ -62,11 +62,13 @@ def _describe_dialogs(dialogs):
 def pytest_runtest_makereport(item, call):
     report = yield
     dialogs = item.stash.get(_MODAL_DIALOGS, ())
-    if report.when == "call":
+    if report.when in ("setup", "call"):
         if report.skipped and dialogs:
             report.outcome = "failed"
             report.longrepr = f"AssertionError: Unexpected modal dialogs:\n{_describe_dialogs(dialogs)}"
-        item.stash[_CALL_DIALOG_COUNT] = len(dialogs)
+            item.stash[_CALL_DIALOG_COUNT] = len(dialogs)
+        if report.when == "call":
+            item.stash[_CALL_DIALOG_COUNT] = len(dialogs)
     if report.when in ("setup", "call") and report.failed:
         item.stash[_TEST_FAILED] = True
     if report.failed and dialogs:

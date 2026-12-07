@@ -694,3 +694,114 @@ vp.close()
         assert offset_new_run[0] > 50.0 and offset_new_run[1] > 30.0 and offset_new_run[2] > 40.0, offset_new_run
     finally:
         _dispose(window, app, wb)
+
+
+def test_wb04_stress_detection_handles_von_mises_large_vtu_and_dict_fields(tmp_path):
+    """Verify 'von Mises' array names, >16 MiB VTU header scans, and Code_Aster dict fields."""
+    import copy
+    import types
+    import vtk
+    from vtk.util.numpy_support import numpy_to_vtk
+
+    app = QApplication.instance() or QApplication([])
+    wb, project_path, node_id, run = build_crash_assembly_native_run(tmp_path)
+    window = NativeAnalysisWindow(project_path, node_id, wb)
+    try:
+        # 1) Loaded grid with a space-separated "von Mises" point array returns '응력 요약 없음'
+        frame_vm = copy.deepcopy(run.result["frames"][0])
+        frame_vm["fields"] = [f for f in frame_vm.get("fields", []) if f.get("name") == "DISP"]
+        run_vm = copy.deepcopy(run)
+        run_vm.solver_id = "calculix"
+        run_vm.parse_state = "readable"
+        run_vm.result = {
+            "status": "readable",
+            "summary": {"solver_id": "calculix"},
+            "frames": [frame_vm],
+            "exchange_files": [frame_vm["vtu_file"]],
+        }
+        grid = vtk.vtkUnstructuredGrid()
+        pts = vtk.vtkPoints()
+        pts.InsertNextPoint(0.0, 0.0, 0.0)
+        pts.InsertNextPoint(1.0, 0.0, 0.0)
+        grid.SetPoints(pts)
+        vm_arr = numpy_to_vtk(np.array([100.0, 400.0], dtype=float), deep=True)
+        vm_arr.SetName("von Mises")
+        grid.GetPointData().AddArray(vm_arr)
+        window.native_view._key = repr((
+            run_vm.id, 0, frame_vm, run_vm.snapshot.get("artifacts", {}), run_vm.units,
+            run_vm.unit_source, run_vm.parse_state, run_vm.stale, run_vm.stale_reason,
+        ))
+        window.native_view.native_grid = grid
+        window.native_view.frame_data = types.SimpleNamespace(frame=frame_vm)
+        window._runs[run_vm.id] = run_vm
+        window._displayed_run_id = run_vm.id
+        window.frame_selector.blockSignals(True)
+        window.frame_selector.clear()
+        window.frame_selector.addItem("프레임 1", 0)
+        window.frame_selector.setCurrentIndex(0)
+        window.frame_selector.blockSignals(False)
+        window.show_result()
+        assert window.kpi_stress_value.text() == "응력 요약 없음"
+
+        # 2) >16 MiB VTU file with Name="STRESS" before AppendedData returns '응력 요약 없음' pre-load
+        large_vtu = run.workdir / "results" / "large_unsummarized.vtu"
+        header = (
+            b'<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid">\n<PointData>\n'
+            b'<DataArray type="Float64" Name="STRESS" NumberOfComponents="6"/>\n'
+            b'</PointData>\n<AppendedData encoding="raw">\n_'
+        )
+        large_vtu.write_bytes(header + (b"A" * (17 * 1024 * 1024)) + b"\n</AppendedData>\n</VTKFile>\n")
+        assert large_vtu.stat().st_size > 16 * 1024 * 1024
+        frame_large = copy.deepcopy(frame_vm)
+        frame_large["vtu_file"] = "results/large_unsummarized.vtu"
+        run_large = copy.deepcopy(run_vm)
+        run_large.id = "e1" * 16
+        run_large.result = {
+            "status": "readable",
+            "summary": {"solver_id": "calculix"},
+            "frames": [frame_large],
+            "exchange_files": ["results/large_unsummarized.vtu"],
+        }
+        window.native_view._key = (run_large.id, 0)
+        window.native_view.native_grid = None
+        window.native_view.frame_data = None
+        window._runs[run_large.id] = run_large
+        window._displayed_run_id = run_large.id
+        window.show_result()
+        assert window.kpi_stress_value.text() == "응력 요약 없음"
+
+        # 3) Code_Aster dict-shaped displacement-only fields complete cleanly and display '응력 출력 없음'
+        clean_vtu = run.workdir / "results" / "clean_disp_only.vtu"
+        clean_vtu.write_bytes(
+            b'<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid"><PointData>'
+            b'<DataArray type="Float64" Name="DISP" NumberOfComponents="3"/></PointData></VTKFile>\n'
+        )
+        run_aster = copy.deepcopy(run_vm)
+        run_aster.id = "f2" * 16
+        run_aster.solver_id = "code_aster"
+        run_aster.parse_state = "readable"
+        run_aster.result = {
+            "status": "readable",
+            "summary": {"solver_id": "code_aster", "max_displacement": 0.25},
+            "frames": [{
+                "index": 0,
+                "time": 1.0,
+                "name": "Frame 0",
+                "vtu_file": "results/clean_disp_only.vtu",
+                "fields": {
+                    "DISP": {"name": "DISP", "components": ["DX", "DY", "DZ", "Magnitude"], "type": "vector"}
+                },
+                "summary": {"max_displacement": 0.25, "mesh_node_count": 100},
+            }],
+            "exchange_files": ["results/clean_disp_only.vtu"],
+        }
+        window.native_view._key = (run_aster.id, 0)
+        window.native_view.native_grid = None
+        window.native_view.frame_data = None
+        window._runs[run_aster.id] = run_aster
+        window._displayed_run_id = run_aster.id
+        window.show_result()
+        assert window.kpi_stress_value.text() == "응력 출력 없음"
+        assert window.field_table.rowCount() >= 1
+    finally:
+        _dispose(window, app, wb)
