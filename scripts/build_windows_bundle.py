@@ -79,6 +79,33 @@ def _static_checks(bundle: Path) -> dict[str, bool]:
     }
 
 
+def write_unified_install_registry(bundle: Path) -> Path:
+    """Write relative-path registry linking bundled CAELabPrep.exe without machine paths."""
+    registry_path = bundle / "caelab-install-registry.json"
+    payload = {
+        "schema": 1,
+        "root": ".",
+        "env": {"CAELAB_PREP": "CAELabPrep.exe"},
+        "programs": {"caelab_prep": {"path": "CAELabPrep.exe"}},
+        "runtime_env": {},
+    }
+    registry_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return registry_path
+
+
+def unified_prep_checks(bundle: Path) -> dict[str, bool]:
+    """Check unified CAELabPrep + Mesher V3 + Gmsh + OpenMP runtime payload inside bundle."""
+    internal = bundle / "_internal"
+    dlls = [path for path in bundle.rglob("*") if path.is_file() and path.suffix.lower() == ".dll"]
+    return {
+        "prep_executable": (bundle / "CAELabPrep.exe").is_file(),
+        "install_registry": (bundle / "caelab-install-registry.json").is_file(),
+        "v3_kernel_dll": (internal / "caelab_prep/adapters/mesher_v3/caelab_v3_kernel.dll").is_file(),
+        "openmp_dll": any(path.name.lower() == "vcomp140.dll" for path in dlls),
+        "gmsh_dll": any(path.name.lower().startswith("gmsh-") and path.suffix.lower() == ".dll" for path in dlls),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path,
@@ -171,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
             save_manifest()
             return 1
         bundle = output / "dist" / APP_NAME
+        if (bundle / "CAELabPrep.exe").is_file():
+            write_unified_install_registry(bundle)
+            manifest["unified_prep_checks"] = unified_prep_checks(bundle)
         inventory = [_file_record(path, bundle) for path in sorted(bundle.rglob("*")) if path.is_file()]
         checks = _static_checks(bundle)
         checks['optional_package_metadata'] = False

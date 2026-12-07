@@ -1201,7 +1201,7 @@ class MaterialStudyWindow(QMainWindow):
         self.control_dock.setObjectName("material.control_dock")
         self.control_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.control_dock.setMinimumWidth(240)
-        self.control_dock.setMaximumWidth(280)
+        self.control_dock.setMaximumWidth(330)
 
         dock_scroll = QScrollArea()
         dock_scroll.setWidgetResizable(True)
@@ -1356,6 +1356,9 @@ class MaterialStudyWindow(QMainWindow):
         self.exp_preview_table = QTableWidget(0, 6)
         self.exp_preview_table.setAlternatingRowColors(True)
         self.exp_preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        ep_hdr = self.exp_preview_table.horizontalHeader()
+        ep_hdr.setMinimumSectionSize(70)
+        ep_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         prev_layout.addWidget(self.exp_preview_table, 1)
         self.detail_tabs.addTab(preview_tab, "실험 데이터 미리보기")
 

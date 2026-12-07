@@ -1,5 +1,18 @@
 # 현재 상태
 
+## v1.0 2단계 — 통합 Windows 단일 패키징 · FHD/QHD 최대화 GUI 점검 — 2026-12-07
+
+1. **통합 Windows 단일 배포 파이프라인 (`CAELab_v1.0_Portable.zip` + `CAELab_v1.0_Setup.exe`)**
+   - **구현**: `apps/workbench_qt/prep_entry.py` (`CAELabPrep.exe` 진입점 및 `--caelab-prep-diagnostics` VTK/네이티브 C++ 커널 `caelab_v3_kernel.dll`/Gmsh STEP/`pipeline.generate`/`PrepSession.adopt_mesh_candidate` 자가 진단), `scripts/workbench_bundle.spec` (`CAELabWorkbench.exe` + `CAELabPrep.exe` 공유 `_internal/` 번들, `caelab_v3_kernel.dll` · `vcomp140.dll` · `gmsh-4.15.dll` · `vtk` · `pyvisco` 포함), `scripts/build_windows_bundle.py` (`write_unified_install_registry` 상대 경로 `CAELabPrep.exe` 등록 및 `unified_prep_checks` 매니페스트 검증), `scripts/build_v1_release.py` (`CAELab_v1.0_Portable.zip` + `.sha256` + Inno Setup 6 기반 `CAELab_v1.0_Setup.exe` + `.sha256` 오케스트레이션), `.github/workflows/windows-release-package.yml` (`windows-latest` Inno Setup 6 설치본 빌드·한글 공백 경로 격리 실행·아티팩트 업로드).
+   - **한글·공백 격리 실행 및 계약 검증**: `tests/test_windows_bundle_archive.py`, `tests/test_windows_installer.py`, `tests/test_desktop_entry.py`, `tests/test_bundle_external_launch.py`, `tests/test_stage2_unified_packaging.py` 순차 실행 통과(Windows 환경 `80 passed, 1 skipped`), 로컬 통합 포터블 번들 빌드 후 한글·공백 격리 디렉터리(`PYTHONPATH`/`PYTHONHOME`/`CAELAB_PREP`/`CAELAB_INSTALL_REGISTRY` 제거, `PYTHONNOUSERSITE=1`)에서 `CAELabPrep.exe` 및 `CAELabWorkbench.exe` 자가 진단과 실설치 레지스트리 연결 확인.
+
+2. **FHD(1920×1080) · QHD(2560×1440) 최대화 한국어 GUI 전수 시각 점검 및 레이아웃 보완**
+   - **수정**: `apps/workbench_qt/expert_window.py` (`column` 최대폭 `1280px` 상한으로 QHD 과도 여백 제거, `role` / `retrieval_profile_combo` 최소 내용 폭 보정으로 `"미평가 (선택 안 함)"` 등 잘림 해소), `apps/workbench_qt/material_study.py` (좌측 `control_dock` 최대폭 `330px` 제한 및 실험 미리보기 표 `Stretch` 비율 분배), `apps/workbench_qt/native_analysis.py` (`timeout` 스핀박스 최소폭 `112px`로 `"3600 초"` 잘림 해소 및 `result_main_split` `7:3` 비율 조정).
+   - **검증**: 6종 주요 창(`ProjectWindow`, `PrepWindow` 9-파트 어셈블리 다크/라이트, `MaterialStudyWindow`, `NativeAnalysisWindow`, `ExpertWindow`, `MDOStudioWindow`) 1920×1080 및 2560×1440 최대화 PNG 12종 시각 점검 완료; GUI 회귀 스위트 오프스크린 실행 검증(동일 해상도 개선은 실화면 확인 대신 오프스크린 캡처 시각 검증으로 기록).
+
+3. **`v1.1+ Extension Packs` 이관 범위(유지)**
+   - 추가 재료 모델(`D12`–`D17`), Mesher `V3.1+` (Cases 1/4/5 캐비티, Case 8B 브래킷 저온 축척 쌍, Auto-MultiZone, `REA-BeidPrep` 선별 이식), `D21`, `D22-auto`, `D24`–`D31`, `D35`, 전체 `D36`은 v1.0 Baseline(`Stage 1 + Stage 2`) 완료 이후 후속 범위로 유지합니다.
+
 ## v1.0 1단계 통합 — 재료 v4 (D18) · 전문가 도구·문헌 검증 (D20) · RP 실행 연결 (D22) — 2026-12-07
 
 ### CAELab v1.0 Production Baseline 통합 요약 (`W1` + `W2`)

@@ -1,0 +1,190 @@
+"""Contract tests for Stage 2 unified packaging, Prep entrypoint, and Korean-space relative registry."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+from apps.workbench_qt import desktop_entry, prep_entry
+from caelab import connections
+from scripts import build_v1_release as releaser
+from scripts import build_windows_bundle as builder
+
+
+def test_prep_entry_defaults_to_gui_and_loads_registry(monkeypatch):
+    seen = {}
+
+    def fake_prep_main(args):
+        seen["args"] = list(args)
+        seen["registry"] = os.environ.get("CAELAB_INSTALL_REGISTRY")
+        return 0
+
+    import types, sys
+
+    fake_cli = types.ModuleType("caelab_prep.cli")
+    fake_cli.main = fake_prep_main
+    fake_pkg = types.ModuleType("caelab_prep")
+    monkeypatch.setitem(sys.modules, "caelab_prep", fake_pkg)
+    monkeypatch.setitem(sys.modules, "caelab_prep.cli", fake_cli)
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setattr(desktop_entry, "_registry_candidates", lambda: (Path("/nonexistent/reg.json"), Path("/nonexistent/reg2.json")))
+
+    assert prep_entry.main([]) == 0
+    assert seen["args"] == ["gui"]
+
+
+def test_unified_install_registry_resolves_prep_from_korean_space_directory(tmp_path, monkeypatch):
+    install_dir = tmp_path / "CAELab 검증 v1.0" / "CAELabWorkbench"
+    install_dir.mkdir(parents=True)
+    prep_exe = install_dir / "CAELabPrep.exe"
+    prep_exe.write_bytes(b"MZstub")
+    if os.name != "nt":
+        prep_exe.chmod(0o755)
+    reg_path = builder.write_unified_install_registry(install_dir)
+    assert reg_path.is_file()
+
+    # Create dummy DLLs so unified_prep_checks passes
+    internal = install_dir / "_internal"
+    (internal / "caelab_prep/adapters/mesher_v3").mkdir(parents=True)
+    (internal / "caelab_prep/adapters/mesher_v3/caelab_v3_kernel.dll").write_bytes(b"MZ")
+    (internal / "vcomp140.dll").write_bytes(b"MZ")
+    (internal / "gmsh-4.15.dll").write_bytes(b"MZ")
+    checks = builder.unified_prep_checks(install_dir)
+    assert all(checks.values()), checks
+
+    other_cwd = tmp_path / "다른 작업폴더"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.delenv("CAELAB_PREP", raising=False)
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", str(reg_path))
+    monkeypatch.setattr(connections.shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(connections, "host_platform", lambda: "windows")
+
+    statuses = {s.spec.id: s for s in connections.program_statuses()}
+    assert statuses["caelab_prep"].available is True
+    assert Path(statuses["caelab_prep"].path).resolve() == prep_exe.resolve()
+
+
+def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out_v1"
+    from test_windows_bundle_archive import candidate  # noqa: F401
+    # Prepare minimal static bundle tree via fake builder.main
+    def fake_build_main(argv):
+        out_arg = Path(argv[argv.index("--output") + 1])
+        bundle = out_arg / "dist" / builder.APP_NAME
+        files = [
+            "CAELabWorkbench.exe",
+            "CAELabPrep.exe",
+            "_internal/python313.dll",
+            "_internal/PySide6/Qt6Core.dll",
+            "_internal/PySide6/Qt6Svg.dll",
+            "_internal/PySide6/plugins/platforms/qwindows.dll",
+            "_internal/PySide6/plugins/iconengines/qsvgicon.dll",
+            "_internal/PySide6/plugins/imageformats/qsvg.dll",
+            "_internal/vtkmodules/vtkCommonCore.pyd",
+            "_internal/vtkmodules/vtkRenderingOpenGL2.pyd",
+            "_internal/caelab/solvers/installer/manifest.json",
+            "_internal/caelab_prep/adapters/mesher_v3/caelab_v3_kernel.dll",
+            "_internal/vcomp140.dll",
+            "_internal/gmsh-4.15.dll",
+        ]
+        files += [
+            "_internal/apps/workbench_qt/icons/" + p.name
+            for p in (builder.SOURCE / "apps/workbench_qt/icons").glob("*.svg")
+        ]
+        for rel in files:
+            p = bundle / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"MZ" if rel.endswith((".exe", ".dll")) else b"data")
+        builder.write_unified_install_registry(bundle)
+        source_files = [
+            {"path": n, "bytes": 1, "sha256": "c" * 64}
+            for n in (
+                "pyproject.toml",
+                "scripts/build_windows_bundle.py",
+                "scripts/workbench_bundle.spec",
+                "scripts/pyi_runtime_hook.py",
+                "scripts/bundled_optional_metadata.py",
+                "caelab/solvers/installer/manifest.json",
+            )
+        ]
+        import hashlib
+        source_files += [
+            {
+                "path": p.relative_to(bundle / "_internal").as_posix(),
+                "bytes": p.stat().st_size,
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            }
+            for p in sorted((bundle / "_internal/apps/workbench_qt/icons").glob("*.svg"))
+        ]
+        inv = [builder._file_record(p, bundle) for p in sorted(bundle.rglob("*")) if p.is_file()]
+        manifest = {
+            "schema_version": 1,
+            "status": "built_static_only",
+            "build_exit_code": 0,
+            "source_revision": "a" * 40,
+            "base_revision": "b" * 40,
+            "source_files": source_files,
+            "project": {"name": "caelab-workbench", "version": "1.0.0"},
+            "builder": {
+                "executable": "python.exe",
+                "distributions": {n: "1.0" for n in builder.DISTRIBUTIONS},
+                "optional_build_inputs": {"torch": None, "torchvision": None},
+            },
+            "static_checks": {**builder._static_checks(bundle), "optional_package_metadata": True},
+            "unified_prep_checks": builder.unified_prep_checks(bundle),
+            "bundled_optional_packages": {"schema_version": 1, "scope": "torch_and_torchvision_only", "distributions": []},
+            "inventory": inv,
+            "bundle_file_count": len(inv),
+            "bundle_bytes": sum(r["bytes"] for r in inv),
+        }
+        out_arg.mkdir(parents=True, exist_ok=True)
+        (out_arg / "build-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(builder, "main", fake_build_main)
+    monkeypatch.setattr(releaser, "_find_iscc", lambda _c=None: None)
+    summary = releaser.build_v1_release(
+        output=out_dir,
+        base_revision="b" * 40,
+        source_revision="a" * 40,
+        require_prep=True,
+        require_installer=False,
+    )
+    zip_path = Path(summary["portable_zip"])
+    assert zip_path.name == releaser.PORTABLE_FILENAME and zip_path.is_file()
+    assert Path(summary["portable_sha256_file"]).is_file()
+    assert summary["setup_exe"] is None
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+        assert "CAELabWorkbench/CAELabPrep.exe" in names
+        assert "CAELabWorkbench/caelab-install-registry.json" in names
+
+
+def test_prep_entry_diagnostics_runs_mesher_v3_and_adopts(tmp_path):
+    try:
+        from caelab_prep.adapters.mesher_v3 import kernel_bridge
+    except ImportError:
+        pytest.skip("caelab_prep not installed in this environment")
+    if not kernel_bridge.is_native_loaded():
+        pytest.skip("caelab_v3_kernel DLL not built in this environment")
+
+    out_dir = tmp_path / "prep_diag_out"
+    code = prep_entry.main(["--caelab-prep-diagnostics", "--output", str(out_dir)])
+    report = json.loads((out_dir / "prep-diagnostics.json").read_text(encoding="utf-8"))
+    assert code == 0, report
+    assert report["status"] == "passed", report
+    for key in (
+        "vtk_import",
+        "native_loaded",
+        "native_quad_smooth",
+        "gmsh_step_export",
+        "mesher_v3_generate",
+        "prep_session_adopt",
+    ):
+        assert report["checks"].get(key) is True, report
