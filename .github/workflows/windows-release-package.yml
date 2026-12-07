@@ -82,53 +82,23 @@ jobs:
             if ($shaActual -ne $shaExpected) { throw "SHA-256 mismatch for $artifact" }
           }
 
-          function Test-UnifiedRoot([string]$AppDir, [string]$Tag) {
-            $wbExe = Join-Path $AppDir "CAELabWorkbench.exe"
-            $prepExe = Join-Path $AppDir "CAELabPrep.exe"
-            if (-not (Test-Path $wbExe) -or -not (Test-Path $prepExe)) { throw "Unified EXEs missing under $AppDir" }
-            $unrelated = Join-Path $env:RUNNER_TEMP "unrelated_${Tag}"
-            New-Item -ItemType Directory -Path $unrelated -Force | Out-Null
-            Push-Location $unrelated
-            try {
-              Remove-Item Env:PYTHONPATH, Env:PYTHONHOME, Env:CAELAB_PREP, Env:CAELAB_INSTALL_REGISTRY -ErrorAction SilentlyContinue
-              $env:PYTHONNOUSERSITE = "1"
-              $helpOut = (& $prepExe --help | Out-String)
-              if ($LASTEXITCODE -ne 0 -or ($helpOut -notmatch "usage:")) {
-                throw "[$Tag] CAELabPrep.exe --help failed or produced no usage output (exit=$LASTEXITCODE): $helpOut"
-              }
-              $diagPrep = Join-Path $env:RUNNER_TEMP "diag_prep_${Tag}"
-              $diagReg = Join-Path $env:RUNNER_TEMP "diag_reg_${Tag}"
-              $diagWb = Join-Path $env:RUNNER_TEMP "diag_wb_${Tag}"
-              & $prepExe --caelab-prep-diagnostics --output "$diagPrep"
-              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Prep diagnostics failed ($LASTEXITCODE)" }
-              & $wbExe --caelab-registry-check --output "$diagReg"
-              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Registry check failed ($LASTEXITCODE)" }
-              & $wbExe --caelab-diagnostics --output "$diagWb"
-              if ($LASTEXITCODE -ne 0) { throw "[$Tag] Workbench diagnostics failed ($LASTEXITCODE)" }
-              $prepReport = Get-Content -Raw (Join-Path $diagPrep "prep-diagnostics.json") | ConvertFrom-Json
-              $regReport = Get-Content -Raw (Join-Path $diagReg "registry-check.json") | ConvertFrom-Json
-              $wbReport = Get-Content -Raw (Join-Path $diagWb "diagnostics.json") | ConvertFrom-Json
-              if ($prepReport.status -ne "passed") { throw "[$Tag] Prep diagnostics status is $($prepReport.status)" }
-              if ($regReport.status -ne "passed" -or -not $regReport.matches_sibling) { throw "[$Tag] Registry discovery failed: $($regReport | ConvertTo-Json -Compress)" }
-              if ($wbReport.status -ne "passed") { throw "[$Tag] Workbench diagnostics status is $($wbReport.status)" }
-              Write-Host "[$Tag] Prep:" ($prepReport | ConvertTo-Json -Compress)
-              Write-Host "[$Tag] Reg:" ($regReport | ConvertTo-Json -Compress)
-              Write-Host "[$Tag] WB:" ($wbReport | ConvertTo-Json -Compress)
-            } finally {
-              Pop-Location
-            }
-          }
+          $runnerTemp = $env:RUNNER_TEMP
+          $pyVerify = 'import json, os, subprocess, sys; from pathlib import Path; app_dir, tag, temp_root = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]); wb_exe, prep_exe = app_dir / "CAELabWorkbench.exe", app_dir / "CAELabPrep.exe"; assert wb_exe.is_file() and prep_exe.is_file(); unrelated = temp_root / ("unrelated_" + tag); unrelated.mkdir(parents=True, exist_ok=True); env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME", "CAELAB_PREP", "CAELAB_INSTALL_REGISTRY"}}; env["PYTHONNOUSERSITE"] = "1"; help_res = subprocess.run([str(prep_exe), "--help"], cwd=str(unrelated), env=env, capture_output=True, text=True, timeout=60); assert help_res.returncode == 0 and "usage:" in help_res.stdout.lower(), (help_res.returncode, help_res.stdout, help_res.stderr); worker_res = subprocess.run([str(prep_exe), "-m", "caelab_prep.adapters.gmsh_worker", "--help"], cwd=str(unrelated), env=env, capture_output=True, text=True, timeout=60); assert worker_res.returncode == 0 and "usage:" in worker_res.stdout.lower(), (worker_res.returncode, worker_res.stdout, worker_res.stderr); diag_prep, diag_reg, diag_wb = temp_root / ("diag_prep_" + tag), temp_root / ("diag_reg_" + tag), temp_root / ("diag_wb_" + tag); r1 = subprocess.run([str(prep_exe), "--caelab-prep-diagnostics", "--output", str(diag_prep)], cwd=str(unrelated), env=env, capture_output=True, text=True, timeout=120); assert r1.returncode == 0, (r1.returncode, r1.stdout, r1.stderr); r2 = subprocess.run([str(wb_exe), "--caelab-registry-check", "--output", str(diag_reg)], cwd=str(unrelated), env=env, capture_output=True, text=True, timeout=60); assert r2.returncode == 0, (r2.returncode, r2.stdout, r2.stderr); r3 = subprocess.run([str(wb_exe), "--caelab-diagnostics", "--output", str(diag_wb)], cwd=str(unrelated), env=env, capture_output=True, text=True, timeout=60); assert r3.returncode == 0, (r3.returncode, r3.stdout, r3.stderr); prep_rep, reg_rep, wb_rep = [json.loads(p.read_text(encoding="utf-8")) for p in (diag_prep / "prep-diagnostics.json", diag_reg / "registry-check.json", diag_wb / "diagnostics.json")]; assert prep_rep["status"] == "passed", prep_rep; assert reg_rep["status"] == "passed" and reg_rep["matches_sibling"] and reg_rep["adjacent_registry_matched"], reg_rep; assert wb_rep["status"] == "passed", wb_rep; print("[" + tag + "] Prep:", json.dumps(prep_rep, ensure_ascii=False)); print("[" + tag + "] Reg:", json.dumps(reg_rep, ensure_ascii=False)); print("[" + tag + "] WB:", json.dumps(wb_rep, ensure_ascii=False))'
 
-          $isoRoot = Join-Path $env:RUNNER_TEMP "CAELab 검증 v1.0"
+          $isoRoot = Join-Path $runnerTemp "CAELab 검증 v1.0"
           python -m zipfile -e "$zip" "$isoRoot"
-          Test-UnifiedRoot (Join-Path $isoRoot "CAELabWorkbench") "portable"
+          python -c $pyVerify (Join-Path $isoRoot "CAELabWorkbench") "portable" "$runnerTemp"
+          if ($LASTEXITCODE -ne 0) { throw "Portable Korean-space verification failed ($LASTEXITCODE)" }
 
-          $setupDir = Join-Path $env:RUNNER_TEMP "CAELab 설치 검증 v1.0"
-          $instProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$setupDir" -Wait -PassThru
+          $setupDir = Join-Path $runnerTemp "CAELab 설치 검증 v1.0"
+          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$setupDir`"")
+          $instProc = Start-Process -FilePath $setup -ArgumentList $instArgs -Wait -PassThru
           if ($instProc.ExitCode -ne 0) { throw "CAELab_v1.0_Setup.exe silent install failed with exit code $($instProc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $setupDir "payloads"))) { throw "Installed payloads directory missing under $setupDir" }
           $installedWb = Get-ChildItem -Path $setupDir -Filter "CAELabWorkbench.exe" -Recurse | Select-Object -First 1
           if (-not $installedWb) { throw "Installed CAELabWorkbench.exe not found under $setupDir" }
-          Test-UnifiedRoot $installedWb.DirectoryName "installed"
+          python -c $pyVerify $installedWb.DirectoryName "installed" "$runnerTemp"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Setup.exe Korean-space verification failed ($LASTEXITCODE)" }
 
       - name: Upload Windows v1.0 Release Artifacts
         uses: actions/upload-artifact@v4

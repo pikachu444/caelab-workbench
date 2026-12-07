@@ -51,23 +51,33 @@ def _run_registry_check(argv: list[str]) -> int:
         return 2
 
     reg_env = os.environ.get("CAELAB_INSTALL_REGISTRY")
-    sibling_prep = Path(sys.executable).resolve().parent / ("CAELabPrep.exe" if os.name == "nt" else "CAELabPrep")
+    exe_dir = Path(sys.executable).resolve().parent
+    expected_registry = exe_dir / "caelab-install-registry.json"
+    prep_names = ("CAELabPrep.exe",) if os.name == "nt" else ("CAELabPrep.exe", "CAELabPrep")
+    sibling_prep = next((exe_dir / name for name in prep_names if (exe_dir / name).is_file()), None)
+    adjacent_registry_matched = bool(
+        reg_env
+        and expected_registry.is_file()
+        and Path(reg_env).is_file()
+        and Path(reg_env).resolve() == expected_registry.resolve()
+    )
     from caelab import connections
 
     statuses = {status.spec.id: status for status in connections.program_statuses()}
     prep_status = statuses.get("caelab_prep")
     prep_available = bool(prep_status and prep_status.available)
+    prep_source = prep_status.source if prep_status else None
     prep_path = prep_status.path if prep_status else None
     resolved_prep = Path(prep_path).resolve() if prep_path else None
-    matches_sibling = (
-        resolved_prep == sibling_prep.resolve()
-        if sibling_prep.is_file() and resolved_prep is not None
-        else True
+    matches_sibling = bool(
+        sibling_prep is not None
+        and resolved_prep is not None
+        and resolved_prep == sibling_prep.resolve()
     )
     ok = bool(
-        reg_env
-        and Path(reg_env).is_file()
+        adjacent_registry_matched
         and prep_available
+        and prep_source == "registry"
         and resolved_prep is not None
         and resolved_prep.is_file()
         and matches_sibling
@@ -79,9 +89,12 @@ def _run_registry_check(argv: list[str]) -> int:
         "executable": sys.executable,
         "cwd": os.getcwd(),
         "install_registry_env": reg_env,
+        "expected_adjacent_registry": str(expected_registry) if expected_registry.is_file() else None,
+        "adjacent_registry_matched": adjacent_registry_matched,
         "caelab_prep_available": prep_available,
+        "caelab_prep_source": prep_source,
         "caelab_prep_path": prep_path,
-        "expected_sibling_prep": str(sibling_prep) if sibling_prep.is_file() else None,
+        "expected_sibling_prep": str(sibling_prep) if sibling_prep is not None else None,
         "matches_sibling": matches_sibling,
     }
     (output / "registry-check.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -237,3 +237,46 @@ def test_prep_entry_diagnostics_runs_mesher_v3_and_adopts(tmp_path):
         "prep_session_adopt",
     ):
         assert report["checks"].get(key) is True, report
+
+
+def test_registry_check_fails_when_sibling_prep_missing(tmp_path, monkeypatch):
+    from caelab import connections
+
+    install_dir = tmp_path / "CAELab 검증 v1.0" / "CAELabWorkbench"
+    install_dir.mkdir(parents=True)
+    # Create dummy exe only for target, omit sibling CAELabPrep.exe in install_dir!
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    other_prep = elsewhere / "CAELabPrep.exe"
+    other_prep.write_bytes(b"MZstub")
+    reg_path = install_dir / "caelab-install-registry.json"
+    reg_path.write_text(json.dumps({"schema": 1, "programs": {"caelab_prep": {"path": str(other_prep)}}}), encoding="utf-8")
+
+    fake_wb = install_dir / ("CAELabWorkbench.exe" if os.name == "nt" else "CAELabWorkbench")
+    fake_wb.write_bytes(b"MZ")
+    monkeypatch.setattr(desktop_entry.sys, "executable", str(fake_wb))
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.delenv("CAELAB_PREP", raising=False)
+    monkeypatch.setattr(connections, "host_platform", lambda: "windows")
+
+    out_dir = tmp_path / "reg_missing_sibling"
+    rc = desktop_entry.main(["--caelab-registry-check", "--output", str(out_dir)])
+    report = json.loads((out_dir / "registry-check.json").read_text(encoding="utf-8"))
+    assert rc == 1
+    assert report["status"] == "failed"
+    assert report["expected_sibling_prep"] is None
+    assert report["matches_sibling"] is False
+
+
+def test_prep_entry_dispatches_worker_module_and_rejects_arbitrary_modules(capsys):
+    import importlib.util
+
+    rc_bad = prep_entry.main(["-m", "os"])
+    assert rc_bad == 2
+
+    if importlib.util.find_spec("caelab_prep.adapters.gmsh_worker") is None:
+        pytest.skip("caelab_prep not installed in this environment")
+    rc_ok = prep_entry.main(["-m", "caelab_prep.adapters.gmsh_worker", "--help"])
+    captured = capsys.readouterr()
+    assert rc_ok == 0
+    assert "usage:" in captured.out.lower()

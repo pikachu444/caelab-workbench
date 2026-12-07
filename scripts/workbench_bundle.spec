@@ -55,7 +55,7 @@ except ImportError:
 if _has_prep:
     import caelab_prep.adapters.mesher_v3.kernel_bridge as _kb
     hiddenimports += collect_submodules("caelab_prep")
-    hiddenimports += ["apps.workbench_qt.prep_entry", "gmsh"]
+    hiddenimports += ["apps.workbench_qt.prep_entry", "gmsh", "runpy"]
     collection_modes["caelab_prep"] = "pyz+py"
     collection_modes["gmsh"] = "pyz+py"
     for _dist in ("gmsh", "caelab-prep"):

@@ -6,10 +6,30 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 
 from apps.workbench_qt.desktop_entry import configure_install_registry
+
+_WORKER_MODULES = frozenset({
+    "caelab_prep.adapters.gmsh_worker",
+    "caelab_prep.adapters.mesher_v3.quality_audit",
+})
+
+
+def _run_worker_module(module_name: str, module_args: list[str]) -> int:
+    previous = sys.argv[:]
+    try:
+        sys.argv = [module_name, *module_args]
+        runpy.run_module(module_name, run_name="__main__", alter_sys=False)
+        return 0
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = previous
 
 
 def _run_prep_diagnostics(argv: list[str]) -> int:
@@ -131,6 +151,12 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "--caelab-prep-diagnostics":
         return _run_prep_diagnostics(args[1:])
+    if args and args[0] == "-m":
+        if len(args) < 2 or args[1] not in _WORKER_MODULES:
+            mod = args[1] if len(args) >= 2 else "<missing>"
+            print(f"CAELabPrep: unsupported worker module: {mod}", file=sys.stderr)
+            return 2
+        return _run_worker_module(args[1], args[2:])
     if not args:
         args = ["gui"]
     from caelab_prep.cli import main as prep_main
