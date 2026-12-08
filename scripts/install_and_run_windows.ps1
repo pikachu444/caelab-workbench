@@ -19,6 +19,7 @@ $prepRoot = Join-Path (Split-Path -Parent $repoRoot) 'caelab-prep'
 $projectFile = Join-Path $repoRoot 'pyproject.toml'
 $prepProject = Join-Path $prepRoot 'pyproject.toml'
 $hasPrep = Test-Path -LiteralPath $prepProject -PathType Leaf
+$prepExtras = '[gui,cad]'
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 
 function Find-Uv {
@@ -74,8 +75,10 @@ function Test-Environment([string]$Uv) {
             $null = & $venvPython -m pip --version 2>$null
             if ($LASTEXITCODE -ne 0) { return $false }
         }
-        $imports = 'import PySide6, vtk, scipy, pyvisco, pypdf, pymoo, SALib, sklearn, caelab, apps.workbench_qt'
-        if ($hasPrep) { $imports += ', caelab_prep.ui.widgets' }
+        $imports = "import sys, PySide6, vtk, scipy, pyvisco, pypdf, pymoo, SALib, sklearn, caelab, apps.workbench_qt"
+        if ($hasPrep) {
+            $imports += "; import caelab_prep.ui.widgets, gmsh; sys.exit(0 if getattr(gmsh, '__version__', '') == '4.15.2' else 1)"
+        }
         $null = & $venvPython -c $imports 2>$null
         return ($LASTEXITCODE -eq 0)
     } catch {
@@ -91,7 +94,10 @@ function Get-TextHash([string]$Text) {
 
 function Get-EnvironmentStamp {
     $hashes = @((Get-FileHash -LiteralPath $projectFile -Algorithm SHA256).Hash)
-    if ($hasPrep) { $hashes += (Get-FileHash -LiteralPath $prepProject -Algorithm SHA256).Hash }
+    if ($hasPrep) {
+        $hashes += "caelab-prep$prepExtras"
+        $hashes += (Get-FileHash -LiteralPath $prepProject -Algorithm SHA256).Hash
+    }
     return (Get-TextHash ($hashes -join ':'))
 }
 
@@ -227,7 +233,7 @@ try {
                 else { Invoke-Checked $basePython @('-m', 'venv', $venv) '가상환경 생성 실패' }
             }
             $editable = @('-e', ".[gui,rag,mdo]")
-            if ($hasPrep) { $editable += @('-e', "$prepRoot[widgets]") }
+            if ($hasPrep) { $editable += @('-e', "$prepRoot$prepExtras") }
             Write-Host 'CAELab Workbench 실행 환경을 설치합니다.'
             if ($uv) {
                 $install = @('pip', 'install', '--python', $venvPython)
