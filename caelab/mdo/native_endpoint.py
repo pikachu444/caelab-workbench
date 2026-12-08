@@ -4,22 +4,23 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from caelab._file_io import io_path, resolve_path
 from caelab.native.input_snapshot import _includes
 
 
 def expected_static_endpoint(input_path):
-    root = Path(input_path).resolve()
+    root = resolve_path(Path(input_path))
     def lines(path,stack=()):
         if path in stack or len(stack) > 9:
             raise ValueError("Cyclic/deep native input closure")
-        for raw in path.read_bytes().splitlines(keepends=True):
+        for raw in io_path(path).read_bytes().splitlines(keepends=True):
             body = raw.decode("utf-8").strip().lstrip("\ufeff")
             if body.upper().startswith("*INCLUDE,"):
                 includes = list(_includes(raw,path))
                 if len(includes) != 1:
                     raise ValueError("Unresolved native INCLUDE at endpoint validation")
                 target = Path(includes[0][2])
-                yield from lines((root.parent/target).resolve() if not target.is_absolute() else target.resolve(),(*stack,path))
+                yield from lines(resolve_path(root.parent / target), (*stack,path))
             elif body and not body.replace(" ", "").replace("\t", "").startswith("**"):
                 yield body
     step = 0
@@ -70,7 +71,7 @@ def validate_native_endpoint(workdir,reader):
     folder = Path(workdir)
     expected = expected_static_endpoint(folder/"model.inp")
     rows = []
-    for line in (folder/"model.sta").read_text(encoding="utf-8",errors="strict").splitlines():
+    for line in io_path(folder/"model.sta").read_text(encoding="utf-8",errors="strict").splitlines():
         fields = line.split()
         if fields and fields[0].isdigit():
             if len(fields) != 7:

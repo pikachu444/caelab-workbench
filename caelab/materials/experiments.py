@@ -7,15 +7,14 @@ import hashlib
 import io
 from itertools import islice
 import math
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 
 import numpy as np
 from numpy.lib import format as npy_format
 
+from caelab._file_io import atomic_write_bytes as _atomic_write_bytes, io_path, resolve_path
 from caelab.artifact_refs import (
     ArtifactRefV1,
     ProducerIdentity,
@@ -102,28 +101,7 @@ def _sanitize_segment(name: str, fallback: str = "item") -> str:
 
 def storage_segment(identifier: str) -> str:
     """Keep a readable prefix and distinguish IDs on case-insensitive filesystems."""
-    return f"{_sanitize_segment(identifier)[:64]}-{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:20]}"
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return f"{_sanitize_segment(identifier)[:12]}-{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:20]}"
 
 
 def _write_json_artifact(
@@ -591,7 +569,7 @@ def _resolve_conditions_schema(
     ref = model_descriptor.conditions_schema_ref
     if ref is not None:
         validate_relative_artifact_path(ref.path, root=data_root)
-        target = data_root / ref.path
+        target = io_path(data_root / ref.path)
         if target.is_file():
             import json
 
@@ -671,13 +649,13 @@ def _jump_boundary_indices(sequence: Sequence[Mapping[str, Any]], source_rows: l
 
 
 def _read_and_parse_csv(source_path: Path) -> tuple[bytes, str, list[str], list[list[str]]]:
-    if not source_path.is_file():
+    if not io_path(source_path).is_file():
         raise MaterialStudyError(
             "INVALID_CSV",
             "import_csv_experiment",
             {"reason": "FILE_NOT_FOUND", "path": str(source_path)},
         )
-    raw_bytes = source_path.read_bytes()
+    raw_bytes = io_path(source_path).read_bytes()
     if not raw_bytes:
         raise MaterialStudyError("INVALID_CSV", "import_csv_experiment", {"reason": "EMPTY_FILE"})
     if b"\x00" in raw_bytes:
@@ -729,7 +707,7 @@ def preview_csv_rows(source: str | Path, *, max_rows: int = 100) -> tuple[list[s
     """Read a bounded preview. The row count is capped at max_rows + 1."""
     limit = max(0, int(max_rows))
     try:
-        with Path(source).open(encoding="utf-8-sig", newline="") as stream:
+        with io_path(source).open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream)
             headers = next(reader, [])
             rows = list(islice(reader, limit + 1))
@@ -798,7 +776,7 @@ def import_csv_experiment(
     if not isinstance(replicate_group, str) or "\x00" in replicate_group:
         raise MaterialStudyError("DATA_RECIPE_INCOMPATIBLE", "import_csv_experiment", {"reason": "INVALID_REPLICATE_GROUP"})
 
-    source_path = Path(source).resolve()
+    source_path = resolve_path(Path(source))
     raw_bytes, source_sha256, headers, all_rows = _read_and_parse_csv(source_path)
 
     # Coerce channel specs
@@ -871,13 +849,15 @@ def import_csv_experiment(
 
     # Persist immutable source bytes cleanly inside data_root
     safe_filename = _sanitize_segment(source_path.name, "experiment.csv")
+    if len(safe_filename) > 64:
+        safe_filename = f"{storage_segment(source_path.name)}.csv"
     source_rel = f"sources/{source_sha256[:16]}/{safe_filename}"
     validate_relative_artifact_path(source_rel, root=data_root)
-    source_target = data_root / source_rel
+    source_target = io_path(data_root / source_rel)
     if source_target.exists():
         existing_bytes = source_target.read_bytes()
         if hashlib.sha256(existing_bytes).hexdigest() != source_sha256:
-            source_rel = f"sources/{source_sha256[:16]}/{_sanitize_segment(experiment_id)}_{safe_filename}"
+            source_rel = f"sources/{source_sha256[:16]}/{storage_segment(experiment_id)}_{safe_filename}"
             validate_relative_artifact_path(source_rel, root=data_root)
             _atomic_write_bytes(data_root / source_rel, raw_bytes)
     else:
@@ -1069,7 +1049,7 @@ def import_csv_experiment(
             rel = f"{base_rel}.{suffix}.npy"
             validate_relative_artifact_path(rel, root=data_root)
             file_sha = write_safe_npy_v2(rel, arr, root=data_root)
-            size = (data_root / rel).stat().st_size
+            size = io_path(data_root / rel).stat().st_size
             ref = ArtifactRefV1(
                 id=f"exp:{exp_slug}:{ch_slug}:{suffix}",
                 role=role,
@@ -1196,7 +1176,7 @@ def import_csv_experiment(
 def _read_verified_array(ref: ArtifactRefV1, data_root: Path, *, stage: str) -> np.ndarray:
     try:
         validate_relative_artifact_path(ref.path, root=data_root)
-        target = data_root / ref.path
+        target = io_path(data_root / ref.path)
         if not target.is_file():
             raise ValueError("MISSING_ARRAY_ARTIFACT")
         raw = target.read_bytes()

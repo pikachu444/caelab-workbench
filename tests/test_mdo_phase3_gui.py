@@ -5,6 +5,8 @@ import time
 from types import SimpleNamespace
 import numpy as np
 import pytest
+
+from timeout_helpers import scaled_timeout
 from PySide6.QtCore import Qt,QEvent,QPersistentModelIndex,QModelRoleData,QModelRoleDataSpan
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtWidgets import QApplication,QMessageBox,QDialogButtonBox,QPushButton,QDialog,QFormLayout,QLabel
@@ -119,7 +121,7 @@ def test_convergence_counts_attempts_and_fixed_actual_hypervolume(win,qapp):
     trace=win.convergence_view; trace.set_study(win.tdp_model.records,win.study.objectives,win.tdp_model.units,'1')
     assert list(trace.ax.lines[0].get_ydata())==[1,1]
     trace.reference.setText('20,20'); trace.metric_selector.setCurrentText('Measured hypervolume')
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while time.monotonic()<deadline:
         qapp.processEvents()
         if trace.ax.get_ylabel()=='Measured hypervolume': break
@@ -241,7 +243,7 @@ def test_train_editor_and_revision_resource_sensitivity_integration(native_servi
         for row in range(dialog.responses.rowCount()): dialog.responses.item(row,3).setText('1e-5')
         return QDialog.DialogCode.Accepted
     monkeypatch.setattr(SurrogateTrainingDialog,'exec',configure_dialog)
-    win._train(); deadline=time.monotonic()+10
+    win._train(); deadline=time.monotonic()+scaled_timeout(10)
     while (win._busy or not win.progress_bar.isHidden()) and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     assert service.training_report['split_policy']['seed']==9 and service.training_report['qualification_limits']==[1e-5]*3
     win.viz_tabs.setCurrentIndex(3); win._update_visualizations()
@@ -249,7 +251,7 @@ def test_train_editor_and_revision_resource_sensitivity_integration(native_servi
     win.tornado_view.config=SensitivityConfig(method='sobol',base_samples=8,resamples=20,max_evaluations=1000)
     win.search.setText('Point 1'); win.tornado_view.method_selector.setCurrentIndex(1)
     next(button for button in win.tornado_view.findChildren(QPushButton) if button.text()=='Analyze').click()
-    deadline=time.monotonic()+10
+    deadline=time.monotonic()+scaled_timeout(10)
     while time.monotonic()<deadline:
         qapp.processEvents()
         if win.tornado_view.report and win.tornado_view.report['method']=='sobol': break
@@ -260,7 +262,7 @@ def test_train_editor_and_revision_resource_sensitivity_integration(native_servi
     assert 'visual filter is not applied' in win.tornado_view.note.text()
     win.tornado_view.experiment.setCurrentIndex(win.tornado_view.experiment.findData(report['experiment_id']))
     win.search.setText('Point 2'); win._update_visualizations()
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while win._sensitivity_running and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     assert win.tornado_view.report['experiment_id']==report['experiment_id']
     old_revision=service.revision
@@ -279,7 +281,7 @@ def test_train_editor_and_revision_resource_sensitivity_integration(native_servi
         values[0].setValue(2.5)
         return QDialog.DialogCode.Accepted
     monkeypatch.setattr(QDialog,'exec',accept_current_values)
-    win._clone_selected(); deadline=time.monotonic()+5
+    win._clone_selected(); deadline=time.monotonic()+scaled_timeout(5)
     while win._busy and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     assert win._display_revision==service.revision and service.study.records[-1].physical_values['width']==2.5
     assert service.study.records[-1].source_point_id==service.study.records[0].point_id
@@ -346,18 +348,18 @@ def test_sensitivity_writer_lifecycle_and_selector_generation(win,qapp,monkeypat
     win._on_configure(); editor=win._editor; editor.variables.item(0,5).setText('Preserved draft')
     def analyze():
         started.set()
-        assert finish.wait(5)
+        assert finish.wait(scaled_timeout(5))
         return dict(method='spearman',response_id='mass',unit='kg',variable_ids=[],estimates={},source_mode='ACTUAL',sample_count=0,revision='1',native_calls=0)
     win._sensitivity_job=1
     win._queue_sensitivity((win._generation,'Sensitivity 1',analyze))
-    assert started.wait(1) and not win.act_new.isEnabled() and not win.act_open.isEnabled()
+    assert started.wait(scaled_timeout(1)) and not win.act_new.isEnabled() and not win.act_open.isEnabled()
     old=win.service; win._on_new_study(); win._on_open_study('not-opened.json')
     assert win.service is old and not closed and win._editor is editor
     assert win.close() is False and not closed
     # Changing selectors invalidates the old result but keeps ownership until that task finishes.
     win.tornado_view.method_selector.setCurrentIndex(2)
     assert win._sensitivity_running and win.tornado_view.report is None
-    finish.set(); deadline=time.monotonic()+5
+    finish.set(); deadline=time.monotonic()+scaled_timeout(5)
     while win._sensitivity_running and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     assert not win._sensitivity_running and win.tornado_view.method_selector.currentData()=='morris'
     assert win.tornado_view.report is None and win.act_new.isEnabled() and win.act_open.isEnabled()
@@ -387,7 +389,7 @@ def test_async_open_study_restores_saved_view_after_editor_creation(win,qapp,mon
     win.service.input_path=Path('C:/old-study/model.inp'); win._input_context(); win.select_point(win.study.records[0].point_id)
     monkeypatch.setattr(win.workbench,'open_mdo_study',lambda *args,**kwargs:candidate)
     win._on_open_study('new-study.json')
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while win._busy and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     for _ in range(5): qapp.processEvents(); time.sleep(.01)
     assert win.service is candidate and not win._busy
@@ -409,7 +411,7 @@ def test_async_open_without_saved_view_keeps_layout_and_shows_input_guidance(win
         monkeypatch.setattr(win.workbench,'open_mdo_study',lambda *args,**kwargs:candidate)
         win._on_open_study('no-saved-layout.json')
     else: win._background(operation,lambda:candidate)
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while win._busy and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     qapp.processEvents()
     assert win.service is candidate and not win.setup_dock.isHidden()
@@ -434,7 +436,7 @@ def test_async_open_failure_retains_service_draft_layout_and_selection(win,qapp,
         monkeypatch.setattr(win.workbench,'open_mdo_study',lambda *args,**kwargs:candidate)
         monkeypatch.setattr(original,'close',lambda:False)
     win._on_open_study('invalid-or-busy.json')
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while win._busy and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     for _ in range(3): qapp.processEvents()
     assert win.service is original and win._editor is editor
@@ -492,14 +494,14 @@ def test_queued_ten_hz_results_keep_flush_cadence_and_stop_after_final_flush(win
                 stale=deepcopy(service.study.records[0]); setattr(stale,field,value); stale.observations['mass']=999.
                 callbacks['on_item'](stale.point_id,stale,None)
             source_finished.set(); callbacks['on_finished']('cadence','COMPLETED',12,0)
-            if not terminal.wait(3): raise RuntimeError('Queued batch completion was not delivered')
+            if not terminal.wait(scaled_timeout(3)): raise RuntimeError('Queued batch completion was not delivered')
             late=deepcopy(service.study.records[0]); late.observations['mass']=999.
             callbacks['on_item'](late.point_id,late,None)
         except Exception as error: errors.append(str(error))
         finally: worker_done.set()
     worker=Thread(target=source,daemon=True); worker.start()
     try:
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+scaled_timeout(5)
         while (not worker_done.is_set() or not terminal.is_set()) and time.monotonic()<deadline:
             qapp.processEvents(); time.sleep(.002)
         for _ in range(3): qapp.processEvents(); time.sleep(.01)
@@ -516,7 +518,7 @@ def test_queued_ten_hz_results_keep_flush_cadence_and_stop_after_final_flush(win
         assert {record.point_id:record.observations['mass'] for record in win.tdp_model.records}==expected
         assert not service.calls
     finally:
-        stop.set(); terminal.set(); worker.join(1); service.active_batch_id=None; win._delta_timer.stop()
+        stop.set(); terminal.set(); worker.join(scaled_timeout(1)); service.active_batch_id=None; win._delta_timer.stop()
 
 
 @pytest.mark.parametrize('ratio',(1.,1.5,2.))
@@ -648,7 +650,7 @@ def test_doe_generation_dialog_method_specific_inputs_projected_count_and_cancel
 
     monkeypatch.setattr(DOEGenerationDialog,'exec',accept_full_factorial)
     window._on_generate_doe()
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+scaled_timeout(5)
     while window._busy and time.monotonic()<deadline:
         qapp.processEvents(); time.sleep(.01)
     assert len(service.study.records)==before_count+6
@@ -669,7 +671,7 @@ def test_sensitivity_skips_active_batch_and_coalesces_identical_spearman_refresh
     monkeypatch.setattr(service,'analyze_sensitivity',tracked_analyze)
 
     def wait_sensitivity():
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+scaled_timeout(5)
         while (window._sensitivity_running or window._viz_timer.isActive()) and time.monotonic()<deadline:
             qapp.processEvents(); time.sleep(.01)
         for _ in range(3):
@@ -777,7 +779,7 @@ def test_sensitivity_cache_revalidates_native_evidence(native_service, qapp, mon
 
     def refresh():
         window._update_visualizations()
-        deadline = time.monotonic()+5
+        deadline = time.monotonic()+scaled_timeout(5)
         while window._sensitivity_running or window._viz_timer.isActive():
             assert time.monotonic()<deadline
             qapp.processEvents()

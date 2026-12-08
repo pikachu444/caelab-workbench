@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12"]
+        python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -65,6 +65,61 @@ jobs:
         run: python scripts/check_doc_sync.py --mode ci
       - name: Run full product regression
         run: python -m pytest -q -ra
+
+  product-windows:
+    name: Windows product and Qt offscreen / Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      CAELAB_TEST_TIMEOUT_SCALE: "2.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install product and test dependencies
+        run: python -m pip install -e ".[dev,gui,rag,mdo]" pytest-xdist
+      - name: Require GUI and numerical imports
+        run: |
+          python -c "import scipy, sklearn, pymoo, SALib, vtk; from PySide6.QtWidgets import QApplication, QLabel; app = QApplication([]); assert app.platformName() == 'offscreen'; label = QLabel(); label.setText('offscreen'); app.processEvents()"
+      - name: Run full product regression
+        run: python -m pytest -q -ra -n 4 --dist loadfile -o faulthandler_timeout=120
+
+  windows-deep-paths:
+    name: Windows 118-character study paths / Python 3.13
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      CAELAB_TEST_TIMEOUT_SCALE: "2.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install product and test dependencies
+        run: python -m pip install -e ".[dev,gui,rag,mdo]"
+      - name: Run WB-02 regression at a 118-character basetemp
+        shell: pwsh
+        run: |
+          $base = (Join-Path $env:RUNNER_TEMP 'caelab_wb02_').PadRight(118, 'x')
+          if ($base.Length -ne 118) { throw "Expected 118 characters, got $($base.Length)" }
+          Write-Host "pytest basetemp ($($base.Length) characters) $base"
+          $options = @('-q', '-ra', '-p', 'no:cacheprovider', '--basetemp', $base, '-o', 'faulthandler_timeout=120')
+          python -m pytest @options tests/test_wb02_windows_long_paths.py tests/test_material_service.py tests/test_material_prony_trs.py tests/test_material_study_gui.py tests/test_mdo_phase3_service.py tests/test_mdo_phase3_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest @options tests/test_multipart_assembly_usecases.py -k test_uc3_elastomer_gasket_prony_wlf_material_study
 
   calculix:
     name: Actual CalculiX / Python 3.12

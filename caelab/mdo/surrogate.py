@@ -413,10 +413,10 @@ def predict(model, points, *, variance_kind="latent", observation_noise_variance
 def save_surrogate(model, directory):
     """Safe arrays plus strict JSON; supported models reload by deterministic refit."""
     from dataclasses import asdict
-    from pathlib import Path
+    from caelab._file_io import io_path
     import hashlib
     import json
-    destination = Path(directory)
+    destination = io_path(directory, recursive=True)
     destination.mkdir(parents=True, exist_ok=True)
     dataset = model.dataset
     probe = predict(model, dataset.x)
@@ -433,10 +433,10 @@ def save_surrogate(model, directory):
 
 
 def load_surrogate(directory):
-    from pathlib import Path
+    from caelab._file_io import io_path
     import hashlib
     import json
-    source = Path(directory)
+    source = io_path(directory, recursive=True)
     metadata = json.loads((source / "model.json").read_text(encoding="utf-8"),
                           parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite JSON")))
     if metadata.get("schema_version") != 1 or metadata.get("record_type") != "SurrogateArtifact":

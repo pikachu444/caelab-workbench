@@ -6,6 +6,8 @@ import sys
 import time
 from pathlib import Path
 import pytest
+
+from timeout_helpers import scaled_timeout
 from PySide6.QtWidgets import QApplication,QMessageBox
 from apps.workbench_qt.mdo_studio.window import MDOStudioWindow,extract_calculix_responses
 from apps.workbench_qt.mdo_studio.study_config import StudyConfigDialog
@@ -34,7 +36,7 @@ def messages(monkeypatch,qapp):
     qapp.processEvents()
 
 def wait_idle(win,qapp):
-    deadline=time.monotonic()+15
+    deadline=time.monotonic()+scaled_timeout(15)
     while (win._busy or win._active_batch_id or not win.progress_bar.isHidden()) and time.monotonic()<deadline:
         qapp.processEvents(); time.sleep(.01)
     qapp.processEvents()
@@ -89,7 +91,7 @@ def test_async_managed_dispatch_and_actual_responses(window,qapp,mock_solver_pro
 
 def test_cancel_active_campaign_only(window,qapp,mock_solver_probe):
     mock_solver_probe[0]="import time; print('MOCK slow subprocess',flush=True); time.sleep(30)"
-    window._run_all_points(); deadline=time.monotonic()+5
+    window._run_all_points(); deadline=time.monotonic()+scaled_timeout(5)
     while (not window._active_batch_id or window._busy) and time.monotonic()<deadline: qapp.processEvents(); time.sleep(.01)
     assert window.act_cancel.isEnabled()
     original=window.study; window._on_new_study(); assert window.study is original

@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 from caelab.artifact_refs import DatasetManifestV1, ResultRefV1, canonical_json_bytes, read_safe_npy_v2, write_safe_npy_v2
 from caelab.jobs import JobManager
 from caelab.native import converters
@@ -304,7 +306,7 @@ def _fixture_animation(tmp_path, program=None, *, name="caseA001", options=None)
 
 
 def _wait(manager, store, receipt, states=TERMINAL_OPERATIONS):
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + scaled_timeout(15)
     while time.monotonic() < deadline:
         current = operation_snapshot(manager, store, ROOT_ID, receipt["id"])
         if current["state"] in states:
@@ -317,7 +319,7 @@ def _wait(manager, store, receipt, states=TERMINAL_OPERATIONS):
 def manager():
     manager = JobManager()
     yield manager
-    assert manager.close(timeout=15)
+    assert manager.close(timeout=scaled_timeout(15))
 
 
 def test_job_conversion_and_saveas_keep_the_same_result_ref(tmp_path, monkeypatch, manager):
@@ -412,7 +414,7 @@ def test_vtu_registered_extraction_needs_no_converter(tmp_path, manager):
 ])
 def test_job_failure_does_not_publish_dataset(tmp_path, manager, program, timeout, state, error):
     store, _, plan = _fixture_animation(tmp_path, program)
-    receipt = _wait(manager, store, submit_conversion(manager, store, plan, timeout=timeout))
+    receipt = _wait(manager, store, submit_conversion(manager, store, plan, timeout=timeout if error == "TIMEOUT" else scaled_timeout(timeout)))
     assert receipt["state"] == state and receipt["error"]["code"] == error
     assert not (operation_dir(store, ROOT_ID, receipt["id"]) / "dataset.json").exists()
 
@@ -429,7 +431,7 @@ def test_cancel_prevents_publication_and_active_duplicate_reuses_id(tmp_path, ma
 
         def blocked(*args, **kwargs):
             entered.set()
-            assert release.wait(10)
+            assert release.wait(scaled_timeout(10))
             return original(*args, **kwargs)
 
         monkeypatch.setattr(converters, "validate_oc_outputs", blocked)
@@ -437,7 +439,7 @@ def test_cancel_prevents_publication_and_active_duplicate_reuses_id(tmp_path, ma
     try:
         _wait(manager, store, queued, {stage})
         if stage == "validating":
-            assert entered.wait(5)
+            assert entered.wait(scaled_timeout(5))
         assert submit_conversion(manager, store, plan)["id"] == queued["id"]
         with pytest.raises(ValueError):
             store.copy_to(tmp_path / "busy save")
@@ -836,7 +838,7 @@ def test_final_log_size_and_owned_descendant_exit(tmp_path, monkeypatch, manager
     program = "import sys\nsys.stderr.write('x' * 1000)"
     store, _, plan = _fixture_animation(tmp_path / "log", program, options={"max_log_bytes": 100})
     with monkeypatch.context() as patch:
-        patch.setattr(jobs, "_native_exited", lambda process: process.wait(timeout=5) is not None)
+        patch.setattr(jobs, "_native_exited", lambda process: process.wait(timeout=scaled_timeout(5)) is not None)
         receipt = _wait(manager, store, submit_conversion(manager, store, plan))
     assert receipt["returncode"] == 0 and receipt["error"]["code"] == "LOG_LIMIT_EXCEEDED"
     assert receipt["dataset_ref"] is None
@@ -1621,19 +1623,19 @@ def test_same_manager_publication_lock_respects_submission_deadline(tmp_path, ma
     def hold_lock():
         with manager._native_lock:
             entered.set()
-            release.wait(1)
+            release.wait(scaled_timeout(1))
 
     holder = threading.Thread(target=hold_lock)
     holder.start()
     try:
-        assert entered.wait(2)
+        assert entered.wait(scaled_timeout(2))
         start = time.monotonic()
         with pytest.raises(ResultError, match="TIMEOUT.*publication lock"):
             submit_conversion(manager, store, plan, timeout=.025)
         assert time.monotonic() - start < .18
     finally:
         release.set()
-        holder.join(2)
+        holder.join(scaled_timeout(2))
     with store.lease():
         pass
 
@@ -1710,7 +1712,7 @@ def test_concurrent_submission_cannot_return_uncommitted_receipt(tmp_path, manag
             return
         delayed_folders.append(folder)
         entered.set()
-        assert release.wait(5)
+        assert release.wait(scaled_timeout(5))
 
     if delay_at == "lock":
         make_lock = jobs.FileLock
@@ -1740,16 +1742,16 @@ def test_concurrent_submission_cannot_return_uncommitted_receipt(tmp_path, manag
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(submit_conversion, manager, store, plan, timeout=.15)
         try:
-            assert entered.wait(2)
-            second = pool.submit(submit_conversion, other, store, plan, timeout=3)
+            assert entered.wait(scaled_timeout(2))
+            second = pool.submit(submit_conversion, other, store, plan, timeout=scaled_timeout(3))
             with pytest.raises(FutureTimeout):
                 second.result(timeout=.2)
             assert not (delayed_folders[0] / "operation.json").exists()
         finally:
             release.set()
         with pytest.raises(ResultError, match="TIMEOUT"):
-            first.result(timeout=2)
-        queued = second.result(timeout=2)
+            first.result(timeout=scaled_timeout(2))
+        queued = second.result(timeout=scaled_timeout(2))
     assert queued["id"] != delayed_folders[0].name
     assert not delayed_folders[0].exists()
     assert _wait(other, store, queued)["state"] == "completed"
@@ -1800,20 +1802,20 @@ def test_cross_manager_duplicate_waits_for_the_queued_receipt(tmp_path, monkeypa
     def delayed(path, data):
         if path.name == "operation.json.part" and data["state"] == "queued":
             entered.set()
-            assert release.wait(10)
+            assert release.wait(scaled_timeout(10))
         writer(path, data)
 
     monkeypatch.setattr(jobs, "atomic_json", delayed)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(submit_conversion, manager, store, plan)
-        assert entered.wait(5)
-        duplicate = pool.submit(submit_conversion, other, RunStore(store.root), plan, timeout=5)
+        assert entered.wait(scaled_timeout(5))
+        duplicate = pool.submit(submit_conversion, other, RunStore(store.root), plan, timeout=scaled_timeout(5))
         try:
             time.sleep(2.8)
             assert not duplicate.done()
         finally:
             release.set()
-        assert duplicate.result(timeout=5)["id"] == first.result(timeout=5)["id"]
+        assert duplicate.result(timeout=scaled_timeout(5))["id"] == first.result(timeout=scaled_timeout(5))["id"]
     assert manager.cancel_operation(first.result()["id"])
     assert other.close()
 
@@ -1830,7 +1832,7 @@ def test_cross_manager_duplicate_scan_cannot_return_receipt_after_deadline(tmp_p
 
     def slow_receipt(*args):
         entered.set()
-        release.wait(2)
+        release.wait(scaled_timeout(2))
         return reader(*args)
 
     with monkeypatch.context() as patch:

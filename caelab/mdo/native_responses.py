@@ -5,6 +5,8 @@ import math
 import re
 from pathlib import Path
 
+from caelab._file_io import io_path
+
 from .variables import parse_unit
 
 
@@ -46,7 +48,8 @@ def validate_selector(selector, unit):
 
 def extract_native_responses(workdir: Path, selectors):
     from caelab.native.results import _Reader
-    with (Path(workdir) / "model.frd").open(encoding="utf-8", errors="strict") as stream:
+    workdir = Path(workdir)
+    with io_path(workdir / "model.frd").open(encoding="utf-8", errors="strict") as stream:
         reader = _Reader(stream, lambda: None)
         reader.read()
     if not reader.frames or not reader.ended:
@@ -64,7 +67,7 @@ def extract_native_responses(workdir: Path, selectors):
         except IndexError:
             raise ValueError(f"{name}: requested FRD frame is missing") from None
         if s["source"] == "DAT":
-            text = (Path(workdir) / "model.dat").read_text(encoding="utf-8", errors="strict")
+            text = io_path(workdir / "model.dat").read_text(encoding="utf-8", errors="strict")
             pattern = r"total mass for set\s+(\S+)\s+and time\s+([+\-\d.eEdD]+)\s*\n\s*([+\-\d.eEdD]+)"
             values = [float(value.replace("D", "E").replace("d", "e"))
                       for group, stamp, value in re.findall(pattern, text, re.I)

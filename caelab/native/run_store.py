@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
@@ -15,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from filelock import FileLock, Timeout
+
+from caelab._file_io import atomic_write_bytes, io_path, resolve_path
 
 ACTIVE_STATES = {"queued", "preparing", "running"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted"}
@@ -43,28 +44,8 @@ def _retry_receipt_read(read):
 
 
 def atomic_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        deadline = time.monotonic() + .5
-        while True:
-            try:
-                os.replace(temporary, path)
-                break
-            except PermissionError:
-                # Windows readers/virus scanners may briefly hold a delete-denying
-                # handle. Keep the old receipt intact and bound the retry.
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.01)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    atomic_write_bytes(path, payload.replace("\n", os.linesep).encode("utf-8"), replace_timeout=.5)
 
 
 @dataclass
@@ -97,17 +78,18 @@ class NativeRun:
 
 class RunStore:
     def __init__(self, root: str | Path, *, expected: bool = False):
-        self.root = Path(root).resolve()
+        self.root = resolve_path(Path(root))
         self.expected = expected
         self.live_stale = None
         self._cache = {}
         self._known_selections = set()
 
     def lease(self):
-        if self.expected and not self.root.is_dir():
+        root = io_path(self.root)
+        if self.expected and not root.is_dir():
             raise ValueError(f"기대 실행 저장소가 없습니다: {self.root}")
-        self.root.mkdir(parents=True, exist_ok=True)
-        lease = FileLock(self.root / "controller.lock", timeout=0, thread_local=False)
+        root.mkdir(parents=True, exist_ok=True)
+        lease = FileLock(io_path(self.root / "controller.lock"), timeout=0, thread_local=False)
         try:
             lease.acquire()
         except Timeout as exc:
@@ -120,16 +102,18 @@ class RunStore:
         atomic_json(run.workdir / "job.json", data)
 
     def read(self, path: Path) -> NativeRun:
+        target = io_path(path)
+
         def read_opened():
             cached = self._cache.get(path)
             if cached is not None:
-                stat = path.stat()  # a failed lookup must never reuse the old receipt
+                stat = target.stat()  # a failed lookup must never reuse the old receipt
                 key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
                 if cached[0] == key:
                     return copy.deepcopy(cached[1])
             # Metadata and JSON belong to the same opened file even if another
             # process replaces its pathname. Never fall back to cache on ENOENT.
-            with path.open(encoding="utf-8") as stream:
+            with target.open(encoding="utf-8") as stream:
                 stat = os.fstat(stream.fileno())
                 # Windows path stat and handle fstat may disagree on ctime.
                 key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
@@ -154,20 +138,23 @@ class RunStore:
         return self._records(node_id)
 
     def _records(self, node_id=None) -> list[NativeRun]:
-        folders = self.root.iterdir() if self.root.is_dir() else ()
+        root = io_path(self.root)
+        folders = root.iterdir() if root.is_dir() else ()
         runs = []
         for folder in folders:
             valid_id = len(folder.name) == 32 and all(c in '0123456789abcdef' for c in folder.name)
-            if folder.is_dir() and (valid_id or (folder / 'job.json').is_file()):
-                runs.append(self.read(folder / 'job.json'))
+            if io_path(folder).is_dir() and (valid_id or io_path(folder / 'job.json').is_file()):
+                runs.append(self.read(self.root / folder.name / 'job.json'))
         return sorted((run for run in runs if node_id is None or run.node_id == node_id), key=lambda run: run.created_at)
 
     def integrity_issues(self) -> list[str]:
         """Cheap availability checks; missing history is not a new empty project."""
-        if not self.root.is_dir():
+        if not io_path(self.root).is_dir():
             return [f"기대 실행 저장소가 없습니다: {self.root}"] if self.expected else []
         issues = []
-        selections = set((self.root / 'selected').glob('*.json')) | self._known_selections
+        selected = self.root / 'selected'
+        selections = {selected / path.name for path in io_path(selected, recursive=True).glob('*.json')}
+        selections.update(self._known_selections)
         self._known_selections.update(selections)
         for selection in sorted(selections):
             try:
@@ -231,10 +218,10 @@ class RunStore:
             for relative in expected:
                 try:
                     path = Path(relative)
-                    target = (run.workdir / path).resolve()
-                    if path.is_absolute() or '..' in path.parts or not target.is_relative_to(run.workdir.resolve()):
+                    target = resolve_path(run.workdir / path)
+                    if path.is_absolute() or '..' in path.parts or not target.is_relative_to(resolve_path(run.workdir)):
                         issues.append(f"실행 파일 참조가 소유 폴더 밖입니다: {run.id}: {relative}")
-                    elif not target.is_file():
+                    elif not io_path(target).is_file():
                         issues.append(f"기록된 실행 파일이 없습니다: {target}")
                 except (OSError, ValueError, RuntimeError) as error:
                     issues.append(f'{run.id}: 실행 파일 경로를 읽지 못했습니다 ({relative}): {error}')
@@ -252,7 +239,7 @@ class RunStore:
 
     def _read_selection(self, path):
         def read_opened():
-            with path.open(encoding="utf-8") as stream:
+            with io_path(path).open(encoding="utf-8") as stream:
                 self._known_selections.add(path)
                 data = json.load(stream)
             if not isinstance(data, dict):

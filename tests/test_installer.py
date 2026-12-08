@@ -66,7 +66,13 @@ def test_manifest_windows_entries_marked_unverified():
         assert win.get("status") == "unverified-windows", prog["id"]
 
 
-def test_manual_entry_skips_with_reason(tmp_path):
+@pytest.fixture
+def linux_installer_host(monkeypatch):
+    """Exercise Linux package logic with local fixtures on either test host."""
+    monkeypatch.setattr("caelab.solvers.installer.engine.host_platform", lambda: "linux")
+
+
+def test_manual_entry_skips_with_reason(tmp_path, linux_installer_host):
     installer = Installer(tmp_path)
     results = installer.install(only=["codeaster"])
     assert len(results) == 1
@@ -77,7 +83,7 @@ def test_manual_entry_skips_with_reason(tmp_path):
     assert "CAELAB_CODEASTER" not in registry["env"]
 
 
-def test_manual_entry_registers_placed_file(tmp_path):
+def test_manual_entry_registers_placed_file(tmp_path, linux_installer_host):
     entry_file = tmp_path / "codeaster" / "salome_meca-lgpl-2025.1.0-1-20251026-scibian-12.sif"
     entry_file.parent.mkdir(parents=True)
     manifest = load_manifest()
@@ -111,7 +117,7 @@ def _tiny_manifest(archive: Path, size: int) -> dict:
     }
 
 
-def test_archive_install_and_idempotency(tmp_path):
+def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
     tarball = tmp_path / "tiny.tar.gz"
     with tarfile.open(tarball, "w:gz") as tf:
         data = b"#!/bin/sh\necho tiny 1.0\n"

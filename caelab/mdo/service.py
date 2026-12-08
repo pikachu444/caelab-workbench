@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
+from caelab._file_io import compact_hex, io_path, resolve_path
 from caelab.jobs import BatchItem
 from caelab.native.input_snapshot import snapshot_input, _includes
 from caelab.native.run_store import RunStore, atomic_json
@@ -354,13 +355,13 @@ class MDOStudyService:
 
     def _acquire(self):
         if self._lease is None:
-            self._root.mkdir(parents=True, exist_ok=True)
-            self._lease = FileLock(self._root / "study.lock", timeout=0, thread_local=False)
+            io_path(self._root).mkdir(parents=True, exist_ok=True)
+            self._lease = FileLock(io_path(self._root / "study.lock"), timeout=0, thread_local=False)
             self._lease.acquire()
 
     def _changed_sources(self):
         return [p for p, h in self._current_hashes.items()
-                if not Path(p).is_file() or transaction.digest(Path(p).read_bytes()) != h]
+                if not (source := io_path(p)).is_file() or transaction.digest(source.read_bytes()) != h]
 
     def _require_sources(self):
         if not self._current_hashes or self._changed_sources():
@@ -370,7 +371,7 @@ class MDOStudyService:
         self._writable()
         if self.input_path is not None:
             raise ValueError("Create a new study before opening a different native input")
-        path = Path(path).expanduser().resolve()
+        path = resolve_path(Path(path).expanduser())
         if path.suffix.lower() != ".inp":
             raise ValueError("A native CalculiX .inp input is required")
         self.input_path = path
@@ -378,14 +379,15 @@ class MDOStudyService:
             if self.project.run_store is None:
                 raise ValueError("Save the native project before creating its study")
             self._run_root = Path(self.project.run_store).resolve()
-            self._root = self._run_root / "mdo" / self.study_id
+            self._root = self._run_root / "mdo" / compact_hex(self.study_id)
         else:
-            self._root = path.parent / ".caelab_mdo" / self.study_id
+            self._root = path.parent / ".caelab_mdo" / compact_hex(self.study_id)
             self._run_root = self._root / "runs"
         try:
             self._acquire()
-            manifest = snapshot_input(path, self._root / "template-source")
-            self._originals = {f["source_path"]: (self._root / "template-source" / f["source_copy"]).read_bytes()
+            snapshot_dir = self._root / "template"
+            manifest = snapshot_input(path, io_path(snapshot_dir, recursive=True))
+            self._originals = {f["source_path"]: io_path(snapshot_dir / f["source_copy"]).read_bytes()
                                for f in manifest["files"]}
             self._templates = dict(self._originals)
             self._current_hashes = {p: transaction.digest(b) for p, b in self._originals.items()}
@@ -628,8 +630,8 @@ class MDOStudyService:
     def _execution_files(self, values, folder):
         for relative,data in self._execution_contents(values).items():
             target = folder / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            io_path(target.parent).mkdir(parents=True, exist_ok=True)
+            io_path(target).write_bytes(data)
         return folder / "model.inp"
 
     def submit(self, point_ids=None, *, fresh=False, on_progress=None, on_item=None, on_finished=None):
@@ -658,7 +660,7 @@ class MDOStudyService:
         revision = self.revision
         items = []
         for row in rows:
-            folder = self._root / "inputs" / batch_id / row.point_id
+            folder = self._root / "inputs" / compact_hex(batch_id) / row.point_id
             input_path = self._execution_files(row.physical_values, folder)
             from .native_endpoint import expected_static_endpoint
             expected_static_endpoint(input_path)
@@ -670,7 +672,7 @@ class MDOStudyService:
         self._dispatch_locks = ExitStack()
         try:
             for path in sorted(self._current_hashes):
-                self._dispatch_locks.enter_context(FileLock(path+".caelab-apply.lock",timeout=0,thread_local=False))
+                self._dispatch_locks.enter_context(FileLock(io_path(path+".caelab-apply.lock"), timeout=0,thread_local=False))
             self._require_sources()
         except BaseException:
             self._dispatch_locks.close(); self._dispatch_locks = None
@@ -770,10 +772,10 @@ class MDOStudyService:
                 expected[item[path_key]] = item[hash_key]
         for key in ("outputs", "artifacts"):
             expected.update(run.snapshot.get(key, {}))
-        if Path(run.log_path).is_file():
-            expected["job.log"] = transaction.digest(Path(run.log_path).read_bytes())
-        if (run.workdir/"model.sta").is_file():
-            expected["model.sta"] = transaction.digest((run.workdir/"model.sta").read_bytes())
+        if (log := io_path(run.log_path)).is_file():
+            expected["job.log"] = transaction.digest(log.read_bytes())
+        if (listing := io_path(run.workdir/"model.sta")).is_file():
+            expected["model.sta"] = transaction.digest(listing.read_bytes())
         return expected
 
     def point_evidence(self, point_id):
@@ -798,7 +800,7 @@ class MDOStudyService:
         evidence = self._point_sources[point_id]
         if evidence["values"] != row.physical_values or evidence["responses"] != row.observations:
             raise ValueError("Point differs from its native receipt")
-        workdir = Path(evidence["workdir"]).resolve()
+        workdir = resolve_path(Path(evidence["workdir"]))
         run = RunStore(workdir.parent).read(workdir / "job.json")
         if run.id != row.run_id or run.state != "completed" or run.returncode != 0:
             raise ValueError("Native attempt receipt is not completed")
@@ -806,8 +808,8 @@ class MDOStudyService:
         if not expected or any(evidence["files"].get(p) != h for p,h in expected.items()):
             raise ValueError("Native receipt changed since response extraction")
         for relative,h in evidence["files"].items():
-            path = (workdir / relative).resolve()
-            if not path.is_relative_to(workdir) or not path.is_file() or transaction.digest(path.read_bytes()) != h:
+            path = resolve_path(workdir / relative)
+            if not path.is_relative_to(workdir) or not io_path(path).is_file() or transaction.digest(io_path(path).read_bytes()) != h:
                 raise ValueError("Native input/output/log artifact is missing or damaged")
         if applicable:
             execution = self._execution_contents(row.physical_values)
@@ -820,7 +822,7 @@ class MDOStudyService:
                     relative = Path(entry["source_path"]).relative_to(source_root).as_posix()
                 except ValueError:
                     raise ValueError("Native attempt source escapes its prepared point directory") from None
-                if relative not in execution or (workdir/entry["source_copy"]).read_bytes() != execution[relative]:
+                if relative not in execution or io_path(workdir/entry["source_copy"]).read_bytes() != execution[relative]:
                     raise ValueError("Native attempt parameters differ from the selected study point")
         definition = self._revisions[row.revision]
         selectors = definition["response_selectors"]
@@ -884,7 +886,7 @@ class MDOStudyService:
         target_locks = ExitStack()
         try:
             for path in sorted(expected):
-                target_locks.enter_context(FileLock(path+".caelab-apply.lock",timeout=0))
+                target_locks.enter_context(FileLock(io_path(path+".caelab-apply.lock"), timeout=0))
             store_lease = RunStore(self._run_root).lease()
         except BaseException:
             target_locks.close()
@@ -898,7 +900,7 @@ class MDOStudyService:
         try:
             metadata = dict(metadata,previous_current_rerun_id=old_rerun)
             receipt = transaction.replace_closure(self._root, replacements, expected, metadata,target_locks_owned=True)
-            self._current_hashes = {p: transaction.digest(Path(p).read_bytes()) for p in expected}
+            self._current_hashes = {p: transaction.digest(io_path(p).read_bytes()) for p in expected}
             self.current_point_id = metadata.get("point_id")
             self.current_rerun_id = None
             self._apply_receipts.append(receipt)
@@ -957,7 +959,7 @@ class MDOStudyService:
         if not self._undo_stack:
             raise ValueError("No current-design transaction to undo")
         previous = next(r for r in self._apply_receipts if r["id"] == self._undo_stack[-1])
-        replacements = {f["path"]:Path(f["backup"]).read_bytes() for f in previous["files"]}
+        replacements = {f["path"]:io_path(f["backup"]).read_bytes() for f in previous["files"]}
         if any(transaction.digest(replacements[f["path"]]) != f["before_sha256"] for f in previous["files"]):
             raise ValueError("Undo backup is damaged")
         self._begin_operation("apply")
@@ -974,14 +976,14 @@ class MDOStudyService:
         if self._root is None:
             raise ValueError("Open a native input before recovering an apply")
         with self._operation("recovery"), ExitStack() as locks:
-            if (self._root / "apply-pending.json").exists():
+            if io_path(self._root / "apply-pending.json").exists():
                 for path in sorted(self._current_hashes):
-                    locks.enter_context(FileLock(path+".caelab-apply.lock",timeout=0))
+                    locks.enter_context(FileLock(io_path(path+".caelab-apply.lock"), timeout=0))
                 store_lease = RunStore(self._run_root).lease()
                 locks.callback(store_lease.release)
             result = transaction.recover(self._root,finalize=False)
             if result:
-                self._current_hashes = {p:transaction.digest(Path(p).read_bytes()) for p in self._current_hashes}
+                self._current_hashes = {p:transaction.digest(io_path(p).read_bytes()) for p in self._current_hashes}
                 self.current_point_id = result.get("previous_point_id")
                 self.current_rerun_id = result.get("previous_current_rerun_id")
                 self._apply_receipts.append(result)
@@ -1039,7 +1041,8 @@ class MDOStudyService:
                                        continuous_only=all(isinstance(v,ContinuousVariable) for v in self.study.space.independent_variables))
             split = grouped_holdout(dataset,fraction=holdout_fraction,seed=seed,chronological=chronological)
             model = fit_surrogate(dataset,config,split,model_id=uuid.uuid4().hex)
-            save_surrogate(model,self._root / "models" / model.id)
+            model_dir = self._root / "models" / compact_hex(model.id)
+            save_surrogate(model,model_dir)
             report = dict(model_id=model.id,revision=self.revision,
                           split_policy=dict(method=split.method,fraction=holdout_fraction,seed=seed,chronological=chronological),
                           ordering="native attempt completion time" if chronological else "study record order",
@@ -1050,7 +1053,7 @@ class MDOStudyService:
                           response_ids=list(dataset.response_ids),units=list(dataset.units),
                           qualification_limits=list(model.config.qualification_rmse),metrics=[asdict(m) for m in model.metrics],
                           qualified=model.qualified,warnings=list(model.warnings))
-            atomic_json(self._root/"models"/model.id/"validation.json",report)
+            atomic_json(model_dir/"validation.json",report)
             self.surrogate = model
             self.training_report = report
             self._persist()
@@ -1161,13 +1164,13 @@ class MDOStudyService:
                                   values=design.values.tolist(),row_ids=list(design.row_ids),sampler_version=design.sampler_version,
                                   analyzer_seed=design.analyzer_seed,distribution=design.distribution,model_id=model.id)
             if not self.read_only:
-                folder = self._root/"sensitivity"/experiment_id
+                folder = self._root/"sens"/compact_hex(experiment_id)
                 atomic_json(folder/"experiment.json",experiment)
                 atomic_json(folder/"report.json",report)
                 self.sensitivity_reports.append(dict(id=experiment_id,method=method,response_id=response_id,revision=self.revision,
                                                      source_mode=report["source_mode"],model_id=report["model_id"],
-                                                     report_sha256=transaction.digest((folder/"report.json").read_bytes()),
-                                                     experiment_sha256=transaction.digest((folder/"experiment.json").read_bytes())))
+                                                     report_sha256=transaction.digest(io_path(folder/"report.json").read_bytes()),
+                                                     experiment_sha256=transaction.digest(io_path(folder/"experiment.json").read_bytes())))
                 self._persist()
             self.last_sensitivity_report = copy.deepcopy(report)
             return copy.deepcopy(report)
@@ -1179,11 +1182,13 @@ class MDOStudyService:
         entry = next((item for item in self.sensitivity_reports if item["id"] == experiment_id),None)
         if entry is None or not re.fullmatch("[0-9a-f]{32}",experiment_id):
             raise ValueError("Unknown saved sensitivity experiment")
-        folder = self._root/"sensitivity"/experiment_id
+        folder = self._root/"sens"/compact_hex(experiment_id)
+        if not io_path(folder).exists():
+            folder = self._root/"sensitivity"/experiment_id
         for name,key in (("report.json","report_sha256"),("experiment.json","experiment_sha256")):
-            if transaction.digest((folder/name).read_bytes()) != entry[key]:
+            if transaction.digest(io_path(folder/name).read_bytes()) != entry[key]:
                 raise ValueError("Saved sensitivity experiment/report integrity failed")
-        return json.loads((folder/"report.json").read_text(encoding="utf-8"))
+        return json.loads(io_path(folder/"report.json").read_text(encoding="utf-8"))
 
     def optimize(self, config=None):
         from .optimize import OptimizationProblem, EvaluationObservation, optimize
@@ -1260,7 +1265,7 @@ class MDOStudyService:
             self._ensure_project_unchanged()
             from caelab.project import FileReference
             path = self.study_file or self._root / "study.json"
-            self.project.nodes[self.node_id].files["mdo_study"] = FileReference(str(path),transaction.digest(path.read_bytes()))
+            self.project.nodes[self.node_id].files["mdo_study"] = FileReference(str(path),transaction.digest(io_path(path).read_bytes()))
             if self.project.path:
                 self.workbench.save_native_project(self.project,expected_revision=self._project_revision)
                 self._project_revision = transaction.digest(self.project.path.read_bytes())
@@ -1272,7 +1277,7 @@ class MDOStudyService:
 
     def save(self, path=None):
         self._writable()
-        if path is not None and Path(path).resolve() != self.study_file:
+        if path is not None and resolve_path(Path(path)) != self.study_file:
             return self.save_as(path)
         with self._operation("save"):
             if self._root is None:
@@ -1283,7 +1288,7 @@ class MDOStudyService:
 
     def save_as(self, path):
         self._writable()
-        if Path(path).expanduser().resolve() == self.study_file:
+        if resolve_path(Path(path).expanduser()) == self.study_file:
             return self.save()
         with self._operation("save"):
             return self._save_as(path)
@@ -1291,13 +1296,13 @@ class MDOStudyService:
     def _save_as(self, path):
         if self._root is None:
             raise ValueError("Open a native input before saving")
-        if (self._root / "apply-pending.json").exists():
+        if io_path(self._root / "apply-pending.json").exists():
             raise ValueError("Recover the interrupted current-design transaction before Save As")
-        destination = Path(path).expanduser().resolve()
+        destination = resolve_path(Path(path).expanduser())
         target = destination.with_suffix(".mdo-data")
-        if destination.exists() or target.exists() or target.is_relative_to(self._root):
+        if io_path(destination).exists() or io_path(target).exists() or target.is_relative_to(self._root):
             raise ValueError("Save As requires a new independent file and sidecar directory")
-        destination.parent.mkdir(parents=True,exist_ok=True)
+        io_path(destination.parent).mkdir(parents=True,exist_ok=True)
         old_root, old_runs, old_file = self._root,self._run_root,self.study_file
         old_project,old_node,old_project_revision,old_origin = self.project,self.node_id,self._project_revision,self.origin_association
         old_sources = copy.deepcopy(self._point_sources)
@@ -1305,13 +1310,13 @@ class MDOStudyService:
         lease = RunStore(old_runs).lease()
         target_lease = None
         try:
-            shutil.copytree(old_root,target,ignore=shutil.ignore_patterns("*.lock","runs","inputs"))
+            shutil.copytree(io_path(old_root, recursive=True),io_path(target, recursive=True),ignore=shutil.ignore_patterns("*.lock","runs","inputs"))
             run_target = target / "runs"
-            run_target.mkdir()
+            io_path(run_target).mkdir()
             owned = {a["run_id"] for r in self.study.records for a in r.attempts if a.get("run_id")}
             for run_id in owned:
                 source = old_runs / run_id
-                shutil.copytree(source,run_target / run_id)
+                shutil.copytree(io_path(source, recursive=True),io_path(run_target / run_id, recursive=True))
                 run = RunStore(run_target).read(run_target / run_id / "job.json")
                 RunStore(run_target).write(run)
             def rebase(evidence):
@@ -1326,7 +1331,7 @@ class MDOStudyService:
             if old_project is not None:
                 self.origin_association = dict(project_path=str(old_project.path),node_id=old_node,study_file=str(old_file or old_root/"study.json"))
                 self.project,self.node_id,self._project_revision = None,None,None
-            target_lease = FileLock(target / "study.lock",timeout=0,thread_local=False)
+            target_lease = FileLock(io_path(target / "study.lock"), timeout=0,thread_local=False)
             target_lease.acquire()
             self._persist()
             if self._lease:
@@ -1341,9 +1346,9 @@ class MDOStudyService:
             self._point_sources = old_sources
             for row in self.study.records:
                 row.attempts = old_attempts[row.point_id]
-            if target.exists():
-                shutil.rmtree(target)
-            destination.unlink(missing_ok=True)
+            if io_path(target).exists():
+                shutil.rmtree(io_path(target, recursive=True))
+            io_path(destination).unlink(missing_ok=True)
             raise
         finally:
             lease.release()
@@ -1351,15 +1356,15 @@ class MDOStudyService:
     def open(self, path, *, read_only=False):
         if self._root is not None:
             raise ValueError("Open a saved study in a new service")
-        path = Path(path).expanduser().resolve()
-        data = json.loads(path.read_text(encoding="utf-8"),parse_constant=lambda x: (_ for _ in ()).throw(ValueError("Nonfinite study data")))
+        path = resolve_path(Path(path).expanduser())
+        data = json.loads(io_path(path).read_text(encoding="utf-8"),parse_constant=lambda x: (_ for _ in ()).throw(ValueError("Nonfinite study data")))
         if not isinstance(data,dict) or data.get("format") != "caelab-mdo-study" or data.get("version") != 2:
             raise ValueError("Unsupported study format; open the original deck to create a current service study")
         _validate_saved(data)
         self.study_id,self.revision,self.read_only = data["study_id"],data["revision"],read_only
         self.input_path,self.study_file = Path(data["input_path"]),path
-        self._root,self._run_root = (path.parent/Path(data["data_root"])).resolve(),(path.parent/Path(data["run_root"])).resolve()
-        if not self._root.is_dir():
+        self._root,self._run_root = resolve_path(path.parent/Path(data["data_root"])),resolve_path(path.parent/Path(data["run_root"]))
+        if not io_path(self._root).is_dir():
             raise ValueError("Study sidecar directory is missing")
         self._originals = {p:bytes.fromhex(b) for p,b in data["originals"].items()}
         self._templates = {p:bytes.fromhex(b) for p,b in data["templates"].items()}
@@ -1393,7 +1398,11 @@ class MDOStudyService:
         self.resource_policy = _resource_policy(**data.get("resource_policy",dict(timeout_seconds=300,max_batch_calls=1000)))
         if data.get("surrogate_id"):
             from .surrogate import load_surrogate
-            self.surrogate = load_surrogate(self._root / "models" / data["surrogate_id"])
+            identifier = data["surrogate_id"]
+            model_dir = self._root / "models" / compact_hex(identifier)
+            if not io_path(model_dir).exists():
+                model_dir = self._root / "models" / identifier
+            self.surrogate = load_surrogate(model_dir)
         if not read_only:
             self._acquire()
             self.recover_apply()
@@ -1441,7 +1450,7 @@ class MDOStudyService:
             text = str(value)
             return "'"+text if text.lstrip().startswith(("=","+","-","@")) and not isinstance(value,(int,float)) else value
         path = Path(path)
-        with path.open("w",encoding="utf-8-sig",newline="") as stream:
+        with io_path(path).open("w",encoding="utf-8-sig",newline="") as stream:
             writer = csv.writer(stream)
             variables = list(definition["space"].variables)
             responses = list(definition["response_units"])

@@ -11,6 +11,8 @@ import types
 
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 from caelab.connections import LaunchRequest, ProgramStatus, PROGRAMS
 from caelab.native.input_snapshot import snapshot_input
 from caelab.native.run_store import NativeRun, RunStore
@@ -248,7 +250,7 @@ def project_with_input(tmp_path):
 
 
 def wait_run(wb, project, run_id, timeout=10):
-    end = time.monotonic() + timeout
+    end = time.monotonic() + scaled_timeout(timeout)
     while time.monotonic() < end:
         run = next(r for r in wb.native_runs(project) if r.id == run_id)
         if run.finished_at:
@@ -283,14 +285,14 @@ def test_queued_submit_does_not_hash_on_caller_and_snapshots_are_detached(tmp_pa
     original = input_snapshot.snapshot_input
     def blocked(*args):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(scaled_timeout(5))
         return original(*args)
     monkeypatch.setattr(input_snapshot, "snapshot_input", blocked)
     start = time.monotonic()
     submitted = wb.submit_native(project, node.id)
     assert time.monotonic() - start < 1
     assert submitted.state == "queued"
-    assert entered.wait(2)
+    assert entered.wait(scaled_timeout(2))
     submitted.state = "tampered"
     assert wb.native_runs(project)[0].state == "preparing"
     release.set()
@@ -309,8 +311,8 @@ def test_queued_submit_does_not_hash_on_caller_and_snapshots_are_detached(tmp_pa
 def test_owned_live_probe_terminates_and_leaves_receipt(tmp_path, probe, mode):
     probe[0] = "import time; print('started',flush=True); time.sleep(60)"
     wb, project, node, _ = project_with_input(tmp_path)
-    run = wb.submit_native(project, node.id, timeout=.3 if mode == "timeout" else 30)
-    end = time.monotonic() + 5
+    run = wb.submit_native(project, node.id, timeout=.3 if mode == "timeout" else scaled_timeout(30))
+    end = time.monotonic() + scaled_timeout(5)
     while wb.native_runs(project)[0].state != "running" and time.monotonic() < end:
         time.sleep(.01)
     if mode == "cancel":
@@ -542,7 +544,7 @@ def test_cancel_ends_owned_descendant_and_preserves_unrelated_process(tmp_path, 
     try:
         run = wb.submit_native(project, node.id)
         heartbeat = run.workdir / "heartbeat"
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + scaled_timeout(5)
         while not heartbeat.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         assert heartbeat.exists()
@@ -556,7 +558,7 @@ def test_cancel_ends_owned_descendant_and_preserves_unrelated_process(tmp_path, 
     finally:
         wb.close()
         unrelated.terminate()
-        unrelated.wait(timeout=5)
+        unrelated.wait(timeout=scaled_timeout(5))
 
 
 def test_parse_cancellation_and_exception_keep_distinct_solver_receipt(tmp_path, probe, monkeypatch):
@@ -569,7 +571,7 @@ def test_parse_cancellation_and_exception_keep_distinct_solver_receipt(tmp_path,
     monkeypatch.setitem(sys.modules, "caelab.native.results", types.SimpleNamespace(collect_results=reading))
     wb, project, node, _ = project_with_input(tmp_path)
     submitted = wb.submit_native(project, node.id)
-    assert entered.wait(5)
+    assert entered.wait(scaled_timeout(5))
     assert wb.cancel_native_run(submitted.id)
     run = wait_run(wb, project, submitted.id)
     assert run.state == "cancelled" and run.parse_state == "failed" and run.returncode == 0
@@ -640,7 +642,7 @@ def test_os_store_lock_is_exclusive_in_another_process(tmp_path):
     lease = store.lease()
     try:
         script = "from caelab.native.run_store import RunStore; import sys; RunStore(sys.argv[1]).lease()"
-        result = subprocess.run([sys.executable, "-c", script, str(store.root)], capture_output=True, timeout=10)
+        result = subprocess.run([sys.executable, "-c", script, str(store.root)], capture_output=True, timeout=scaled_timeout(10))
         assert result.returncode != 0 and b"ValueError" in result.stderr
     finally:
         lease.release()
@@ -718,6 +720,8 @@ import hashlib, json, os, sys, time, traceback
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, str(Path(sys.argv[2]) / 'tests'))
+from timeout_helpers import scaled_timeout
 report = root / 'driver-report.json'
 wb = None
 try:
@@ -738,8 +742,8 @@ try:
     probe = "import sys; print('native-stdout-marker',flush=True); print('native-stderr-marker',file=sys.stderr,flush=True); raise SystemExit(int(sys.argv[1]))"
     connections.calculix_run_request = lambda found, cwd: LaunchRequest(
         [sys.argv[3], '-c', probe, sys.argv[4]], cwd, dict(os.environ), 'calculix')
-    submitted = wb.submit_native(project, node.id, timeout=20)
-    deadline = time.monotonic() + 25
+    submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(20))
+    deadline = time.monotonic() + scaled_timeout(25)
     while time.monotonic() < deadline:
         run = wb.jobs.native_snapshot(submitted.id)
         if run.finished_at:
@@ -772,7 +776,7 @@ finally:
 ''', encoding='utf-8')
     process = subprocess.run([str(parent), str(driver), str(tmp_path),
                               str(Path(__file__).resolve().parents[1]), str(console), str(returncode)],
-                             capture_output=True, timeout=35, creationflags=subprocess.CREATE_NO_WINDOW)
+                             capture_output=True, timeout=scaled_timeout(35), creationflags=subprocess.CREATE_NO_WINDOW)
     assert process.returncode == 0, process.stderr.decode(errors='replace')
     report = json.loads((tmp_path / 'driver-report.json').read_text(encoding='utf-8'))
     assert 'error' not in report, report.get('error')
@@ -824,9 +828,9 @@ U,RF
     source.write_bytes(deck)
     (source.parent / "direct.inp").write_bytes(deck)
     direct = subprocess.run([executable, "-i", "direct"], cwd=source.parent,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(30))
     assert direct.returncode == 0, direct.stdout.decode(errors="replace")
-    submitted = wb.submit_native(project, node.id, timeout=30)
+    submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(30))
     run = wait_run(wb, project, submitted.id, timeout=35)
     assert run.state == "completed", run.error
     assert run.returncode == 0 and run.input_revision == file_revision(source)
