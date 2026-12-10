@@ -337,10 +337,10 @@ def erosion_field(grid):
     return next((name for name in ("EROSION_STATUS", "Scalar:EROSION_STATUS") if name in grid.cell_data), None)
 
 
-def _valid_nodal_rows(grid, name):
-    data = grid.point_data[name]
+def valid_field_rows(arrays, name):
+    data = arrays[name]
     valid = np.isfinite(data).all(axis=1)
-    coverage = grid.point_data.get("Coverage_" + name)
+    coverage = arrays.get("Coverage_" + name)
     if coverage is not None:
         if coverage.shape != (len(data), 1) or not np.isin(coverage, [0, 1]).all():
             raise ResultError("SCHEMA_MISMATCH", f"invalid VTU coverage for {name}")
@@ -352,7 +352,7 @@ def require_vtu_samples(grid):
     fields = nodal_fields(grid)
     if not fields:
         raise ResultError("SCHEMA_MISMATCH", "VTU has no queryable nodal physics fields")
-    if not any(_valid_nodal_rows(grid, name).any() for name in sorted(fields)):
+    if not any(valid_field_rows(grid.point_data, name).any() for name in sorted(fields)):
         raise ResultError("COVERAGE_INCOMPLETE", "VTU has zero valid nodal samples")
 
 
@@ -557,7 +557,7 @@ def read_vtu(path, *, exact_required_set=None, node_id_policy=None, entity="node
         raise ResultError("SCHEMA_MISMATCH", f"missing queryable VTU fields: {', '.join(sorted(missing))}")
     for name in exact_required_set or ():
         check()
-        if not _valid_nodal_rows(grid, name).any():
+        if not valid_field_rows(grid.point_data, name).any():
             raise ResultError("COVERAGE_INCOMPLETE", f"{name} has zero valid samples")
 
     def grid_ids(arrays, names, rows, *, required, ordinal=False):
@@ -611,6 +611,12 @@ def von_mises(tensor):
     return np.sqrt(.5 * ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2) + 3 * (xy**2 + yz**2 + xz**2))
 
 
+def native_solid_tensor(values):
+    """Restore native shear components from anim_to_vtk's solid tensor layout."""
+    permutation = (0, 1, 5, 3, 4, 2, 7, 6, 8)
+    return values.reshape(-1, 9)[:, permutation].reshape(-1, 3, 3)
+
+
 def query_field(grid, field_id, *, ids=None, component=None, operator="values", basis="global",
                 units=None, check_cancelled=None, include_coverage=False):
     """Query native rows in the requested ID order and return numeric values and shape."""
@@ -646,7 +652,7 @@ def query_field(grid, field_id, *, ids=None, component=None, operator="values", 
         if not supported.any() or (ids is not None and not supported.all()):
             raise ResultError("COVERAGE_INCOMPLETE", f"{field_id} is outside the selected shells' integration points")
         indices = indices[supported]
-    if point and grid.profile == "VTU-1" and not _valid_nodal_rows(grid, field_id)[indices].all():
+    if point and grid.profile == "VTU-1" and not valid_field_rows(grid.point_data, field_id)[indices].all():
         raise ResultError("COVERAGE_INCOMPLETE", field_id)
     total = len(indices)
     eroded_ids = ()
@@ -677,9 +683,7 @@ def query_field(grid, field_id, *, ids=None, component=None, operator="values", 
         elif field_id.startswith("3DELEM") and basis != "global":
             raise ResultError("UNSUPPORTED_BASIS", "solid tensors are stored in the global basis")
         if field_id in {"3DELEM_Stress", "3DELEM_Strain"}:
-            # anim_to_vtk serializes the native yz slot in xz and vice versa.
-            values[:, [0, 1], 2] = values[:, [1, 0], 2]
-            values[:, 2, [0, 1]] = values[:, 2, [1, 0]]
+            values = native_solid_tensor(values)
         if component and component.lower() == "vm" and "Stress" in field_id:
             values = von_mises(values)
         elif component:

@@ -1,0 +1,146 @@
+"""WB-03 checks at the real gate and Workbench worker boundaries."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from caelab import jobs
+from caelab.native import radioss
+from test_radioss_runs import _project, _wait, radioss_probe  # noqa: F401
+from test_radioss_runs import FIXTURES
+
+
+def observe_batches(monkeypatch):
+    launches = []
+    popen = subprocess.Popen
+
+    def observe(argv, *args, **kwargs):
+        for arg in argv:
+            if isinstance(arg, str) and arg.startswith('{"converter_batch"'):
+                manifest = Path(json.loads(arg)["converter_batch"])
+                launches.append(json.loads(manifest.read_text(encoding="utf-8"))["steps"])
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    return launches
+
+
+@pytest.mark.parametrize("frame_count", [2, 6, 11])
+def test_one_owned_gate_converts_every_animation_and_history(tmp_path, monkeypatch, frame_count):
+    from test_p0_launcher_and_ux import LEGACY
+
+    launcher = Path(sys.executable)
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: launcher)
+    monkeypatch.setattr(radioss, "_find_converter", lambda *_: launcher)
+    launches = observe_batches(monkeypatch)
+    (tmp_path / "crash_0001.out").write_text("INTERNAL ENERGY = 24\n", encoding="ascii")
+    for index in range(1, frame_count + 1):
+        (tmp_path / f"crashA{index:03d}").write_text(f"print({LEGACY!r})\n", encoding="ascii")
+    csv_bytes = b'"time","INTERNAL ENERGY","\xb0 var 24"\n0,10,\n1,12,1\n'
+    history_program = f"from pathlib import Path\nPath('history.csv').write_bytes({csv_bytes!r})\n"
+    (tmp_path / "crashT01").write_text(history_program, encoding="ascii")
+
+    result = radioss.collect_radioss_results(tmp_path)
+
+    batch, = launches
+    assert len(batch) == frame_count + 1
+    assert batch[-1]["argv"][1:] == ["inT01", "history"]
+    assert result["status"] == "readable"
+    assert len(result["frames"]) == frame_count
+    assert result["history"]["sources"][0]["series"] == [
+        {"column_index": 1, "name": "INTERNAL ENERGY", "values": [10.0, 12.0]},
+        {"column_index": 2, "name": "\ufffd var 24", "values": [None, 1.0]},
+    ]
+    assert not list(tmp_path.glob(".rad-convert-*"))
+
+
+def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatch, radioss_probe):
+    wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
+    monkeypatch.setattr(jobs, "POST_CONVERSION_TIMEOUT", 3.0)
+    # Advance the worker's clock only after the collector has entered the
+    # batch, so startup speed has no effect on which budget is exhausted.
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def expend_budget(folder, steps, *, check_cancelled, **kwargs):
+        assert len(steps) == 1
+        check_cancelled()
+        clock.now = 4.0
+        check_cancelled()
+        pytest.fail("collector continued past its deadline")
+
+    monkeypatch.setattr(jobs.JobManager, "run_radioss_conversion_batch", staticmethod(expend_budget))
+    try:
+        submitted = wb.submit_native(project, node.id, timeout=1.0)
+        run = _wait(wb, project, submitted.id)
+
+        assert run.state == "completed"
+        assert run.returncode == 0 and run.parse_state == "failed"
+        assert "결과 변환 제한 시간 3초" in run.error
+        assert "계산 제한 시간" not in run.error
+        assert [(stage["name"], stage["state"], stage["returncode"]) for stage in run.snapshot["stages"]] == [
+            ("starter", "completed", 0), ("engine", "completed", 0),
+        ]
+        assert "tetcaseA001" in run.snapshot["artifacts"]
+        assert (run.workdir / "tetcaseA001").read_bytes().startswith(b"\x00\x01")
+    finally:
+        assert wb.close()
+
+
+@pytest.mark.parametrize("converter_found", [False, True])
+def test_conversion_failure_keeps_successful_solver_receipt(tmp_path, monkeypatch, radioss_probe, converter_found):
+    wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
+    # Python reports a failed exit when handed the opaque animation probe.
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable) if converter_found else None)
+    try:
+        submitted = wb.submit_native(project, node.id)
+        run = _wait(wb, project, submitted.id)
+        assert (run.state, run.returncode, run.parse_state) == ("completed", 0, "partial")
+        assert run.error.startswith("결과 변환 실패:")
+        assert ("CONVERTER_EXIT" if converter_found else "anim_to_vtk executable was not found") in run.error
+        assert "tetcaseA001" in run.snapshot["artifacts"]
+    finally:
+        assert wb.close()
+
+
+def test_cancel_during_conversion_stops_converter_descendant(tmp_path, monkeypatch, radioss_probe):
+    wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
+    original_step = radioss._conversion_step
+    heartbeat_code = (
+        "from pathlib import Path\nimport time\n"
+        "while True:\n"
+        " with Path('conversion-heartbeat').open('ab') as output:\n  output.write(b'.')\n"
+        " time.sleep(0.02)\n"
+    )
+    converter_code = (
+        f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {heartbeat_code!r}]).wait()"
+    )
+
+    def waiting_converter(argv, cwd, stdout, output):
+        return original_step([sys.executable, "-c", converter_code], cwd, stdout, output)
+
+    monkeypatch.setattr(radioss, "_conversion_step", waiting_converter)
+    try:
+        submitted = wb.submit_native(project, node.id)
+        heartbeat = submitted.workdir / "conversion-heartbeat"
+        deadline = time.monotonic() + 10
+        while not heartbeat.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert heartbeat.is_file()
+        assert wb.cancel_native_run(submitted.id)
+        run = _wait(wb, project, submitted.id)
+        assert (run.state, run.returncode, run.parse_state) == ("cancelled", 0, "failed")
+        assert all(stage["state"] == "completed" for stage in run.snapshot["stages"])
+        before = heartbeat.read_bytes()
+        time.sleep(0.15)
+        assert heartbeat.read_bytes() == before
+        assert not list(run.workdir.glob(".rad-convert-*"))
+    finally:
+        assert wb.close()

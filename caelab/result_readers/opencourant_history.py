@@ -95,28 +95,46 @@ def _times(coordinates, *, minimum=1):
         raise ResultError("INVALID_DATASET", "sample times must be finite and strictly increasing")
 
 
-def read_th_csv(csv_path: Path, *, check_cancelled=None) -> dict:
+def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=False) -> dict:
     """Read exact header cells and finite data rows without synthesizing time."""
     check = check_cancelled or no_checkpoint
+    encoding, errors = ("utf-8", "replace") if positional_headers else ("ascii", "strict")
     try:
-        with Path(csv_path).open(encoding="ascii", newline="") as stream:
+        with Path(csv_path).open(encoding=encoding, errors=errors, newline="") as stream:
             reader = csv.reader(stream, strict=True)
             raw_header = tuple(next(reader, ()))
-            normalized = _headers(raw_header)
+            normalized = None if positional_headers else _headers(raw_header)
             rows = []
             for index, row in enumerate(reader):
                 check()
+                if positional_headers and index == 0 and raw_header[-1:] == ("",) and len(raw_header) == len(row) + 1:
+                    # th_to_csv adds a delimiter after the last global header.
+                    raw_header = raw_header[:-1]
                 if len(row) != len(raw_header):
                     raise ResultError("INVALID_DATASET", f"CSV row {index} has the wrong width")
-                rows.append(tuple(map(float, row)))
+                if positional_headers:
+                    # A native global history can declare a column without a
+                    # sample value (e.g. " var 24" in a one-sample T01).
+                    samples = tuple(float(value) if value.strip() else None for value in row)
+                    if any(value is not None and not math.isfinite(value) for value in samples):
+                        raise ResultError("INVALID_DATASET", f"CSV row {index} has a non-finite sample")
+                    rows.append(samples)
+                else:
+                    rows.append(tuple(map(float, row)))
+            if positional_headers:
+                # Native runs expose the producer's columns by index. Labels
+                # including "NO NAME" can be repeated in unbound history files.
+                normalized = tuple(map(_normalized, raw_header))
+                if not normalized or normalized[0] != "time":
+                    raise ResultError("MISSING_TIME", "first CSV column must be time")
     except ResultError:
         raise
     except (OSError, ValueError, csv.Error) as exc:
         raise ResultError("INVALID_DATASET", f"{csv_path}: {exc}") from exc
     if not rows:
         raise ResultError("EMPTY_OUTPUT", "CSV contains no history samples")
-    values = np.asarray(rows)
-    if not np.isfinite(values).all():
+    values = np.asarray(rows, dtype=float)
+    if not positional_headers and not np.isfinite(values).all():
         raise ResultError("INVALID_DATASET", "CSV contains a non-finite sample")
     _times(values[:, 0])
     return {"raw_header": raw_header, "normalized_headers": normalized, "times": values[:, 0], "values": values}

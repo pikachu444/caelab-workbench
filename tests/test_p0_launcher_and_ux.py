@@ -246,7 +246,7 @@ def test_radioss_frame_contract(tmp_path, monkeypatch, source):
     from caelab.native.frame_view import read_native_frame
     from caelab.native.radioss import collect_radioss_results
     from caelab.native.run_store import NativeRun
-    from caelab.result_readers import ResultError, vtk_fields
+    from caelab.result_readers import vtk_fields
     from caelab import jobs
 
     directory = tmp_path / "project.runs" / ("a" * 32)
@@ -262,14 +262,18 @@ def test_radioss_frame_contract(tmp_path, monkeypatch, source):
     monkeypatch.setenv("CAELAB_OPENCOURANT", str(installation))
     invocations = []
 
-    def convert(executable, animation, target, *, check_cancelled):
-        invocations.append((executable, animation))
-        check_cancelled()
-        if source == "failure":
-            raise ResultError("CONVERTER_EXIT", "the converter failed")
-        target.write_text(LEGACY, encoding="ascii")
+    def convert(folder, steps, *, check_cancelled):
+        receipts = []
+        for step in steps:
+            executable, animation = step["argv"]
+            invocations.append((Path(executable), Path(step["cwd"]) / animation))
+            check_cancelled()
+            if source != "failure":
+                Path(step["output"]).write_text(LEGACY, encoding="ascii")
+            receipts.append({"returncode": 9 if source == "failure" else 0})
+        return receipts
 
-    monkeypatch.setattr(jobs.JobManager, "run_animation_converter", staticmethod(convert))
+    monkeypatch.setattr(jobs.JobManager, "run_radioss_conversion_batch", staticmethod(convert))
     if source == "ascii":
         binary.write_text("NODE 20 0 0 0\nNODE 10 1 0 0\nNODE 30 0 1 0\nNODE 40 0 0 1\nTETRA 72 20 10 30 40\n")
     elif source == "vtk":

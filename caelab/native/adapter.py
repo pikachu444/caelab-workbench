@@ -145,10 +145,10 @@ class OpenRadiossAdapter:
         return radioss_run_request(status, workdir, input_path)
 
     def collect_results(self, workdir: Path, *, check_cancelled: Callable[[], None] | None = None,
-                        converter_installation=None, run_converter=None) -> dict:
+                        converter_installation=None, run_batch=None) -> dict:
         from .radioss import collect_radioss_results
         return collect_radioss_results(workdir, check_cancelled=check_cancelled,
-                                      converter_installation=converter_installation, run_converter=run_converter)
+                                      converter_installation=converter_installation, run_batch=run_batch)
 
     def expected_output_names(self) -> tuple[str, ...]:
         return ("A001", "model.h3d", "model.out")

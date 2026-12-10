@@ -16,6 +16,26 @@ if __package__ in (None, ""):
 from caelab.process_entry import external_environment
 
 
+def _batch(manifest, environment):
+    """Execute native converters in the gate's existing owned process tree."""
+    path = Path(manifest)
+    steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+    results = []
+    for step in steps:
+        try:
+            with Path(step["stdout"]).open("wb") as out, Path(step["stderr"]).open("wb") as err:
+                process = subprocess.Popen(
+                    step["argv"], cwd=step["cwd"], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    env=environment, shell=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                results.append({"returncode": process.wait()})
+        except (OSError, ValueError) as error:
+            results.append({"error": str(error)})
+    path.with_suffix(".receipt.json").write_text(json.dumps(results), encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) not in (3, 4, 5):
@@ -34,7 +54,10 @@ def main(argv: list[str] | None = None) -> int:
             acknowledged = True
     try:
         command = json.loads(payload)
-        if not isinstance(command, list) or not command or any(not isinstance(arg, str) or "\0" in arg for arg in command):
+        batch = command.get("converter_batch") if isinstance(command, dict) else None
+        if not isinstance(batch, str) and (
+            not isinstance(command, list) or not command or any(not isinstance(arg, str) or "\0" in arg for arg in command)
+        ):
             return 2
     except (TypeError, ValueError):
         return 2
@@ -61,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
             output = Path(log_path).open("ab", buffering=0)
         if stderr_path is not None:
             error_output = stderr_path.open("ab", buffering=0)
+        if batch is not None:
+            acknowledge({"started": True, "pid": os.getpid()})
+            return _batch(batch, environment)
         stdout = subprocess.DEVNULL if acknowledgement is not None and output is None else output
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout,
                                    stderr=error_output if stderr_path is not None else subprocess.STDOUT,

@@ -1131,13 +1131,19 @@ def test_uc1_6part_bolted_assembly_calculix_workbench_and_expert(tmp_path: Path,
 # UC-2: 5-Part Crash Assembly (CAELab Prep + Real OpenCourant + Workbench)
 # ---------------------------------------------------------------------------
 
-def test_uc2_5part_crash_assembly_prep_and_opencourant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("frame_count,animation_dt", [(2, 0.0025), (6, 0.0005), (11, 0.00025)])
+def test_uc2_5part_crash_assembly_prep_and_opencourant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frame_count: int, animation_dt: float,
+) -> None:
+    from test_wb01_radioss_fields_history_pvd import assert_crash_results_match_native_outputs
+    from test_wb03_batch_conversion_and_budget import observe_batches
+
     oc_home = _opencourant_home()
     if oc_home is None:
         pytest.skip("OpenCourant installation not found (set CAELAB_OPENCOURANT)")
 
     monkeypatch.setenv("CAELAB_OPENCOURANT", str(oc_home))
-    info = build_crash_assembly(tmp_path / "crash_deck", end_time=0.0025, anim_dt=0.0005)
+    info = build_crash_assembly(tmp_path / "crash_deck", end_time=0.0025, anim_dt=animation_dt)
     assert info["element_count"] == 3456
     assert info["quad4_count"] == 2400
     assert info["brick8_count"] == 1056
@@ -1171,6 +1177,7 @@ def test_uc2_5part_crash_assembly_prep_and_opencourant(tmp_path: Path, monkeypat
         unit_source="explicit deck",
     )
     wb.save_native_project(project, tmp_path / "crash_project.json")
+    launches = observe_batches(monkeypatch)
 
     try:
         submitted = wb.submit_native(project, node.id, timeout=90.0)
@@ -1185,7 +1192,10 @@ def test_uc2_5part_crash_assembly_prep_and_opencourant(tmp_path: Path, monkeypat
         assert "NORMAL TERMINATION" in (run.workdir / "crash_assembly_0001.out").read_text(errors="replace")
 
         frames = run.result.get("frames", [])
-        assert len(frames) >= 4
+        assert len(frames) == frame_count
+        batch, = launches
+        assert len(batch) == frame_count + 1
+        assert batch[-1]["argv"][1:] == ["inT01", "history"]
         max_disp = float(frames[-1]["summary"]["max_displacement"])
         assert max_disp > 1.0, f"Expected substantial crash deformation (>1 mm), got {max_disp}"
         summary = run.result["summary"]
@@ -1194,6 +1204,7 @@ def test_uc2_5part_crash_assembly_prep_and_opencourant(tmp_path: Path, monkeypat
         hg_ratio = summary.get("hourglass_ratio")
         if hg_ratio is not None:
             assert float(hg_ratio) < 0.05
+        assert_crash_results_match_native_outputs(wb, project, node, run, oc_home, tmp_path / "raw", monkeypatch)
     finally:
         wb.close()
 
