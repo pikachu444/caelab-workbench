@@ -223,6 +223,11 @@ class ExpertWindow(QMainWindow):
             self.role.addItem(template.name, template.id)
         self.role.currentIndexChanged.connect(self._on_role_changed)
         options_line.addWidget(self.role)
+        options_line.addStretch(1)
+        composer_layout.addLayout(options_line)
+        # Keep the evidence profile on its own row so Korean labels do not force
+        # the composer wider than a half-screen FHD window on Windows fonts.
+        options_line = QHBoxLayout()
         options_line.addWidget(QLabel('관련성 판정'))
         self.retrieval_profile_combo = QComboBox()
         self.retrieval_profile_combo.setObjectName('retrieval_profile_combo')

@@ -69,7 +69,7 @@ jobs:
   product-windows:
     name: Windows product and Qt offscreen / Python ${{ matrix.python }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
       CAELAB_TEST_TIMEOUT_SCALE: "2.0"
