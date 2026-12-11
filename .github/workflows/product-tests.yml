@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12"]
+        python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -65,6 +65,85 @@ jobs:
         run: python scripts/check_doc_sync.py --mode ci
       - name: Run full product regression
         run: python -m pytest -q -ra
+
+  product-windows:
+    name: Windows product and Qt offscreen / Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      CAELAB_TEST_TIMEOUT_SCALE: "2.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install product and test dependencies
+        run: python -m pip install -e ".[dev,gui,rag,mdo]" pytest-xdist
+      - name: Supply verified Mesa software OpenGL for the GPU-less runner
+        # VTK render windows abort with an access violation on the stock
+        # runner, whose opengl32.dll offers only OpenGL 1.1. Place Mesa's
+        # llvmpipe opengl32.dll beside python.exe so only this interpreter uses it.
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa3d-24.3.4-release-msvc.7z'
+          $mesaRoot = Join-Path $env:RUNNER_TEMP 'mesa3d-24.3.4'
+          Invoke-WebRequest 'https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z' -OutFile $archive
+          $expected = '7ebc711ad1896ac88ab21e142f1017f8ff035f0f342bdb72fbb5e2eb881ba363'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Mesa archive SHA-256 mismatch'
+          }
+          & 7z x $archive "-o$mesaRoot" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Mesa archive extraction failed' }
+          $gl = Get-ChildItem $mesaRoot -Recurse -File -Filter 'opengl32.dll' |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
+          if (-not $gl) { throw 'Mesa x64 opengl32.dll not found' }
+          $pythonDir = python -c "import os, sys; print(os.path.dirname(sys.executable))"
+          Get-ChildItem $gl.Directory.FullName -File -Filter '*.dll' | Copy-Item -Destination $pythonDir
+          "GALLIUM_DRIVER=llvmpipe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Mesa 24.3.4 x64 OpenGL deployed beside $pythonDir\python.exe"
+      - name: Report the OpenGL implementation VTK will use
+        run: python -c "import vtk; w = vtk.vtkRenderWindow(); w.SetOffScreenRendering(1); w.Render(); print(w.ReportCapabilities().splitlines()[:4])"
+      - name: Require GUI and numerical imports
+        run: |
+          python -c "import scipy, sklearn, pymoo, SALib, vtk; from PySide6.QtWidgets import QApplication, QLabel; app = QApplication([]); assert app.platformName() == 'offscreen'; label = QLabel(); label.setText('offscreen'); app.processEvents()"
+      - name: Run full product regression
+        run: python -m pytest -q -ra -n 4 --dist loadfile -o faulthandler_timeout=120
+
+  windows-deep-paths:
+    name: Windows 118-character study paths / Python 3.13
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      CAELAB_TEST_TIMEOUT_SCALE: "2.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install product and test dependencies
+        run: python -m pip install -e ".[dev,gui,rag,mdo]"
+      - name: Run WB-02 regression at a 118-character basetemp
+        shell: pwsh
+        run: |
+          $base = (Join-Path $env:RUNNER_TEMP 'caelab_wb02_').PadRight(118, 'x')
+          if ($base.Length -ne 118) { throw "Expected 118 characters, got $($base.Length)" }
+          Write-Host "pytest basetemp ($($base.Length) characters) $base"
+          $options = @('-q', '-ra', '-p', 'no:cacheprovider', '--basetemp', $base, '-o', 'faulthandler_timeout=120')
+          python -m pytest @options tests/test_wb02_windows_long_paths.py tests/test_material_service.py tests/test_material_prony_trs.py tests/test_material_study_gui.py tests/test_mdo_phase3_service.py tests/test_mdo_phase3_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest @options tests/test_multipart_assembly_usecases.py -k test_uc3_elastomer_gasket_prony_wlf_material_study
 
   calculix:
     name: Actual CalculiX / Python 3.12

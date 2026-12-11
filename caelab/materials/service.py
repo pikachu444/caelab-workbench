@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import shutil
-import tempfile
 import threading
 import time
 import uuid
@@ -18,6 +17,7 @@ from typing import Any
 
 from filelock import FileLock, Timeout
 
+from caelab._file_io import atomic_write_bytes as _atomic_write_bytes, compact_hex, io_path, resolve_path
 from caelab.artifact_refs import (
     ArtifactRefV1,
     ProducerIdentity,
@@ -99,7 +99,7 @@ def _derive_study_paths(path: str | Path) -> tuple[Path, Path, str]:
     """Derive (manifest_path, data_root_path, data_root_rel_posix) removing exact .caemat.json suffix."""
     p = Path(path).expanduser()
     if p.name == "calibration.json":
-        resolved = p.resolve()
+        resolved = resolve_path(p)
         return resolved, resolved.parent, "."
     if not p.name.endswith(_CAEMAT_SUFFIX):
         raise MaterialStudyError(
@@ -114,7 +114,7 @@ def _derive_study_paths(path: str | Path) -> tuple[Path, Path, str]:
             "study_path",
             {"reason": "INVALID_STUDY_STEM", "path": str(p)},
         )
-    resolved = p.resolve()
+    resolved = resolve_path(p)
     data_root_rel = f"{stem}.caemat-data"
     return resolved, (resolved.parent / data_root_rel), data_root_rel
 
@@ -125,20 +125,21 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with io_path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
 def _check_no_symlinks_under(root: Path) -> None:
+    root = io_path(root, recursive=True)
     if root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction()):
         raise MaterialStudyError(
             "CORRUPT_ARTIFACT",
             "storage_integrity",
             {"reason": "SYMLINK_OR_JUNCTION_REJECTED", "path": str(root)},
         )
-    if not root.is_dir():
+    if not io_path(root).is_dir():
         return
     for item in root.rglob("*"):
         if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
@@ -147,27 +148,6 @@ def _check_no_symlinks_under(root: Path) -> None:
                 "storage_integrity",
                 {"reason": "SYMLINK_OR_JUNCTION_REJECTED", "path": str(item)},
             )
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _coerce_parameter_spec(raw: ParameterSpec | Mapping[str, Any]) -> ParameterSpec:
@@ -318,13 +298,13 @@ class CalibrationStudyService:
             raise MaterialStudyError("INVALID_CONFIGURATION", "create", {"reason": "INVALID_STUDY_NAME"})
         reg = registry or default_registry()
         manifest_path, data_root, data_root_rel = _derive_study_paths(path)
-        if manifest_path.exists():
+        if io_path(manifest_path).exists():
             raise MaterialStudyError(
                 "STUDY_ALREADY_EXISTS",
                 "create",
                 {"path": str(manifest_path)},
             )
-        if data_root != manifest_path.parent and data_root.exists():
+        if data_root != manifest_path.parent and io_path(data_root).exists():
             raise MaterialStudyError(
                 "STUDY_ALREADY_EXISTS",
                 "create",
@@ -359,11 +339,11 @@ class CalibrationStudyService:
             else descriptor.parameter_specs
         )
 
-        data_root.mkdir(parents=True, exist_ok=True)
+        io_path(data_root).mkdir(parents=True, exist_ok=True)
         for sub in ("sources", "arrays", "revisions", "evaluations", _EXPOSURE_DIR, "exports"):
-            (data_root / sub).mkdir(parents=True, exist_ok=True)
+            io_path(data_root / sub).mkdir(parents=True, exist_ok=True)
 
-        lease = FileLock(data_root / "study.lock", timeout=0, thread_local=False)
+        lease = FileLock(io_path(data_root / "study.lock"), timeout=0, thread_local=False)
         try:
             lease.acquire()
         except Timeout as exc:
@@ -435,12 +415,12 @@ class CalibrationStudyService:
     ) -> CalibrationStudyService:
         reg = registry or default_registry()
         manifest_path, expected_data_root, expected_rel = _derive_study_paths(path)
-        if manifest_path.is_symlink() or (hasattr(manifest_path, "is_junction") and manifest_path.is_junction()):
+        if io_path(manifest_path).is_symlink() or (hasattr(manifest_path, "is_junction") and io_path(manifest_path).is_junction()):
             raise MaterialStudyError("INVALID_PATH", "open", {"reason": "SYMLINK_MANIFEST_REJECTED"})
-        if not manifest_path.is_file():
+        if not io_path(manifest_path).is_file():
             raise MaterialStudyError("STUDY_NOT_FOUND", "open", {"path": str(manifest_path)})
 
-        raw_bytes = manifest_path.read_bytes()
+        raw_bytes = io_path(manifest_path).read_bytes()
         doc_rev = _sha256_bytes(raw_bytes)
         try:
             manifest = json.loads(raw_bytes.decode("utf-8"))
@@ -457,21 +437,21 @@ class CalibrationStudyService:
             if not isinstance(data_root_rel, str):
                 raise MaterialStudyError("CORRUPT_MANIFEST", "open", {"reason": "INVALID_DATA_ROOT"})
             validate_relative_artifact_path(data_root_rel, root=manifest_path.parent)
-            data_root = (manifest_path.parent / data_root_rel).resolve()
-            if data_root != expected_data_root.resolve():
+            data_root = resolve_path(manifest_path.parent / data_root_rel)
+            if data_root != resolve_path(expected_data_root):
                 raise MaterialStudyError(
                     "CORRUPT_MANIFEST",
                     "open",
                     {"reason": "DATA_ROOT_MISMATCH", "expected": expected_rel, "got": data_root_rel},
                 )
 
-        if not data_root.is_dir():
+        if not io_path(data_root).is_dir():
             raise MaterialStudyError("CORRUPT_ARTIFACT", "open", {"reason": "MISSING_DATA_ROOT", "data_root": str(data_root)})
         _check_no_symlinks_under(data_root)
 
         lease: FileLock | None = None
         if not read_only:
-            lease = FileLock(data_root / "study.lock", timeout=0, thread_local=False)
+            lease = FileLock(io_path(data_root / "study.lock"), timeout=0, thread_local=False)
             try:
                 lease.acquire()
             except Timeout as exc:
@@ -621,7 +601,7 @@ class CalibrationStudyService:
     def _read_ref_json(self, ref: ArtifactRefV1, root: Path, stage: str) -> dict[str, Any]:
         try:
             validate_relative_artifact_path(ref.path, root=root)
-            raw = (root / ref.path).read_bytes()
+            raw = io_path(root / ref.path).read_bytes()
             if len(raw) != ref.size or _sha256_bytes(raw) != ref.sha256:
                 raise ValueError("ARTIFACT_DIGEST_MISMATCH")
             payload = json.loads(raw)
@@ -636,10 +616,10 @@ class CalibrationStudyService:
             validate_relative_artifact_path(ref.path, root=root)
         except ValueError as exc:
             return f"INVALID_PATH:{ref.path}:{exc}"
-        target = (root / ref.path).resolve()
-        if not target.is_file():
+        target = resolve_path(root / ref.path)
+        if not io_path(target).is_file():
             return f"MISSING_ARTIFACT:{ref.path}"
-        if target.stat().st_size != ref.size:
+        if io_path(target).stat().st_size != ref.size:
             return f"SIZE_MISMATCH:{ref.path}"
         if _sha256_file(target) != ref.sha256:
             return f"SHA256_MISMATCH:{ref.path}"
@@ -696,7 +676,7 @@ class CalibrationStudyService:
         self._check_disk_cas(expected_revision, stage)
 
     def _check_disk_cas(self, expected_revision: str | None, stage: str) -> None:
-        if not self._path.is_file():
+        if not io_path(self._path).is_file():
             raise MaterialStudyError("EXTERNAL_MANIFEST_CHANGED", stage, {"reason": "MANIFEST_MISSING_ON_DISK"})
         disk_rev = _sha256_file(self._path)
         if disk_rev != self._document_revision:
@@ -1127,7 +1107,7 @@ class CalibrationStudyService:
         artifact_id: str,
         role: str,
     ) -> ArtifactRefV1:
-        rel_path = f"revisions/{content_revision}/{rel_subpath}"
+        rel_path = f"revisions/{compact_hex(content_revision)}/{rel_subpath}"
         validate_relative_artifact_path(rel_path, root=self._data_root)
         raw = canonical_json_bytes(payload)
         _atomic_write_bytes(self._data_root / rel_path, raw)
@@ -1199,7 +1179,10 @@ class CalibrationStudyService:
                 _sha256_bytes(canonical_json_bytes(rec.to_dict())) != ref.sha256
                 or canonical_sha256(dict(rec.physical_parameters), exclude_keys=()) != rec.parameter_values_sha256
                 or ref.id != f"sel:{rec.selection_id}" or ref.role != "selection_record"
-                or ref.path != f"revisions/{content_revision}/selections/{rec.selection_id}.json"
+                or ref.path not in {
+                    f"revisions/{content_revision}/selections/{rec.selection_id}.json",
+                    f"revisions/{compact_hex(content_revision)}/selections/{rec.selection_id}.json",
+                }
                 or rec.content_revision != content_revision or rec.study_id != self.study_id
                 or len(set(rec.source_evaluation_ids)) != len(rec.source_evaluation_ids)
             ):
@@ -1534,7 +1517,7 @@ class CalibrationStudyService:
         }
         try:
             atomic_json(target, payload)
-            raw_bytes = target.read_bytes()
+            raw_bytes = io_path(target).read_bytes()
         except Exception as exc:
             raise MaterialStudyError(
                 "HOLDOUT_EXPOSURE_RECORD_FAILED",
@@ -2473,7 +2456,7 @@ class CalibrationStudyService:
         try:
             stage_dir = journal_path.parent
             _check_no_symlinks_under(stage_dir)
-            data = json.loads(journal_path.read_bytes())
+            data = json.loads(io_path(journal_path).read_bytes())
             manifest, root, _ = _derive_study_paths(data["destination_path"])
             if (
                 type(data["schema_version"]) is not int or data["schema_version"] != 1
@@ -2505,7 +2488,7 @@ class CalibrationStudyService:
 
     def _acquire_copy_lease(self, root: Path, stage: str) -> FileLock:
         self._check_copy_root(root)
-        lease = FileLock(root / "study.lock", timeout=0, thread_local=False)
+        lease = FileLock(io_path(root / "study.lock"), timeout=0, thread_local=False)
         try:
             lease.acquire()
         except Timeout as exc:
@@ -2514,16 +2497,16 @@ class CalibrationStudyService:
 
     @staticmethod
     def _check_copy_root(root: Path) -> None:
-        if root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction()):
+        if io_path(root).is_symlink() or (hasattr(root, "is_junction") and io_path(root).is_junction()):
             raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as.destination", {"path": str(root)})
         validate_relative_artifact_path("study.lock", root=root)
 
     def _copy_manifest_payload(self, path: Path, journal: Mapping[str, Any]) -> dict[str, Any]:
         manifest, _, relative = _derive_study_paths(journal["destination_path"])
         try:
-            if path.is_symlink():
+            if io_path(path).is_symlink():
                 raise ValueError("SYMLINK_MANIFEST_REJECTED")
-            raw = path.read_bytes()
+            raw = io_path(path).read_bytes()
             if _sha256_bytes(raw) != journal["manifest_sha256"]:
                 raise ValueError("DESTINATION_MANIFEST_DIGEST_MISMATCH")
             payload = json.loads(raw)
@@ -2544,7 +2527,7 @@ class CalibrationStudyService:
         self._copy_inventory_paths(inventory, root)
         for relative, expected in inventory.items():
             path = root / relative
-            if not path.is_file() or _sha256_file(path) != expected:
+            if not io_path(path).is_file() or _sha256_file(path) != expected:
                 raise MaterialStudyError("CORRUPT_ARTIFACT", stage, {"path": relative})
 
     @staticmethod
@@ -2558,7 +2541,7 @@ class CalibrationStudyService:
         })
 
     def _owns_copy_directory(self, journal: Mapping[str, Any], directory: Path) -> bool:
-        marker = self._copy_owner_marker(journal, directory)
+        marker = io_path(self._copy_owner_marker(journal, directory))
         return marker.is_file() and not marker.is_symlink() and marker.read_bytes() == self._copy_owner_digest(journal)
 
     def _publish_copy(self, journal_path: Path, journal: dict[str, Any]) -> None:
@@ -2566,13 +2549,13 @@ class CalibrationStudyService:
         root = Path(journal["destination_data_root"])
         stage = journal_path.parent / "data"
         tmp_manifest = journal_path.parent / "calibration.json.tmp"
-        payload = self._copy_manifest_payload(dest if dest.exists() else tmp_manifest, journal)
+        payload = self._copy_manifest_payload(dest if io_path(dest).exists() else tmp_manifest, journal)
         inventory = journal["expected_artifact_hashes"]
         paths = self._copy_inventory_paths(inventory, root)
         top_dirs = sorted({Path(relative).parts[0] for relative in paths})
-        if not dest.exists():
+        if not io_path(dest).exists():
             pending = journal["pending_path"]
-            if pending is not None and not (stage / pending).exists():
+            if pending is not None and not io_path(stage / pending).exists():
                 if not self._owns_copy_directory(journal, root / pending):
                     raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as.destination", {"path": pending})
                 journal["created_paths"] = sorted(set(journal["created_paths"]) | {
@@ -2582,8 +2565,8 @@ class CalibrationStudyService:
                 atomic_json(journal_path, journal)
             for name in top_dirs:
                 staged, target = stage / name, root / name
-                if staged.exists():
-                    if target.exists() or target.is_symlink():
+                if io_path(staged).exists():
+                    if io_path(target).exists() or io_path(target).is_symlink():
                         raise MaterialStudyError("DESTINATION_ALREADY_EXISTS", "save_as", {"path": str(target)})
                     self._verify_copy_inventory(
                         {path: sha for path, sha in inventory.items() if Path(path).parts[0] == name},
@@ -2592,7 +2575,7 @@ class CalibrationStudyService:
                     _atomic_write_bytes(self._copy_owner_marker(journal, staged), self._copy_owner_digest(journal))
                     journal["pending_path"] = name
                     atomic_json(journal_path, journal)
-                    os.rename(staged, target)
+                    os.rename(io_path(staged), io_path(target))
                 else:
                     if not self._owns_copy_directory(journal, target):
                         raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as.destination", {"path": name})
@@ -2608,10 +2591,10 @@ class CalibrationStudyService:
             issue = self._verify_ref(ref, root)
             if issue is not None:
                 raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as", {"artifact_id": ref.id, "issue": issue})
-        if not dest.exists():
+        if not io_path(dest).exists():
             # Windows rename and POSIX link both publish without replacing an existing manifest.
             if os.name == "nt":
-                os.rename(tmp_manifest, dest)
+                os.rename(io_path(tmp_manifest), io_path(dest))
             else:
                 os.link(tmp_manifest, dest)
 
@@ -2620,7 +2603,7 @@ class CalibrationStudyService:
         root = Path(journal["destination_data_root"])
         stage_dir = journal_path.parent
         stage = stage_dir / "data"
-        if dest.exists():
+        if io_path(dest).exists():
             self._copy_manifest_payload(dest, journal)
             return
         inventory = journal["expected_artifact_hashes"]
@@ -2633,18 +2616,18 @@ class CalibrationStudyService:
             created_paths.update(path for path in allowed if Path(path).parts[0] == pending)
         for relative in sorted(created_paths, key=lambda name: len(Path(name).parts), reverse=True):
             path = Path(relative)
-            if (stage / path.parts[0]).exists() or not self._owns_copy_directory(journal, root / path.parts[0]):
+            if io_path(stage / path.parts[0]).exists() or not self._owns_copy_directory(journal, root / path.parts[0]):
                 continue  # This subtree has not been moved from staging.
             target = root / path
             validate_relative_artifact_path(relative, root=root)
             if relative in inventory:
-                if target.is_file() and _sha256_file(target) == inventory[relative]:
-                    target.unlink()
-            elif target.is_dir():
+                if io_path(target).is_file() and _sha256_file(target) == inventory[relative]:
+                    io_path(target).unlink()
+            elif io_path(target).is_dir():
                 if len(path.parts) == 1:
-                    self._copy_owner_marker(journal, target).unlink()
+                    io_path(self._copy_owner_marker(journal, target)).unlink()
                 try:
-                    target.rmdir()
+                    io_path(target).rmdir()
                 except OSError:
                     pass  # Other files may now be present, and are outside this transaction.
 
@@ -2659,24 +2642,25 @@ class CalibrationStudyService:
         for name in paths:
             if "/" not in name:
                 marker = self._copy_owner_marker(journal, data / name)
-                if marker.is_file():
+                if io_path(marker).is_file():
                     if not self._owns_copy_directory(journal, marker.parent):
                         raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as.cleanup", {"path": str(marker)})
                     allowed.add(marker)
-        items = set(stage.rglob("*"))
+        walk_root = io_path(stage, recursive=True)
+        items = {stage / item.relative_to(walk_root) for item in walk_root.rglob("*")}
         if items - allowed:
             raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as.cleanup", {"reason": "UNOWNED_STAGE_PATHS"})
         for item in sorted(items - {journal_path}, key=lambda p: len(p.parts), reverse=True):
-            if item.is_dir():
-                item.rmdir()
+            if io_path(item).is_dir():
+                io_path(item).rmdir()
             else:
-                item.unlink()
-        journal_path.unlink(missing_ok=True)
+                io_path(item).unlink()
+        io_path(journal_path).unlink(missing_ok=True)
         stage.rmdir()
 
     @staticmethod
     def _copy_root_identity(root: Path) -> list[int]:
-        stat = root.stat()
+        stat = io_path(root).stat()
         return [stat.st_dev, stat.st_ino]
 
     def _owns_copy_root(self, journal: Mapping[str, Any], root: Path) -> bool:
@@ -2685,41 +2669,43 @@ class CalibrationStudyService:
         marker = self._copy_owner_marker(journal, root)
         # If marker creation failed, the rollback journal can still identify the directory created by mkdir.
         identity = journal.get("created_root_identity")
-        return (journal["state"] == "rollback_pending" and not marker.exists() and not marker.is_symlink()
+        return (journal["state"] == "rollback_pending" and not io_path(marker).exists() and not io_path(marker).is_symlink()
                 and bool(identity) and identity == self._copy_root_identity(root) and identity[1] != 0)
 
     def _remove_created_copy_root(self, journal: Mapping[str, Any]) -> bool:
         dest, root, _ = _derive_study_paths(journal["destination_path"])
-        if not journal["created_data_root"] or not root.exists():
+        if not journal["created_data_root"] or not io_path(root).exists():
             return True
-        if dest.exists() or root == dest.parent or not root.is_dir():
+        if io_path(dest).exists() or root == dest.parent or not io_path(root).is_dir():
             return False
         self._check_copy_root(root)
         marker = self._copy_owner_marker(journal, root)
         if not self._owns_copy_root(journal, root):
             return False
-        marked = marker.is_file()
+        marked = io_path(marker).is_file()
         # Remove only the transaction's empty dedicated root. A file from another owner
         # makes rmdir fail and leaves that owner’s data intact.
-        if any(path.name not in ("study.lock", marker.name) for path in root.iterdir()):
+        if any(path.name not in ("study.lock", marker.name) for path in io_path(root).iterdir()):
             return False
         lock_path = root / "study.lock"
         try:
-            if lock_path.exists():
-                with FileLock(lock_path, timeout=0, thread_local=False):
+            if io_path(lock_path).exists():
+                with FileLock(io_path(lock_path), timeout=0, thread_local=False):
                     pass
-                lock_path.unlink(missing_ok=True)
-            marker.unlink(missing_ok=True)
-            root.rmdir()
+                io_path(lock_path).unlink(missing_ok=True)
+            io_path(marker).unlink(missing_ok=True)
+            io_path(root).rmdir()
         except (Timeout, OSError):
-            if marked and root.is_dir() and not marker.exists():
+            if marked and io_path(root).is_dir() and not io_path(marker).exists():
                 _atomic_write_bytes(marker, self._copy_owner_digest(journal))
             return False
         return True
 
     def _retry_copy_rollback(self, dest: Path, root: Path) -> None:
         self._check_copy_root(root)
-        for journal_path in dest.parent.glob(".caemat-saveas-*/copy_journal.json"):
+        walk_parent = io_path(dest.parent, recursive=True)
+        for entry in walk_parent.glob(".caemat-saveas-*/copy_journal.json"):
+            journal_path = dest.parent / entry.relative_to(walk_parent)
             tx_id = journal_path.parent.name.removeprefix(".caemat-saveas-")
             if len(tx_id) != 32 or any(ch not in "0123456789abcdef" for ch in tx_id):
                 continue
@@ -2743,14 +2729,14 @@ class CalibrationStudyService:
             return
 
         # Earlier rollback could remove its stage while the destination lease was still held.
-        for marker in root.glob(".caemat-copy-*.owner"):
+        for marker in io_path(root).glob(".caemat-copy-*.owner"):
             tx_id = marker.name.removeprefix(".caemat-copy-").removesuffix(".owner")
             if len(tx_id) != 32 or any(ch not in "0123456789abcdef" for ch in tx_id):
                 continue
-            if marker.is_symlink() or (dest.parent / f".caemat-saveas-{tx_id}").exists():
+            if io_path(marker).is_symlink() or io_path(dest.parent / f".caemat-saveas-{tx_id}").exists():
                 continue
             try:
-                record = json.loads(marker.read_bytes())
+                record = json.loads(io_path(marker).read_bytes())
                 digest = record["manifest_sha256"]
                 if (
                     record["transaction_id"] == tx_id and record["study_id"] == self.study_id
@@ -2768,7 +2754,7 @@ class CalibrationStudyService:
             directories.append(root)
         for directory in directories:
             if self._owns_copy_directory(journal, directory):
-                self._copy_owner_marker(journal, directory).unlink()
+                io_path(self._copy_owner_marker(journal, directory)).unlink()
 
     def save_as(
         self,
@@ -2783,7 +2769,7 @@ class CalibrationStudyService:
                 "INVALID_PATH", "save_as",
                 {"reason": "CANNOT_SAVE_AS_INTO_SELF", "destination": str(dest_manifest)},
             )
-        if dest_manifest.exists():
+        if io_path(dest_manifest).exists():
             raise MaterialStudyError("DESTINATION_ALREADY_EXISTS", "save_as", {"destination": str(dest_manifest)})
 
         with self._state_lock:
@@ -2833,9 +2819,9 @@ class CalibrationStudyService:
                 })
 
         try:
-            if dest_data_root != dest_manifest.parent and dest_data_root.exists():
+            if dest_data_root != dest_manifest.parent and io_path(dest_data_root).exists():
                 self._retry_copy_rollback(dest_manifest, dest_data_root)
-                if dest_data_root.exists():
+                if io_path(dest_data_root).exists():
                     raise MaterialStudyError("DESTINATION_ALREADY_EXISTS", "save_as", {"destination": str(dest_manifest)})
             progress("started")
             progress("verifying_source")
@@ -2846,19 +2832,19 @@ class CalibrationStudyService:
                 if issue is not None:
                     raise MaterialStudyError("CORRUPT_ARTIFACT", "save_as", {"artifact_id": ref.id, "issue": issue})
                 inventory[ref.path] = ref.sha256
-            for path in (src_data_root / "campaigns").glob("*.json"):
-                inventory[path.relative_to(src_data_root).as_posix()] = _sha256_file(path)
+            for path in io_path(src_data_root / "campaigns").glob("*.json"):
+                inventory[f"campaigns/{path.name}"] = _sha256_file(path)
             self._copy_inventory_paths(inventory, dest_data_root)
 
             progress("staging_copy")
-            stage_dir.mkdir(parents=True, exist_ok=False)
+            io_path(stage_dir).mkdir(parents=True, exist_ok=False)
             stage_created = True
-            tmp_data_dir.mkdir()
+            io_path(tmp_data_dir).mkdir()
             atomic_json(journal_path, journal)
             for relative in inventory:
                 target = tmp_data_dir / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src_data_root / relative, target)
+                io_path(target.parent).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(io_path(src_data_root / relative), io_path(target))
             self._verify_copy_inventory(inventory, tmp_data_dir, stage="save_as.staged")
             dest_payload = {**src_manifest, "data_root": dest_data_rel}
             atomic_json(tmp_manifest_path, dest_payload)
@@ -2873,7 +2859,7 @@ class CalibrationStudyService:
             atomic_json(journal_path, journal)
 
             if dest_data_root != dest_manifest.parent:
-                dest_data_root.mkdir(exist_ok=False)
+                io_path(dest_data_root).mkdir(exist_ok=False)
                 journal["created_data_root"] = True
                 journal["created_root_identity"] = self._copy_root_identity(dest_data_root)
                 _atomic_write_bytes(
@@ -2961,7 +2947,7 @@ class CalibrationStudyService:
             ext_status = "unknown"
             if ext_path_str:
                 ext_p = Path(ext_path_str)
-                if not ext_p.is_file():
+                if not io_path(ext_p).is_file():
                     ext_status = "missing"
                 elif _sha256_file(ext_p) == exp.source_ref.sha256:
                     ext_status = "unchanged"
@@ -2986,7 +2972,7 @@ class CalibrationStudyService:
             if issue is not None:
                 corrupt_count += 1
 
-        disk_changed = (not self._path.is_file()) or (_sha256_file(self._path) != doc_rev)
+        disk_changed = (not io_path(self._path).is_file()) or (_sha256_file(self._path) != doc_rev)
         applicability = {
             "can_evaluate": corrupt_count == 0 and not disk_changed,
             "corrupt_artifact_count": corrupt_count,
@@ -3011,11 +2997,11 @@ class CalibrationStudyService:
     ) -> RelinkReceipt:
         with self._state_lock:
             self._check_writable_and_cas(expected_revision, "relink_source")
-            new_p = Path(new_path).resolve()
-            if not new_p.is_file():
+            new_p = resolve_path(Path(new_path))
+            if not io_path(new_p).is_file():
                 raise MaterialStudyError("INVALID_PATH", "relink_source", {"reason": "FILE_NOT_FOUND", "path": str(new_p)})
             new_sha = _sha256_file(new_p)
-            new_size = new_p.stat().st_size
+            new_size = io_path(new_p).stat().st_size
 
             matched_exp_ids: list[str] = []
             expected_sha: str | None = None
@@ -3062,26 +3048,28 @@ class CalibrationStudyService:
     def inspect_recovery(self, *, destination: str | Path | None = None) -> RecoveryReport:
         search_dirs = [self._path.parent]
         if destination is not None:
-            dest_p = Path(destination).resolve()
-            parent = dest_p if dest_p.is_dir() else dest_p.parent
+            dest_p = resolve_path(Path(destination))
+            parent = dest_p if io_path(dest_p).is_dir() else dest_p.parent
             if parent not in search_dirs:
                 search_dirs.append(parent)
 
         transactions: list[dict[str, Any]] = []
         recoverable_copy = False
         for sdir in search_dirs:
-            if not sdir.is_dir():
+            walk_dir = io_path(sdir, recursive=True)
+            if not walk_dir.is_dir():
                 continue
-            for jpath in sorted((
-                *sdir.glob(".caemat-saveas-*/copy_journal.json"), *sdir.glob(".caemat-saveas-*.json"),
+            for entry in sorted((
+                *walk_dir.glob(".caemat-saveas-*/copy_journal.json"), *walk_dir.glob(".caemat-saveas-*.json"),
             )):
+                jpath = sdir / entry.relative_to(walk_dir)
                 try:
                     if jpath.name == "copy_journal.json":
                         transaction_id = jpath.parent.name.removeprefix(".caemat-saveas-")
                         jdata = self._load_copy_journal(jpath, transaction_id)
                         recoverable_copy = True
                     else:
-                        jdata = json.loads(jpath.read_bytes())
+                        jdata = json.loads(io_path(jpath).read_bytes())
                         jdata["corrupt_journal"] = "LEGACY_COPY_OWNERSHIP_AND_DIGEST_UNVERIFIABLE"
                     jdata["journal_path"] = str(jpath)
                     transactions.append(jdata)
@@ -3110,11 +3098,11 @@ class CalibrationStudyService:
 
     def _campaign_records(self) -> dict[str, Any]:
         records = dict(self._manifest.get("campaigns", {}))
-        for path in (self._data_root / "campaigns").glob("*.json"):
+        for path in io_path(self._data_root / "campaigns").glob("*.json"):
             if path.stem in records:
                 continue
             try:
-                raw = json.loads(path.read_bytes())
+                raw = json.loads(io_path(path).read_bytes())
                 if (
                     raw["campaign_id"] == path.stem
                     and raw["content_revision"] in self._manifest["revisions"]
@@ -3165,8 +3153,8 @@ class CalibrationStudyService:
             # Locate matching SaveAs transaction journal
             search_dirs = [self._path.parent]
             if destination is not None:
-                dest_p = Path(destination).resolve()
-                parent = dest_p if dest_p.is_dir() else dest_p.parent
+                dest_p = resolve_path(Path(destination))
+                parent = dest_p if io_path(dest_p).is_dir() else dest_p.parent
                 if parent not in search_dirs:
                     search_dirs.append(parent)
 
@@ -3174,11 +3162,11 @@ class CalibrationStudyService:
                 raise MaterialStudyError("RECOVERY_TRANSACTION_NOT_FOUND", "recover", {"transaction_id": transaction_id})
             journal_path = next(
                 (path for parent in search_dirs
-                 if (path := parent / f".caemat-saveas-{transaction_id}" / "copy_journal.json").is_file()),
+                 if io_path(path := parent / f".caemat-saveas-{transaction_id}" / "copy_journal.json").is_file()),
                 None,
             )
             if journal_path is None:
-                if any((parent / f".caemat-saveas-{transaction_id}.json").is_file() for parent in search_dirs):
+                if any(io_path(parent / f".caemat-saveas-{transaction_id}.json").is_file() for parent in search_dirs):
                     raise MaterialStudyError(
                         "CORRUPT_ARTIFACT", "recover", {"reason": "LEGACY_COPY_OWNERSHIP_AND_DIGEST_UNVERIFIABLE"},
                     )
@@ -3187,31 +3175,31 @@ class CalibrationStudyService:
             journal = self._load_copy_journal(journal_path, transaction_id)
             dest = Path(journal["destination_path"])
             root = Path(journal["destination_data_root"])
-            if action == "finish_save_as" and not root.is_dir():
+            if action == "finish_save_as" and not io_path(root).is_dir():
                 self._copy_manifest_payload(journal_path.parent / "calibration.json.tmp", journal)
-                root.mkdir(exist_ok=False)
+                io_path(root).mkdir(exist_ok=False)
                 journal["created_data_root"] = root != dest.parent
                 if journal["created_data_root"]:
                     _atomic_write_bytes(self._copy_owner_marker(journal, root), self._copy_owner_digest(journal))
                 atomic_json(journal_path, journal)
             lease = None
-            if root.is_dir() and not (root == self._data_root and self._lease is not None):
+            if io_path(root).is_dir() and not (root == self._data_root and self._lease is not None):
                 lease = self._acquire_copy_lease(root, "recover")
             try:
                 if action == "finish_save_as":
                     self._publish_copy(journal_path, journal)
                 else:
-                    if journal["created_data_root"] and not dest.exists():
+                    if journal["created_data_root"] and not io_path(dest).exists():
                         journal["state"] = "rollback_pending"
                         atomic_json(journal_path, journal)
                     self._discard_copy(journal_path, journal)
-                if dest.is_file():
+                if io_path(dest).is_file():
                     self._clean_copy_markers(journal)
                     self._clean_copy_stage(journal_path, journal)
             finally:
                 if lease is not None:
                     lease.release()
-            if action == "discard_incomplete_copy" and journal_path.is_file():
+            if action == "discard_incomplete_copy" and io_path(journal_path).is_file():
                 if not self._remove_created_copy_root(journal):
                     raise MaterialStudyError(
                         "DESTINATION_ALREADY_EXISTS", "recover", {"reason": "ROLLBACK_PENDING", "path": str(root)},
@@ -3258,7 +3246,7 @@ class CalibrationStudyService:
                 for e in rev_exps
             ]
 
-            dest_p = Path(destination).expanduser().resolve()
+            dest_p = resolve_path(Path(destination).expanduser())
             plan = adapter.export(eval_payload, destination=dest_p)
 
             export_artifacts: list[ArtifactRefV1] = []
@@ -3283,7 +3271,7 @@ class CalibrationStudyService:
                     if dest_p.suffix:
                         _atomic_write_bytes(dest_p, content_bytes)
                     else:
-                        dest_p.mkdir(parents=True, exist_ok=True)
+                        io_path(dest_p).mkdir(parents=True, exist_ok=True)
                         _atomic_write_bytes(dest_p / rel_name, content_bytes)
                 elif not dest_p.suffix:
                     _atomic_write_bytes(dest_p / rel_name, content_bytes)

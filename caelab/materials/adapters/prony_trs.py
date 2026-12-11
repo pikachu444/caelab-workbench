@@ -6,16 +6,15 @@ import hashlib
 import importlib.metadata
 import marshal
 import math
-import os
 from pathlib import Path
 import sys
-import tempfile
 import threading
 import uuid
 from typing import Any
 
 import numpy as np
 
+from caelab._file_io import atomic_write_bytes as _atomic_write_bytes, io_path
 from caelab.artifact_refs import (
     ArtifactOwner,
     ArtifactRefV1,
@@ -174,27 +173,6 @@ def _adapter_implementation_sha256() -> str:
         },
         exclude_keys=(),
     )
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _default_b3_parameters() -> tuple[ParameterSpec, ...]:
@@ -1083,7 +1061,7 @@ class PronyTRSAdapter:
             "revision": PYVISCO_REVISION,
         }
         prov_ref = rcache.get("shared_prov_ref") if (rcache is not None and is_ephemeral) else None
-        if prov_ref is None or not (data_root / prov_ref.path).is_file():
+        if prov_ref is None or not io_path(data_root / prov_ref.path).is_file():
             prov_rel = (
                 "artifacts/pyvisco-provenance-_shared.json"
                 if (rcache is not None and is_ephemeral)
@@ -1308,7 +1286,7 @@ class PronyTRSAdapter:
 
                 def _save_pred_npy(rel: str, aid: str, role: str, arr: np.ndarray) -> ArtifactRefV1:
                     sha = write_safe_npy_v2(rel, arr, root=data_root)
-                    size = (data_root / rel).stat().st_size
+                    size = io_path(data_root / rel).stat().st_size
                     return ArtifactRefV1(
                         id=aid,
                         role=role,
@@ -1336,7 +1314,7 @@ class PronyTRSAdapter:
                 shared_key = (exp.experiment_id, exp.experiment_revision, ch.observable_id)
                 shared_refs_cache = rcache.setdefault("shared_pred_refs", {}) if rcache is not None else None
                 cached_triplet = shared_refs_cache.get(shared_key) if shared_refs_cache is not None else None
-                if cached_triplet is not None and all((data_root / r.path).is_file() for r in cached_triplet):
+                if cached_triplet is not None and all(io_path(data_root / r.path).is_file() for r in cached_triplet):
                     ind_ref, sk_ref, mask_ref = (_track(r) for r in cached_triplet)
                 elif shared_refs_cache is not None:
                     rev_tag = exp.experiment_revision[:16]

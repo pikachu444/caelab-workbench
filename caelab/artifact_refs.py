@@ -11,11 +11,12 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
-import tempfile
 from types import MappingProxyType
 from typing import Any
 
 import numpy as np
+
+from caelab._file_io import atomic_write_bytes, io_path, resolve_path
 import numpy.lib.format as npy_format
 
 __all__ = [
@@ -217,6 +218,7 @@ def canonical_sha256(obj: Any, *, exclude_keys: Sequence[str] = ("content_sha256
 
 
 def _check_not_reparse_or_symlink(candidate: Path, display_path: str) -> None:
+    candidate = io_path(candidate)
     try:
         st = os.lstat(candidate)
     except FileNotFoundError:
@@ -259,7 +261,7 @@ def validate_relative_artifact_path(path: str, root: Path | None = None) -> str:
 
     if root is not None:
         root_path = Path(root)
-        root_resolved = root_path.resolve()
+        root_resolved = resolve_path(root_path)
         cur_raw = root_path
         cur_res = root_resolved
         for part in parts:
@@ -268,7 +270,7 @@ def validate_relative_artifact_path(path: str, root: Path | None = None) -> str:
             _check_not_reparse_or_symlink(cur_raw, path)
             if cur_res != cur_raw:
                 _check_not_reparse_or_symlink(cur_res, path)
-        target_resolved = cur_raw.resolve()
+        target_resolved = resolve_path(cur_raw)
         if not target_resolved.is_relative_to(root_resolved):
             raise ValueError(f"Artifact path escapes root {str(root_resolved)!r}: {path!r}")
 
@@ -352,7 +354,7 @@ def _resolve_npy_path(path: str | Path, root: Path | None) -> Path:
             raise ValueError(f"Path must not contain '..': {path!r}")
         if root is not None:
             rel = validate_relative_artifact_path(path, root=root)
-            return Path(root).resolve() / PurePosixPath(rel)
+            return resolve_path(Path(root)) / PurePosixPath(rel)
         p = Path(path)
     elif isinstance(path, Path):
         if "\x00" in str(path):
@@ -367,8 +369,8 @@ def _resolve_npy_path(path: str | Path, root: Path | None) -> Path:
                 if path_abs.is_relative_to(root_abs):
                     rel_posix = path_abs.relative_to(root_abs).as_posix()
                     validate_relative_artifact_path(rel_posix, root=root_abs)
-                    return root_abs.resolve() / PurePosixPath(rel_posix)
-                root_resolved = root_path.resolve()
+                    return resolve_path(root_abs) / PurePosixPath(rel_posix)
+                root_resolved = resolve_path(root_path)
                 if path_abs.is_relative_to(root_resolved):
                     rel_posix = path_abs.relative_to(root_resolved).as_posix()
                     validate_relative_artifact_path(rel_posix, root=root_resolved)
@@ -376,7 +378,7 @@ def _resolve_npy_path(path: str | Path, root: Path | None) -> Path:
                 raise ValueError(f"Path {str(path)!r} escapes root {str(root_resolved)!r}")
             rel_posix = path.as_posix()
             validate_relative_artifact_path(rel_posix, root=root_path)
-            return root_path.resolve() / PurePosixPath(rel_posix)
+            return resolve_path(root_path) / PurePosixPath(rel_posix)
         p = path
     else:
         raise ValueError("path must be a str or pathlib.Path")
@@ -407,31 +409,13 @@ def write_safe_npy_v2(path: str | Path, arr: Any, *, root: Path | None = None) -
     payload = buf.getvalue()
     file_sha256 = hashlib.sha256(payload).hexdigest()
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
+    atomic_write_bytes(target, payload)
     return file_sha256
 
 
 def read_safe_npy_v2(path: str | Path, *, root: Path | None = None) -> np.ndarray:
     """Safely load a .npy array with allow_pickle=False, strict dtype (<f8/<i8/|b1), and finiteness checks."""
-    target = _resolve_npy_path(path, root)
+    target = io_path(_resolve_npy_path(path, root))
     if not target.is_file():
         raise ValueError(f"Artifact .npy file does not exist or is not a regular file: {str(target)!r}")
 

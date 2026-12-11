@@ -10,6 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import QRect, Qt
@@ -26,7 +28,7 @@ def app():
 
 
 def _pump(app, window, predicate, timeout=15):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled_timeout(timeout)
     while time.monotonic() < deadline:
         app.processEvents()
         window.refresh_runs()

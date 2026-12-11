@@ -16,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 from caelab.workbench import Workbench
 from caelab.connections import PROGRAMS, LaunchRequest, ProgramStatus
 
@@ -144,7 +146,7 @@ def _project(tmp_path, source):
 
 
 def _wait(wb, project, identifier, timeout=30):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled_timeout(timeout)
     while time.monotonic() < deadline:
         run = next(item for item in wb.native_runs(project) if item.id == identifier)
         if run.finished_at:
@@ -210,7 +212,7 @@ print(stage + ' process ended', flush=True)
 
 
 def _await_stage(wb, project, identifier, name):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + scaled_timeout(10)
     while time.monotonic() < deadline:
         run = next(item for item in wb.native_runs(project) if item.id == identifier)
         if any(stage["name"] == name and stage["state"] == "running" for stage in run.snapshot.get("stages", [])):
@@ -232,7 +234,7 @@ def test_radioss_stage_failure_stops_pipeline_and_keeps_receipts(tmp_path, radio
     wb, project, node = _project(tmp_path, source)
     radioss_probe["mode"] = mode
     try:
-        submitted = wb.submit_native(project, node.id, timeout=10)
+        submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(10))
         run = _wait(wb, project, submitted.id)
         assert run.state == "failed" and run.error
         assert (run.workdir / "probe-events.txt").read_text().splitlines() == expected_stages
@@ -288,7 +290,7 @@ def test_starter_warning_continues_engine_and_survives_reopen(tmp_path, radioss_
     wb, project, node = _project(tmp_path, _input_pair(tmp_path / "source"))
     radioss_probe["mode"] = "starter_warning"
     try:
-        submitted = wb.submit_native(project, node.id, timeout=10)
+        submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(10))
         run = _wait(wb, project, submitted.id)
         assert run.state == "completed", run.error
         assert run.parse_state == "partial"
@@ -319,7 +321,7 @@ def test_radioss_cancel_owns_each_stage_and_does_not_run_next(tmp_path, radioss_
     wb, project, node = _project(tmp_path, _input_pair(tmp_path / "source"))
     radioss_probe["mode"] = stage_name + "_wait"
     try:
-        submitted = wb.submit_native(project, node.id, timeout=20)
+        submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(20))
         _await_stage(wb, project, submitted.id, stage_name)
         assert wb.cancel_native_run(submitted.id)
         run = _wait(wb, project, submitted.id)
@@ -350,7 +352,7 @@ def test_radioss_timeout_is_terminal_and_releases_run_for_retry(tmp_path, radios
         submitted = wb.submit_native(project, node.id, timeout=.5)
         running = _await_stage(wb, project, submitted.id, stage_name)
         heartbeat = running.workdir / (stage_name + "-heartbeat")
-        ready_deadline = time.monotonic() + 10
+        ready_deadline = time.monotonic() + scaled_timeout(10)
         while not heartbeat.is_file() or not heartbeat.read_bytes():
             assert time.monotonic() < ready_deadline, "Solver probe did not start"
             time.sleep(.01)
@@ -377,7 +379,7 @@ def test_radioss_timeout_is_terminal_and_releases_run_for_retry(tmp_path, radios
         assert "output" not in project.nodes[node.id].files
         old_files = {name: (failed.workdir / name).read_bytes() for name in ("job.json", "job.log")}
         radioss_probe["mode"] = "normal"
-        retried = wb.submit_native(project, node.id, timeout=10)
+        retried = wb.submit_native(project, node.id, timeout=scaled_timeout(10))
         completed = _wait(wb, project, retried.id)
         assert completed.state == "completed" and completed.parse_state == "partial"
         assert wb.selected_native_run(project, node.id).id == completed.id
@@ -397,7 +399,7 @@ def test_radioss_rerun_keeps_old_snapshot_and_detects_include_and_engine_changes
     source = _input_pair(tmp_path / "source")
     wb, project, node = _project(tmp_path, source)
     try:
-        first = _wait(wb, project, wb.submit_native(project, node.id, timeout=10).id)
+        first = _wait(wb, project, wb.submit_native(project, node.id, timeout=scaled_timeout(10)).id)
         assert first.state == "completed" and first.parse_state == "partial"
         saved_include = (first.workdir / "material.inc").read_bytes()
         saved_engine = (first.workdir / "independent_case_0001.rad").read_bytes()
@@ -406,7 +408,7 @@ def test_radioss_rerun_keeps_old_snapshot_and_detects_include_and_engine_changes
             assert wb.selected_native_run(project, node.id).stale
         assert (first.workdir / "material.inc").read_bytes() == saved_include
         assert (first.workdir / "independent_case_0001.rad").read_bytes() == saved_engine
-        second = _wait(wb, project, wb.submit_native(project, node.id, timeout=10).id)
+        second = _wait(wb, project, wb.submit_native(project, node.id, timeout=scaled_timeout(10)).id)
         assert second.state == "completed" and not second.stale
         assert second.id != first.id and second.workdir != first.workdir
         assert (second.workdir / "material.inc").read_bytes() != saved_include
@@ -420,13 +422,13 @@ def test_registered_starter_change_is_rejected_before_launch_until_reregistered(
     wb, project, node = _project(tmp_path, source)
     try:
         source.write_bytes(source.read_bytes() + b"# changed since Workbench registered this source\n")
-        failed = _wait(wb, project, wb.submit_native(project, node.id, timeout=10).id)
+        failed = _wait(wb, project, wb.submit_native(project, node.id, timeout=scaled_timeout(10)).id)
         assert failed.state == "failed" and failed.error
         assert not (failed.workdir / "probe-events.txt").exists()
         assert not any(stage["started_at"] for stage in failed.snapshot.get("stages", []))
         wb.set_node_file(project, node.id, source,
                          units={"mass": "Mg", "length": "mm", "time": "s"}, unit_source="explicit input")
-        completed = _wait(wb, project, wb.submit_native(project, node.id, timeout=10).id)
+        completed = _wait(wb, project, wb.submit_native(project, node.id, timeout=scaled_timeout(10)).id)
         assert completed.state == "completed" and completed.input_revision == _sha(source)
     finally:
         wb.close()
@@ -440,7 +442,7 @@ def test_normal_exit_cannot_validate_a_run_that_modified_its_execution_input(tmp
     wb, project, node = _project(tmp_path, source)
     radioss_probe["mode"] = "engine_mutates_input"
     try:
-        run = _wait(wb, project, wb.submit_native(project, node.id, timeout=10).id)
+        run = _wait(wb, project, wb.submit_native(project, node.id, timeout=scaled_timeout(10)).id)
         assert [(stage["name"], stage["returncode"]) for stage in run.snapshot["stages"]] == [
             ("starter", 0), ("engine", 0)]
         assert run.state == "failed" and "material.inc" in run.error
@@ -475,7 +477,7 @@ def test_actual_radioss_workbench_two_stage_inputs_outputs_and_history(tmp_path,
     source = source.resolve()
     wb, project, node = _project(tmp_path, source)
     try:
-        submitted = wb.submit_native(project, node.id, timeout=60)
+        submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(60))
         run = _wait(wb, project, submitted.id, timeout=65)
         assert run.state == "completed", run.error + "\n" + Path(run.log_path).read_text(errors="replace")
         assert [(stage["name"], stage["state"], stage["returncode"])

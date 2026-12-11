@@ -25,6 +25,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 from caelab.connections import PROGRAMS, ProgramStatus
 from caelab.mdo.constraints import ConstraintSpec
 from caelab.mdo.doe import DOEConfig
@@ -147,7 +149,7 @@ def _execute_calculix_run(wb: Workbench, project, node_id: str, timeout: float =
     """Execute CalculiX natively via Workbench or via WSL ccx + RunStore receipt on Windows."""
     if _native_ccx_path() is not None:
         submitted = wb.submit_native(project, node_id, timeout=timeout)
-        deadline = time.monotonic() + timeout + 10.0
+        deadline = time.monotonic() + scaled_timeout(timeout) + 10.0
         while time.monotonic() < deadline:
             run = next(r for r in wb.native_runs(project, node_id) if r.id == submitted.id)
             if run.finished_at:
@@ -200,7 +202,7 @@ def _execute_calculix_run(wb: Workbench, project, node_id: str, timeout: float =
 
 
 def _wait_native_run(wb: Workbench, project, run_id: str, timeout: float = 120.0) -> NativeRun:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled_timeout(timeout)
     while time.monotonic() < deadline:
         run = next(item for item in wb.native_runs(project) if item.id == run_id)
         if run.finished_at:
@@ -1319,14 +1321,14 @@ def test_uc3_elastomer_gasket_prony_wlf_material_study(tmp_path: Path, monkeypat
         assert win.badge_hold.text() == "보류: 미확인"
 
         win.on_optimize()
-        assert win.wait_for_idle(timeout=240.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(240.0))
         assert win._active_eval_artifact is not None
         assert win._active_eval_artifact.assessment.objective["fit_loss"] <= 1e-6
         assert win.badge_fit.text() == "학습: 적합"
 
         # Confirm holdout (50°C)
         win.on_confirm_holdout()
-        assert win.wait_for_idle(timeout=60.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(60.0))
         assert win.badge_hold.text() == "보류: 적합"
 
         # Export calibrated report & verify Prony/WLF + equilibrium modulus
@@ -1414,7 +1416,7 @@ def _install_wsl_batch_ccx_bridge(wb: Workbench) -> None:
 
 def _wait_mdo_batch(app, service, timeout: float = 300.0) -> None:
     """Wait until an active MDO batch finishes while pumping Qt events."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled_timeout(timeout)
     while service.active_batch_id is not None:
         if time.monotonic() >= deadline:
             raise TimeoutError(f"MDO batch {service.active_batch_id} did not finish within {timeout:.1f}s")

@@ -6,15 +6,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import math
-import os
 from pathlib import Path
-import tempfile
 import threading
 import uuid
 from typing import Any
 
 import numpy as np
 
+from caelab._file_io import atomic_write_bytes as _atomic_write_bytes, io_path
 from caelab.artifact_refs import (
     ArtifactRefV1,
     ProducerIdentity,
@@ -73,27 +72,6 @@ _PRODUCER = ProducerIdentity(id="caelab.materials.evaluator", version="1.0.0")
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _write_json_artifact(
@@ -356,7 +334,7 @@ def _persist_channel_residual_arrays(
 
         def _save(rel: str, aid: str, role: str, arr: np.ndarray) -> ArtifactRefV1:
             sha = write_safe_npy_v2(rel, arr, root=data_root)
-            size = (data_root / rel).stat().st_size
+            size = io_path(data_root / rel).stat().st_size
             return ArtifactRefV1(
                 id=aid,
                 role=role,
@@ -373,7 +351,7 @@ def _persist_channel_residual_arrays(
         exp_rev = experiments[comp.experiment_id].experiment_revision if (experiments and comp.experiment_id in experiments) else ""
         skey = (comp.id, comp.sample_weights_policy, exp_rev)
         cached_triple = shared_res_cache.get(skey) if shared_res_cache is not None else None
-        if cached_triple is not None and all((data_root / r.path).is_file() for r in cached_triple):
+        if cached_triple is not None and all(io_path(data_root / r.path).is_file() for r in cached_triple):
             coords_ref, obs_ref, wt_ref = cached_triple
         elif shared_res_cache is not None and exp_rev:
             rev_tag = exp_rev[:12]
@@ -594,8 +572,8 @@ def compute_svd_identifiability(
         finally:
             import shutil
 
-            shutil.rmtree(data_root / "arrays" / "predictions" / tmp_eval_id, ignore_errors=True)
-            (data_root / "artifacts" / f"pyvisco-provenance-{tmp_eval_id}.json").unlink(missing_ok=True)
+            shutil.rmtree(io_path(data_root / "arrays" / "predictions" / tmp_eval_id, recursive=True), ignore_errors=True)
+            io_path(data_root / "artifacts" / f"pyvisco-provenance-{tmp_eval_id}.json").unlink(missing_ok=True)
 
     space_inputs = {v.id: base_physical[v.id] for v in space.independent_variables}
     x0 = space.encode(space_inputs, purpose="optimizer").vector

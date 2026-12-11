@@ -45,6 +45,8 @@ else:
     )
     command = r"""
 $ErrorActionPreference = 'Stop'
+# Same guard as the launcher's first lines; the probe loads only its functions.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $tokens = $null
 $parseErrors = $null

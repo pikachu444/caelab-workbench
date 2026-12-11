@@ -58,7 +58,8 @@ def test_mdo_studio_window_creation(app):
     win.close()
 
 
-def test_mdo_studio_theme_toggle(app):
+def test_mdo_studio_theme_toggle(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "theme.ini"))
     win = MDOStudioWindow()
     initial_mode = win.is_dark
 

@@ -798,7 +798,7 @@ class JobManager:
                 folder.mkdir(parents=True)
                 created_folder = True
                 check_deadline()
-                remaining = max(0.0, deadline - time.monotonic())
+                remaining = min(wait_budget, max(0.0, deadline - time.monotonic()))
                 operation_lock = FileLock(artifact_path(folder, "operation.lock"), timeout=remaining, thread_local=False)
                 try:
                     operation_lock.acquire()

@@ -35,6 +35,9 @@ from PySide6.QtWidgets import (
     QTreeWidget,
 )
 
+from timeout_helpers import scaled_timeout
+
+from caelab._file_io import io_path
 from caelab.materials import (
     CalibrationStudyService,
     ComparisonSpec,
@@ -321,7 +324,7 @@ def test_gui_prony_workflow_plots_tables_holdout_seal_and_theme_toggle(
 
         # 1) Single exploration evaluation
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(30.0))
         assert win.history_table.rowCount() == 1
         assert win.badge_hold.text() == "보류: 미확인"
         for r in range(win.channel_summary_table.rowCount()):
@@ -329,7 +332,7 @@ def test_gui_prony_workflow_plots_tables_holdout_seal_and_theme_toggle(
 
         # 2) Optimization campaign in worker thread
         win.on_optimize()
-        assert win.wait_for_idle(timeout=240.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(240.0))
         assert win._active_eval_artifact is not None
         assert win._active_eval_artifact.assessment.objective["fit_loss"] <= 1e-8
         assert win.badge_fit.text() == "학습: 적합"
@@ -375,7 +378,7 @@ def test_gui_prony_workflow_plots_tables_holdout_seal_and_theme_toggle(
 
         # 3) Explicit Confirmation Holdout
         win.on_confirm_holdout()
-        assert win.wait_for_idle(timeout=60.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(60.0))
         assert win.badge_hold.text() == "보류: 적합"
         assert win.service.snapshot().content_revision == revision
         confirmation = win._active_eval_artifact
@@ -398,7 +401,7 @@ def test_gui_prony_workflow_plots_tables_holdout_seal_and_theme_toggle(
                 break
         assert win._active_eval_artifact.execution_phase == "exploration"
         win.on_confirm_holdout()
-        assert win.wait_for_idle(timeout=60.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(60.0))
         assert win._active_eval_artifact.selection_ref == confirmation.selection_ref
         win.service.configure = orig_configure
 
@@ -475,7 +478,7 @@ def test_gui_close_cancels_active_worker_and_readonly_without_pyvisco(
     win = MaterialStudyWindow(study_path=study_path)
     try:
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30.0)
+        assert win.wait_for_idle(timeout=scaled_timeout(30.0))
         win.on_save_study()
     finally:
         win.close()
@@ -534,7 +537,7 @@ def test_gui_close_cancels_active_worker_and_readonly_without_pyvisco(
     # The close can arrive before the standalone evaluation publishes its operation ID.
     close_win.close()
     assert not close_win._closed
-    assert close_win.wait_for_idle(timeout=15.0)
+    assert close_win.wait_for_idle(timeout=scaled_timeout(15.0))
     app.processEvents()
     assert close_win._closed
     # Lock must have been released so opening writable again succeeds immediately
@@ -551,7 +554,7 @@ def test_gui_drafts_failed_history_and_selected_view_state(tmp_path: Path, monke
     monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, message: messages.append(message))
     try:
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         good_id = win._selected_eval_id
         assert win.ax_resid.get_legend() is not None
 
@@ -562,7 +565,7 @@ def test_gui_drafts_failed_history_and_selected_view_state(tmp_path: Path, monke
             patch.setattr(prony_trs.PronyTRSAdapter, "execute", fail_execute)
             win.param_table.item(0, 1).setText("91")
             win.on_evaluate()
-            assert win.wait_for_idle(timeout=30)
+            assert win.wait_for_idle(timeout=scaled_timeout(30))
         assert win._selected_eval_id == good_id
         assert "실패" in win.status_bar.currentMessage() and "완료" not in win.status_bar.currentMessage()
 
@@ -570,7 +573,7 @@ def test_gui_drafts_failed_history_and_selected_view_state(tmp_path: Path, monke
 
         def wait_for_cancel(*args, cancel_event, **kwargs):
             began.set()
-            if not cancel_event.wait(timeout=10):
+            if not cancel_event.wait(timeout=scaled_timeout(10)):
                 raise AssertionError("evaluation did not receive cancellation")
             raise MaterialStudyError("CANCELLED", "test")
 
@@ -578,9 +581,9 @@ def test_gui_drafts_failed_history_and_selected_view_state(tmp_path: Path, monke
             patch.setattr(prony_trs.PronyTRSAdapter, "execute", wait_for_cancel)
             win.param_table.item(0, 1).setText("92")
             win.on_evaluate()
-            assert began.wait(timeout=10)
+            assert began.wait(timeout=scaled_timeout(10))
             win.on_cancel()
-            assert win.wait_for_idle(timeout=30)
+            assert win.wait_for_idle(timeout=scaled_timeout(30))
         assert win._selected_eval_id == good_id
         assert "취소" in win.status_bar.currentMessage() and "완료" not in win.status_bar.currentMessage()
         win.history_table.selectRow(1)
@@ -743,7 +746,7 @@ def test_gui_save_as_persists_draft_and_view_in_copy_only(tmp_path: Path, monkey
     win = MaterialStudyWindow(study_path=original)
     try:
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         first_id = win._selected_eval_id
         last = win.service.evaluate(
             {"E0": 95}, expected_revision=win.service.snapshot().document_revision, cache_policy="refresh"
@@ -762,7 +765,7 @@ def test_gui_save_as_persists_draft_and_view_in_copy_only(tmp_path: Path, monkey
         win.param_table.item(0, 1).setText("91")
         win.comparison_table.item(0, 7).setText("0.001")
         win.on_save_as_study()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         assert not warnings
         assert not win._draft_dirty
         assert win.service.path == copy_path
@@ -799,7 +802,7 @@ def test_gui_save_as_reports_committed_copy_when_draft_write_fails(tmp_path: Pat
         monkeypatch.setattr(win.service, "configure", fail_configure)
         win.param_table.item(0, 1).setText("91")
         win.on_save_as_study()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         assert win.service.path == copy_path
         assert win._draft_dirty
         assert win.param_table.item(0, 1).text() == "91"
@@ -821,7 +824,7 @@ def test_gui_curve_click_export_and_verified_history(tmp_path: Path, monkeypatch
         win.show()
         app.processEvents()
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         active = win._active_eval_artifact
         exp_idx = next(i for i in range(win.plot_selector.count()) if win.plot_selector.itemData(i) == ("exp", "dma_29315"))
         win.plot_selector.setCurrentIndex(exp_idx)
@@ -844,7 +847,7 @@ def test_gui_curve_click_export_and_verified_history(tmp_path: Path, monkeypatch
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_kw: (str(target), ""))
         monkeypatch.setattr(QMessageBox, "information", lambda _parent, _title, message: messages.append(message))
         win.on_export_report()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         report = json.loads(target.read_text(encoding="utf-8"))
         assert report["evaluation_id"] == active.evaluation_id
         assert report["parameters"]["E0"]["value"] == active.physical_parameters["E0"]
@@ -970,7 +973,7 @@ def test_gui_plot_preserves_duplicate_comparisons_and_withholds_corrupt_arrays(
         win.show()
         app.processEvents()
         win.on_evaluate()
-        assert win.wait_for_idle(timeout=30)
+        assert win.wait_for_idle(timeout=scaled_timeout(30))
         active = win._active_eval_artifact
         selector = win.plot_selector
         selector.setCurrentIndex(next(
@@ -1033,12 +1036,13 @@ def test_gui_plot_preserves_duplicate_comparisons_and_withholds_corrupt_arrays(
         expected_curve = next(line.get_xydata().copy() for line in win.ax_resid.lines
                               if line.get_label().endswith(second.id))
         original_read_bytes = Path.read_bytes
+        residual_io_path = io_path(residual_path)
         reads = 0
 
         def replace_after_read(path):
             nonlocal reads
             raw = original_read_bytes(path)
-            if path == residual_path:
+            if path in (residual_path, residual_io_path):
                 reads += 1
                 path.write_bytes(b"replaced after verification read")
             return raw

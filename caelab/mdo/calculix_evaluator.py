@@ -135,8 +135,7 @@ class CalculiXEvaluator:
     ) -> dict[str, EvaluationObservation]:
         observations = {}
         for req in requests:
-            clean_id = req.point_id.replace(":", "_").replace("/", "_")
-            with tempfile.TemporaryDirectory(prefix=f"mdo_eval_{clean_id}_") as tmpdir:
+            with tempfile.TemporaryDirectory(prefix="mdo_") as tmpdir:
                 work = Path(tmpdir)
                 for extra in self.extra_files:
                     if extra.is_file():

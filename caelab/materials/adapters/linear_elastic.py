@@ -12,6 +12,7 @@ import uuid
 
 import numpy as np
 
+from caelab._file_io import io_path
 from caelab.artifact_refs import (
     ArtifactOwner,
     ArtifactRefV1,
@@ -474,7 +475,7 @@ class LinearElasticAdapter:
 
         def _save_pred_npy(rel: str, aid: str, role: str, arr: np.ndarray) -> ArtifactRefV1:
             sha = write_safe_npy_v2(rel, arr, root=data_root)
-            size = (data_root / rel).stat().st_size
+            size = io_path(data_root / rel).stat().st_size
             return ArtifactRefV1(
                 id=aid,
                 role=role,
@@ -625,7 +626,7 @@ class LinearElasticAdapter:
                 shared_key = (exp.experiment_id, exp.experiment_revision, ch.observable_id)
                 shared_refs_cache = rcache.setdefault("shared_pred_refs", {}) if rcache is not None else None
                 cached_triplet = shared_refs_cache.get(shared_key) if shared_refs_cache is not None else None
-                if cached_triplet is not None and all((data_root / r.path).is_file() for r in cached_triplet):
+                if cached_triplet is not None and all(io_path(data_root / r.path).is_file() for r in cached_triplet):
                     ind_ref, sk_ref, mask_ref = (_track(r) for r in cached_triplet)
                 elif shared_refs_cache is not None:
                     rev_tag = exp.experiment_revision[:16]
