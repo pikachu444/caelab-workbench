@@ -145,9 +145,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Installed Setup.exe Korean-space verification failed ($LASTEXITCODE)" }
 
       - name: Upload Windows v1.0 Release Artifacts
-        # Binaries are not published from pull requests until the bundles meet
-        # third-party license obligations (issue #141); run manually to collect them.
-        if: github.event_name == 'workflow_dispatch'
+        # Binaries are not published until the bundles meet third-party license
+        # obligations (issue #141). The build and install checks above still run.
+        if: false
         uses: actions/upload-artifact@v4
         with:
           name: caelab-v1.0-windows-artifacts
