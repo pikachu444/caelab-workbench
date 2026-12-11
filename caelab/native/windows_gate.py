@@ -149,9 +149,16 @@ def _batch(manifest, environment):
                         # A nested job owns this step without leaving the batch's job.
                         group = _WindowsRunGroup(process)
                         _resume_owned_windows_process(process)
-                    # The owning worker still checks cancellation and the
-                    # deadline while this step's descendants finish writing.
-                    while (group.active() if group is not None else process.poll() is None):
+                    # After a successful exit, descendants may still be writing:
+                    # wait for the nested job to empty (the owning worker still
+                    # enforces cancellation and the deadline). After a failed
+                    # exit, stop the rest of the tree at once and move on.
+                    def running():
+                        if process.poll() is None:
+                            return True
+                        return group is not None and process.returncode == 0 and group.active()
+
+                    while running():
                         oversized = _oversized_output(limits)
                         if oversized is not None:
                             if group is None:
@@ -164,7 +171,7 @@ def _batch(manifest, environment):
                             if group is None:
                                 process.kill()
                                 process.wait(timeout=5)
-                            elif oversized is not None:
+                            elif oversized is not None or process.returncode not in (None, 0):
                                 group.finish(grace=0, timeout=5)
                             else:
                                 group.close()

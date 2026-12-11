@@ -220,6 +220,14 @@ def test_rereview_calculix_does_not_hash_after_postprocessing_stops(tmp_path, mo
         request, = launches
         assert request.argv[-2:] == ["-f", str(raw_frd)]
         assert any("FRD" in warning and "SHA-256" in warning for warning in run.result["warnings"])
+        # A byte-for-byte copy (as project Save As makes) keeps size and mtime.
+        import shutil
+        copied = tmp_path / "saved-as.frd"
+        shutil.copy2(raw_frd, copied)
+        os.replace(copied, raw_frd)
+        wb.open_native_results(project, results.id)
+        assert len(launches) == 2
+        launches.pop()
         raw_frd.write_bytes(b"changed since the solver exited")
         with pytest.raises(ValueError, match="변경"):
             wb.open_native_results(project, results.id)
@@ -362,6 +370,20 @@ def test_successful_windows_converter_waits_for_csv_written_by_descendant(tmp_pa
     assert result["conversion_errors"] == []
     history, = result["history"]["sources"]
     assert (tmp_path / history["csv_file"]).read_bytes() == csv_bytes
+
+
+def test_failed_converter_with_lingering_helper_does_not_hold_the_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr(radioss, "_find_converter", lambda *_: Path(sys.executable))
+    helper = "import time; time.sleep(60)"
+    wrapper = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {helper!r}]); sys.exit(9)"
+    (tmp_path / "sourceT01").write_text(wrapper, encoding="ascii")
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 12\n", encoding="ascii")
+
+    started = time.monotonic()
+    result = radioss.collect_radioss_results(tmp_path)
+
+    assert time.monotonic() - started < 20
+    assert result["conversion_errors"]
 
 
 @pytest.mark.parametrize("title,second_local", [

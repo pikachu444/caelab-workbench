@@ -438,7 +438,11 @@ def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
             preserved = run.snapshot.get('preserved_frd')
             if (native_format == 'frd' and run.parse_state == 'failed' and run.returncode == 0
                     and run.state in ('completed', 'cancelled') and preserved):
-                if fingerprint(path) != preserved:
+                # No content digest exists after a conversion timeout, so match
+                # the size and modification time recorded at solver exit. These
+                # survive a project Save As copy; content is not re-verified.
+                current = fingerprint(path) or {}
+                if any(current.get(key) != preserved.get(key) for key in ('st_size', 'st_mtime_ns')):
                     raise ValueError('보존된 원본 FRD가 솔버 종료 이후 변경되었습니다.')
                 return path
             raise ValueError('교환 파일 무결성을 확인할 수 없습니다. 새로 계산한 실행을 선택하세요.')
