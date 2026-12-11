@@ -6,6 +6,7 @@ import csv
 import hashlib
 import math
 import re
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -95,28 +96,96 @@ def _times(coordinates, *, minimum=1):
         raise ResultError("INVALID_DATASET", "sample times must be finite and strictly increasing")
 
 
-def read_th_csv(csv_path: Path, *, check_cancelled=None) -> dict:
+_GLOBAL_HEADERS = (
+    "time", "INTERNAL ENERGY", "KINETIC ENERGY", "X-MOMENTUM", "Y-MOMENTUM", "Z-MOMENTUM", "MASS",
+    "TIME STEP", "ROTATION ENERGY", "EXTERNAL WORK", "SPRING ENERGY", "CONTACT ENERGY", "HOURGLASS ENERGY",
+    "ELASTIC CONTACT ENERGY", "FRICTIONAL CONTACT ENERGY", "DAMPING CONTACT ENERGY", "PLASTIC WORK",
+    "ADDED MASS", "PERCENTAGE ADDED MASS", "INLET MASS", "OUTLET MASS", "INLET ENERGY", "OUTLET ENERGY",
+)
+
+
+def _trim_producer_delimiter(header, width):
+    # th_to_csv may append a delimiter after the last global header.
+    if header[-1:] == ("",) and len(header) == width + 1:
+        return header[:-1]
+    return header
+
+
+def _producer_header(line, width):
+    # The producer writes each title literally between quotes. Its numeric row
+    # gives the width even when the header has extra apparent delimiters.
+    try:
+        standard = _trim_producer_delimiter(tuple(next(csv.reader([line], strict=True))), width)
+        if len(standard) == width:
+            return standard
+    except csv.Error:
+        pass
+    fields = tuple(line.rstrip("\r\n").removesuffix(",")[1:-1].split('","'))
+    if len(fields) <= width:
+        return fields
+    globals_found = []
+    for label, expected in zip(fields, _GLOBAL_HEADERS):
+        if label.strip() != expected:
+            break
+        globals_found.append(label)
+    count = len(globals_found)
+    if count >= width:
+        return fields
+    if count == width - 1:
+        return (*globals_found, '","'.join(fields[count:]))
+    # More than one remaining title makes the split ambiguous. Keep the
+    # verified global labels and expose the other samples by their position.
+    return (*globals_found, *(f"Column {index}" for index in range(count, width)))
+
+
+def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=False) -> dict:
     """Read exact header cells and finite data rows without synthesizing time."""
     check = check_cancelled or no_checkpoint
+    encoding, errors = ("utf-8", "replace") if positional_headers else ("ascii", "strict")
     try:
-        with Path(csv_path).open(encoding="ascii", newline="") as stream:
-            reader = csv.reader(stream, strict=True)
-            raw_header = tuple(next(reader, ()))
-            normalized = _headers(raw_header)
+        with Path(csv_path).open(encoding=encoding, errors=errors, newline="") as stream:
+            producer_line = stream.readline() if positional_headers else ""
+            native_header = (producer_line.startswith('"time","')
+                             and producer_line.rstrip("\r\n").removesuffix(",").endswith('"'))
+            if native_header:
+                # The native converter writes its entire header on one line.
+                reader = csv.reader(stream, strict=True)
+                raw_header = ()
+            else:
+                reader = csv.reader(chain((producer_line,), stream) if producer_line else stream, strict=True)
+                raw_header = tuple(next(reader, ()))
+            normalized = None if positional_headers else _headers(raw_header)
             rows = []
             for index, row in enumerate(reader):
                 check()
+                if positional_headers and index == 0:
+                    raw_header = (_producer_header(producer_line, len(row)) if native_header
+                                  else _trim_producer_delimiter(raw_header, len(row)))
                 if len(row) != len(raw_header):
                     raise ResultError("INVALID_DATASET", f"CSV row {index} has the wrong width")
-                rows.append(tuple(map(float, row)))
+                if positional_headers:
+                    # A native global history can declare a column without a
+                    # sample value (e.g. " var 24" in a one-sample T01).
+                    samples = tuple(float(value) if value.strip() else None for value in row)
+                    if any(value is not None and not math.isfinite(value) for value in samples):
+                        raise ResultError("INVALID_DATASET", f"CSV row {index} has a non-finite sample")
+                    rows.append(samples)
+                else:
+                    rows.append(tuple(map(float, row)))
+            if positional_headers and (rows or not native_header):
+                # Native runs expose the producer's columns by index. Labels
+                # including "NO NAME" can be repeated in unbound history files.
+                normalized = tuple(map(_normalized, raw_header))
+                if not normalized or normalized[0] != "time":
+                    raise ResultError("MISSING_TIME", "first CSV column must be time")
     except ResultError:
         raise
     except (OSError, ValueError, csv.Error) as exc:
         raise ResultError("INVALID_DATASET", f"{csv_path}: {exc}") from exc
     if not rows:
         raise ResultError("EMPTY_OUTPUT", "CSV contains no history samples")
-    values = np.asarray(rows)
-    if not np.isfinite(values).all():
+    values = np.asarray(rows, dtype=float)
+    if not positional_headers and not np.isfinite(values).all():
         raise ResultError("INVALID_DATASET", "CSV contains a non-finite sample")
     _times(values[:, 0])
     return {"raw_header": raw_header, "normalized_headers": normalized, "times": values[:, 0], "values": values}

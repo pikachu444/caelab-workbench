@@ -49,6 +49,7 @@ class FieldGrid:
     component_names: dict = field(default_factory=dict)
     active_erosion_status: int = OC_EROSION_ACTIVE_VALUE
     shell_nip_by_id: dict[int, int] = field(default_factory=dict)
+    cell_component_names: dict = field(default_factory=dict)
 
     @property
     def reference_points(self) -> np.ndarray:
@@ -58,7 +59,8 @@ class FieldGrid:
 
     @property
     def family_masks(self) -> dict:
-        return {"2DELEM": np.isin(self.cell_types, list(_SHELLS)),
+        return {"1DELEM": self.cell_types == 3, "SPHELEM": self.cell_types == 1,
+                "2DELEM": np.isin(self.cell_types, list(_SHELLS)),
                 "3DELEM": np.isin(self.cell_types, list(_SOLIDS))}
 
 
@@ -233,12 +235,14 @@ def _xml_grid(path, check):
     metadata = arrays(grid, "FieldData", None)
     for name, value in arrays(piece, "FieldData", None).items():
         _put(metadata, name, value)
-    component_names = {
-        a.get("Name"): tuple(a.get(f"ComponentName{i}") for i in range(int(a.get("NumberOfComponents", "1"))))
-        for a in piece.findall("PointData/DataArray")
-    }
+
+    def component_names(association):
+        return {a.get("Name"): tuple(a.get(f"ComponentName{i}") for i in range(int(a.get("NumberOfComponents", "1"))))
+                for a in piece.findall(f"{association}/DataArray")}
+
     return FieldGrid(points, tuple(cells), types.ravel(), arrays(piece, "PointData", n),
-                     arrays(piece, "CellData", m), metadata, "VTU-1", component_names=component_names)
+                     arrays(piece, "CellData", m), metadata, "VTU-1", component_names=component_names("PointData"),
+                     cell_component_names=component_names("CellData"))
 
 
 def _vtk_xml_grid(path, check):
@@ -265,9 +269,8 @@ def _vtk_xml_grid(path, check):
     grid = reader.GetOutput()
     if reader.GetErrorCode() or grid.GetPoints() is None:
         raise ValueError("VTK could not read the XML dataset")
-    names = {}
 
-    def arrays(attributes, *, point=False):
+    def arrays(attributes, names=None):
         data = {}
         for i in range(attributes.GetNumberOfArrays()):
             check()
@@ -277,7 +280,7 @@ def _vtk_xml_grid(path, check):
             width = values.GetNumberOfComponents()
             name = values.GetName()
             _put(data, name, vtk_to_numpy(values).reshape(-1, width).copy())
-            if point:
+            if names is not None:
                 names[name] = tuple(values.GetComponentName(j) for j in range(width))
         return data
 
@@ -287,9 +290,10 @@ def _vtk_xml_grid(path, check):
         cell = grid.GetCell(index)
         cells.append(tuple(cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())))
         types.append(grid.GetCellType(index))
+    point_names, cell_names = {}, {}
     return FieldGrid(vtk_to_numpy(grid.GetPoints().GetData()).copy(), tuple(cells), np.array(types),
-                     arrays(grid.GetPointData(), point=True), arrays(grid.GetCellData()),
-                     arrays(grid.GetFieldData()), "VTU-1", component_names=names)
+                     arrays(grid.GetPointData(), point_names), arrays(grid.GetCellData(), cell_names),
+                     arrays(grid.GetFieldData()), "VTU-1", component_names=point_names, cell_component_names=cell_names)
 
 
 def _read(path, parser, check):
@@ -337,10 +341,10 @@ def erosion_field(grid):
     return next((name for name in ("EROSION_STATUS", "Scalar:EROSION_STATUS") if name in grid.cell_data), None)
 
 
-def _valid_nodal_rows(grid, name):
-    data = grid.point_data[name]
+def valid_field_rows(arrays, name):
+    data = arrays[name]
     valid = np.isfinite(data).all(axis=1)
-    coverage = grid.point_data.get("Coverage_" + name)
+    coverage = arrays.get("Coverage_" + name)
     if coverage is not None:
         if coverage.shape != (len(data), 1) or not np.isin(coverage, [0, 1]).all():
             raise ResultError("SCHEMA_MISMATCH", f"invalid VTU coverage for {name}")
@@ -352,15 +356,22 @@ def require_vtu_samples(grid):
     fields = nodal_fields(grid)
     if not fields:
         raise ResultError("SCHEMA_MISMATCH", "VTU has no queryable nodal physics fields")
-    if not any(_valid_nodal_rows(grid, name).any() for name in sorted(fields)):
+    if not any(valid_field_rows(grid.point_data, name).any() for name in sorted(fields)):
         raise ResultError("COVERAGE_INCOMPLETE", "VTU has zero valid nodal samples")
 
 
-def _shell_layer_mask(grid, name):
+def shell_layer_number(name):
     layer = re.search(r"^2DELEM_\w+_\(layer__([1-9][0-9]*)\)", name)
-    if layer is None or not grid.shell_nip_by_id:
+    return int(layer[1]) if layer else None
+
+
+def shell_layer_mask(grid, name, *, assume_coverage=True):
+    layer = shell_layer_number(name)
+    if layer is None or layer == 1:
         return np.ones(len(grid.cells), dtype=bool)
-    return np.array([max(1, grid.shell_nip_by_id.get(int(entity), 0)) >= int(layer[1])
+    if not grid.shell_nip_by_id:
+        return np.full(len(grid.cells), assume_coverage, dtype=bool)
+    return np.array([grid.shell_nip_by_id.get(int(entity), 0) >= layer
                      for entity in grid.element_ids], dtype=bool)
 
 
@@ -513,7 +524,7 @@ def read_vtk(path, *, exact_required_set=None, expected=None, erosion_active_val
             if name.startswith("Coverage_"):
                 covered = name[9:]
                 if covered in required or covered.rstrip("_") in required or covered in {"Displacement", "Velocity"}:
-                    mask = (masks[covered[:6]] & active & _shell_layer_mask(grid, covered)) if covered in tensors else slice(None)
+                    mask = (masks[covered[:6]] & active & shell_layer_mask(grid, covered)) if covered in tensors else slice(None)
                     if data.shape[1] != 1 or np.any(data[mask] != 1):
                         raise ResultError("PARTIAL_REQUIRED_FIELD", name)
     for family, mask in masks.items():
@@ -557,7 +568,7 @@ def read_vtu(path, *, exact_required_set=None, node_id_policy=None, entity="node
         raise ResultError("SCHEMA_MISMATCH", f"missing queryable VTU fields: {', '.join(sorted(missing))}")
     for name in exact_required_set or ():
         check()
-        if not _valid_nodal_rows(grid, name).any():
+        if not valid_field_rows(grid.point_data, name).any():
             raise ResultError("COVERAGE_INCOMPLETE", f"{name} has zero valid samples")
 
     def grid_ids(arrays, names, rows, *, required, ordinal=False):
@@ -611,6 +622,12 @@ def von_mises(tensor):
     return np.sqrt(.5 * ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2) + 3 * (xy**2 + yz**2 + xz**2))
 
 
+def native_solid_tensor(values):
+    """Restore native shear components from anim_to_vtk's solid tensor layout."""
+    permutation = (0, 1, 5, 3, 4, 2, 7, 6, 8)
+    return values.reshape(-1, 9)[:, permutation].reshape(-1, 3, 3)
+
+
 def query_field(grid, field_id, *, ids=None, component=None, operator="values", basis="global",
                 units=None, check_cancelled=None, include_coverage=False):
     """Query native rows in the requested ID order and return numeric values and shape."""
@@ -642,11 +659,11 @@ def query_field(grid, field_id, *, ids=None, component=None, operator="values", 
     if not len(indices) or not allowed[indices].all():
         raise ResultError("OBSERVABLE_MISMATCH", "selection crosses the field's association or element family")
     if not point and not erosion:
-        supported = _shell_layer_mask(grid, field_id)[indices]
+        supported = shell_layer_mask(grid, field_id)[indices]
         if not supported.any() or (ids is not None and not supported.all()):
             raise ResultError("COVERAGE_INCOMPLETE", f"{field_id} is outside the selected shells' integration points")
         indices = indices[supported]
-    if point and grid.profile == "VTU-1" and not _valid_nodal_rows(grid, field_id)[indices].all():
+    if point and grid.profile == "VTU-1" and not valid_field_rows(grid.point_data, field_id)[indices].all():
         raise ResultError("COVERAGE_INCOMPLETE", field_id)
     total = len(indices)
     eroded_ids = ()
@@ -677,9 +694,7 @@ def query_field(grid, field_id, *, ids=None, component=None, operator="values", 
         elif field_id.startswith("3DELEM") and basis != "global":
             raise ResultError("UNSUPPORTED_BASIS", "solid tensors are stored in the global basis")
         if field_id in {"3DELEM_Stress", "3DELEM_Strain"}:
-            # anim_to_vtk serializes the native yz slot in xz and vice versa.
-            values[:, [0, 1], 2] = values[:, [1, 0], 2]
-            values[:, 2, [0, 1]] = values[:, 2, [1, 0]]
+            values = native_solid_tensor(values)
         if component and component.lower() == "vm" and "Stress" in field_id:
             values = von_mises(values)
         elif component:

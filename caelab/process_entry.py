@@ -28,7 +28,7 @@ def desktop_environment() -> dict[str, str]:
     return environment
 
 
-def windows_gate_command(gate: Path | None, argv: list[str], log: Path | None,
+def windows_gate_command(gate: Path | None, argv: list[str] | dict[str, str], log: Path | None,
                          acknowledgement: Path | None = None) -> list[str]:
     args = [str(gate) if gate is not None else "-", json.dumps(argv, ensure_ascii=False),
             str(log) if log is not None else "-"]

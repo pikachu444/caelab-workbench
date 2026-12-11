@@ -669,6 +669,26 @@ def test_engineering_field_labels_preserve_rows_values_and_unknown_names(analysi
     assert window.kpi_disp_value.text() == '2.5 mm'
 
 
+def test_cell_field_coverage_counts_elements_not_nodes(analysis, tmp_path):
+    window, state = analysis
+    parsed = result(1.0)
+    parsed['frames'][0]['fields'] = [
+        {'name': 'DISP', 'association': 'point', 'components': [{'name': 'D1'}],
+         'coverage': {'record_count': 8, 'mesh_node_count': 8},
+         'summary': {'components': [{'name': 'D1', 'minimum': 0, 'maximum': 1.0}]}},
+        {'name': 'PART_ID', 'association': 'cell', 'components': [{'name': 'PART_ID'}],
+         'coverage': {'record_count': 3456, 'mesh_element_count': 3456},
+         'summary': {'components': [{'name': 'PART_ID', 'minimum': 1, 'maximum': 5}]}},
+    ]
+    run = make_run(tmp_path, 'cell-coverage', 'completed', 'readable', parsed)
+    state.runs, state.selected = [run], run
+    window.refresh_runs()
+    text = window.result_text.toPlainText()
+    assert '판독 요소 3456 / 메시 요소 3456' in text
+    assert '판독 절점 8 / 메시 절점 8' in text
+    assert '판독 절점 3456' not in text
+
+
 def test_smart_auto_tab_switching_and_radioss_energy_table(analysis, app, tmp_path):
     window, state = analysis
     ref = window.workbench.input_file(window.project, window.node_id)

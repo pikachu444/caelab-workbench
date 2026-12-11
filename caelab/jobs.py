@@ -32,9 +32,11 @@ from .solvers.base import ResultSet, SolverConverter
 from .validate.checker import validate_model
 from .native.input_snapshot import snapshot_input
 from .native.run_store import NativeRun, RunStore, TERMINAL_STATES, atomic_json, utc_now
+from .native.windows_gate import _CREATE_SUSPENDED, _WindowsRunGroup, _resume_owned_windows_process
 from .project import FileReference, file_revision
 
 JOB_STATES = ("queued", "preparing", "running", "succeeded", "failed", "cancelled")
+POST_CONVERSION_TIMEOUT = 120.0
 
 
 @dataclass
@@ -184,103 +186,6 @@ def _posix_group_alive(pgid):
                 return True
         return False
     return True
-
-
-def _resume_owned_windows_process(process):
-    # Popen closes the initial thread handle. Resume only after assigning the
-    # suspended process to the Job Object, so it cannot spawn an unowned child.
-    import ctypes as c
-    from ctypes import wintypes as w
-
-    resume = c.WinDLL("ntdll").NtResumeProcess
-    resume.argtypes, resume.restype = [w.HANDLE], c.c_long
-    status = resume(w.HANDLE(int(process._handle)))
-    if status < 0:
-        raise OSError(f"Could not resume converter (NTSTATUS {status & 0xffffffff:#010x})")
-
-
-class _WindowsRunGroup:
-    """Kernel Job ownership, with solver release gated until assignment succeeds."""
-    def __init__(self, process):
-        import ctypes as c
-        from ctypes import wintypes as w
-        # Structure layouts follow the Windows SDK JOBOBJECT_* definitions.
-        class Limits(c.Structure):
-            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
-                        ("minimum", c.c_size_t), ("maximum", c.c_size_t), ("active", w.DWORD),
-                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD)]
-        class Extended(c.Structure):
-            _fields_ = [("limits", Limits), ("io", c.c_ulonglong * 6), ("memory", c.c_size_t * 4)]
-        self.api = c.WinDLL("kernel32", use_last_error=True)
-        self.api.CreateJobObjectW.argtypes, self.api.CreateJobObjectW.restype = [w.LPVOID, w.LPCWSTR], w.HANDLE
-        self.api.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
-        self.api.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
-        self.api.CloseHandle.argtypes = [w.HANDLE]
-        self.api.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
-        self.api.QueryInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPVOID]
-        self.handle = self.api.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise c.WinError(c.get_last_error())
-        try:
-            information = Extended()
-            self._information = information
-            information.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not self.api.SetInformationJobObject(self.handle, 9, c.byref(information), c.sizeof(information)):
-                raise c.WinError(c.get_last_error())
-            if not self.api.AssignProcessToJobObject(self.handle, w.HANDLE(int(process._handle))):
-                raise c.WinError(c.get_last_error())
-        except Exception:
-            self.close()
-            raise
-
-    def disown(self):
-        """Keep a successfully opened external GUI alive after this owner exits."""
-        import ctypes as c
-        self._information.limits.flags = 0
-        if not self.api.SetInformationJobObject(self.handle, 9, c.byref(self._information),
-                                               c.sizeof(self._information)):
-            raise c.WinError(c.get_last_error())
-        self.close()
-
-    def terminate(self):
-        # Explicit termination also covers failure after disown cleared limits.
-        if self.handle and not self.api.TerminateJobObject(self.handle, 126):
-            import ctypes as c
-            raise c.WinError(c.get_last_error())
-        self.close()
-
-    def finish(self, *, grace, timeout):
-        import ctypes as c
-        from ctypes import wintypes as w
-
-        class Accounting(c.Structure):
-            _fields_ = [("times", c.c_longlong * 4), ("page_faults", w.DWORD), ("total", w.DWORD),
-                        ("active", w.DWORD), ("terminated", w.DWORD)]
-
-        def active():
-            info = Accounting()
-            if not self.api.QueryInformationJobObject(self.handle, 1, c.byref(info), c.sizeof(info), None):
-                raise c.WinError(c.get_last_error())
-            return info.active
-
-        deadline = time.monotonic() + grace
-        while active() and time.monotonic() < deadline:
-            time.sleep(.025)
-        if active():
-            if not self.api.TerminateJobObject(self.handle, 126):
-                raise c.WinError(c.get_last_error())
-            deadline = time.monotonic() + timeout
-            while active():
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("converter Job Object still has active descendants")
-                time.sleep(.025)
-        self.close()
-
-    def close(self):
-        if self.handle:
-            if not self.api.CloseHandle(self.handle):
-                raise OSError("Windows Job handle 종료를 확인하지 못했습니다.")
-            self.handle = None
 
 
 class _ExternalLaunchError(RuntimeError):
@@ -455,18 +360,26 @@ class JobManager:
                     run.error += f' 실행 기록 저장 실패: {write_error}'
 
     def _run_native(self, run_id, status, timeout):
+        from .native.adapter import CalculiXAdapter, OpenRadiossAdapter
+        from .result_readers import no_checkpoint
+
         with self._native_lock:
             run, control = self._native[run_id], self._controls[run_id]
         adapter = control['adapter']
+        is_radioss = isinstance(adapter, OpenRadiossAdapter)
         store = control["store"]
-        deadline = time.monotonic() + timeout
         current_stage = None
         stage_offset = 0
+        solver_deadline = None
+        reading_results = False
 
-        def check():
+        def check_cancelled():
             if control["cancel"].is_set():
                 raise _NativeCancelled("사용자가 계산을 취소했습니다.")
-            if time.monotonic() >= deadline:
+
+        def check_solver():
+            check_cancelled()
+            if solver_deadline is not None and time.monotonic() >= solver_deadline:
                 raise TimeoutError(f"계산 제한 시간 {timeout:g}초를 초과했습니다.")
 
         def update(**values):
@@ -475,13 +388,41 @@ class JobManager:
                     setattr(run, key, copy.deepcopy(value))
                 store.write(run)
 
+        def record_artifacts(snapshot, check, *, include_outputs=False):
+            from .native.operations import sha256_file
+
+            check()
+            artifact_paths = getattr(adapter, "artifact_paths", None)
+            if artifact_paths:
+                paths = artifact_paths(run.workdir, snapshot)
+                outputs = set(paths) if include_outputs else set()
+            else:
+                paths = [run.workdir / name for name in ("model.frd", "model.dat", "job.log")]
+                paths.extend((run.workdir / "results").glob("*.pvd"))
+                paths.extend((run.workdir / "results").glob("*.vtu"))
+                outputs = {run.workdir / name for name in adapter.expected_output_names()} if include_outputs else set()
+            root = run.workdir.resolve()
+            digests = {}
+            for path in dict.fromkeys([*paths, *sorted(outputs)]):
+                check()
+                if path.is_file():
+                    if not path.resolve().is_relative_to(root):
+                        raise ValueError(f'실행 출력 경로가 실행 폴더 밖을 가리킵니다: {path}')
+                    relative = path.relative_to(run.workdir).as_posix()
+                    digests[path] = snapshot.get("artifacts", {}).get(relative) or sha256_file(path, check)
+            snapshot["artifacts"] = {path.relative_to(run.workdir).as_posix(): digests[path]
+                                     for path in paths if path in digests}
+            if include_outputs:
+                snapshot["outputs"] = {path.relative_to(run.workdir).as_posix(): digests[path]
+                                       for path in digests if path in outputs}
+
         try:
             initial_snapshot = {}
             persist_input = getattr(adapter, 'persist_input', None)
             if persist_input is not None:
                 initial_snapshot = persist_input(run.workdir)
                 update(snapshot=initial_snapshot)
-            check()
+            check_cancelled()
             update(state="preparing")
             from .project import file_revision
             from .native.input_snapshot import fingerprint
@@ -489,19 +430,19 @@ class JobManager:
             if control["stale_input"]:
                 raise ValueError("상위 파일 변경으로 오래된 입력 덱입니다. 네이티브 도구에서 다시 작성하고 파일을 등록하세요.")
             for reference in control["prerequisites"]:
-                check()
+                check_cancelled()
                 before = fingerprint(reference.path)
                 if file_revision(reference.path) != reference.revision or reference.stale or fingerprint(reference.path) != before:
                     raise ValueError(f"상위 파일이 변경/누락되어 입력 덱을 다시 작성·등록해야 합니다: {reference.path}")
                 lineage.append({"source_path": reference.path, "revision": reference.revision, "stat": before})
             snapshotter = getattr(adapter, "snapshot_input", snapshot_input)
-            snapshot = snapshotter(run.input_path, run.workdir, check)
+            snapshot = snapshotter(run.input_path, run.workdir, check_cancelled)
             snapshot.update(initial_snapshot)
             snapshot["prerequisites"] = lineage
             update(snapshot=snapshot, input_revision=snapshot["input_revision"])
             if status.spec.id in {"radioss", "openradioss", "opencourant"} and snapshot["input_revision"] != control["registered_input_revision"]:
                 raise ValueError("등록한 Starter 원본이 변경되었습니다. 입력 파일을 다시 등록한 뒤 실행하세요.")
-            check()
+            check_cancelled()
             stage_builder = getattr(adapter, "build_run_stages", None)
             stages = (stage_builder(status, run.workdir, snapshot) if stage_builder else
                       [("solver", adapter.build_run_request(status, run.workdir, Path(run.input_path)))])
@@ -517,8 +458,9 @@ class JobManager:
                                    "started_at": None, "finished_at": None, "error": ""}
                                   for name, request in stages]
             update(snapshot=snapshot)
+            solver_deadline = time.monotonic() + timeout
             for index, (name, request) in enumerate(stages):
-                check()  # never start Engine after cancellation/timeout in Starter
+                check_solver()  # never start Engine after cancellation/timeout in Starter
                 current_stage = snapshot["stages"][index]
                 current_stage.update(state="running", started_at=utc_now())
                 update(snapshot=snapshot)
@@ -534,7 +476,7 @@ class JobManager:
                                                    shell=False, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
                         control["process"] = process
                         control["group"] = _WindowsRunGroup(process)
-                        check()
+                        check_solver()
                         gate.touch()
                     else:
                         process = subprocess.Popen(request.argv, cwd=request.cwd, env=request.env, stdin=subprocess.DEVNULL,
@@ -543,9 +485,9 @@ class JobManager:
                     current_stage["pid"] = process.pid
                     update(state="running", pid=process.pid, snapshot=snapshot)
                     while not _native_exited(process):
-                        check()
+                        check_solver()
                         control["cancel"].wait(0.05)
-                    check()
+                    check_solver()
                     returncode = _finish_owned(control)
                     control["process"] = None
                     current_stage["returncode"] = returncode
@@ -564,53 +506,91 @@ class JobManager:
                 current_stage = None
             if stage_builder:
                 for item in snapshot["files"]:
-                    check()
+                    check_cancelled()
                     if file_revision(run.workdir / item["execution_path"]) != item["execution_sha256"]:
                         raise ValueError(f"실행 중 보존 입력이 변경되었습니다: {item['execution_path']}")
-            update(state="completed", error="")
+            if isinstance(adapter, CalculiXAdapter):
+                frd = run.workdir / "model.frd"
+                if frd.is_file() and not frd.is_symlink():
+                    snapshot["preserved_frd"] = fingerprint(frd)
+            update(state="completed", parse_state="reading", snapshot=snapshot, error="")
             if run.state == "completed":
-                update(parse_state="reading")
+                reading_results = True
+                conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
+
+                def check_conversion():
+                    check_cancelled()
+                    if time.monotonic() >= conversion_deadline:
+                        raise TimeoutError(f"결과 변환 제한 시간 {POST_CONVERSION_TIMEOUT:g}초를 초과했습니다.")
+
                 stage_messages = [message for stage in snapshot.get("stages", [])
                                   for message in stage.get("diagnostics", {}).get("messages", [])]
                 try:
-                    from .native.adapter import OpenRadiossAdapter
                     collect_options = {}
-                    if isinstance(adapter, OpenRadiossAdapter):
+                    if is_radioss:
+                        from .native.operations import artifact_path, sha256_file
+                        from .native.radioss import animation_paths
+
+                        # Save each closed animation's digest before conversion
+                        # so a later timeout can still leave a manual retry.
+                        raw_animations = snapshot.setdefault("artifacts", {})
+                        for path in animation_paths(run.workdir):
+                            check_conversion()
+                            raw_animations[path.name] = sha256_file(
+                                artifact_path(run.workdir, path.name), check_conversion)
+                        update(snapshot=snapshot)
                         collect_options = {
                             "converter_installation": status.path,
-                            "run_converter": partial(self.run_animation_converter, env=request.env, control=control),
+                            "run_batch": partial(self.run_radioss_conversion_batch, env=request.env, control=control),
                         }
-                    result = adapter.collect_results(run.workdir, check_cancelled=check, **collect_options)
-                    check()
+                    collect_error = None
+                    try:
+                        result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
+                    except (_NativeCancelled, TimeoutError):
+                        raise
+                    except Exception as exc:
+                        if control["process"] is not None:
+                            raise
+                        collect_error = exc
+                    record_artifacts(snapshot, check_conversion, include_outputs=True)
+                    if collect_error is not None:
+                        raise collect_error
                     if stage_messages:
                         result["warnings"] = list(dict.fromkeys([*result.get("warnings", []), *stage_messages]))
-                    artifact_paths = getattr(adapter, "artifact_paths", None)
-                    paths = artifact_paths(run.workdir, snapshot) if artifact_paths else [run.workdir / name for name in adapter.expected_output_names()]
-                    snapshot["outputs"] = {path.relative_to(run.workdir).as_posix(): file_revision(path) for path in paths if path.is_file()}
-                    update(result=result, parse_state=result["status"], snapshot=snapshot)
+                    conversion_errors = result.get("conversion_errors", [])
+                    error = f"결과 변환 실패: {'; '.join(conversion_errors)}" if conversion_errors else ""
+                    with self._native_lock:
+                        check_conversion()
+                        update(result=result, parse_state=result["status"], snapshot=snapshot, error=error)
                 except _NativeCancelled:
-                    raise
-                except TimeoutError:
                     raise
                 except Exception as exc:
                     if control["process"] is not None:
                         raise
-                    update(parse_state="failed", result={"status": "failed", "frames": [], "exchange_files": [],
-                                                          "warnings": [*stage_messages, str(exc)], "summary": {}},
-                           error=f"결과 판독 실패: {type(exc).__name__}: {exc}")
+                    error = str(exc) if isinstance(exc, TimeoutError) else f"결과 판독 실패: {type(exc).__name__}: {exc}"
+                    with self._native_lock:
+                        check_cancelled()
+                        update(parse_state="failed", result={"status": "failed", "frames": [], "exchange_files": [],
+                                                             "warnings": [*stage_messages, str(exc)], "summary": {}},
+                               snapshot=snapshot, error=error)
         except Exception as exc:
             cleanup_error = ""
             try:
                 if control["process"] is not None:
-                    run.returncode = _finish_owned(control, cancel=True, term_grace=5, wait_timeout=5, confirm_tree=True)
+                    code = _finish_owned(control, cancel=True, term_grace=5, wait_timeout=5, confirm_tree=True)
+                    if run.state != "completed":
+                        run.returncode = code
                     if current_stage is not None:
-                        current_stage["returncode"] = run.returncode
+                        current_stage["returncode"] = code
                     control["process"] = None
             except Exception as cleanup:
                 control["cleanup_failed"] = True
                 cleanup_error = f" 소유 프로세스 종료를 확인하지 못했습니다: {cleanup}"
             with self._native_lock:
-                run.state = "cancelled" if isinstance(exc, _NativeCancelled) and not cleanup_error else "failed"
+                if isinstance(exc, _NativeCancelled) and not cleanup_error:
+                    run.state = "cancelled"
+                elif run.state != "completed":
+                    run.state = "failed"
                 run.error = f"{type(exc).__name__}: {exc}{cleanup_error}"
                 if run.parse_state == "reading":
                     run.parse_state = "failed"
@@ -626,28 +606,32 @@ class JobManager:
             except OSError:
                 pass
         finally:
-            # Hash immutable, closed outputs on the worker, outside the UI snapshot
-            # lock. Old receipts without these hashes remain explicitly unverified.
-            try:
-                from .project import file_revision
-                artifacts = {}
-                paths = [run.workdir / name for name in ('model.frd', 'model.dat', 'job.log')]
-                paths.extend((run.workdir / 'results').glob('*.pvd'))
-                paths.extend((run.workdir / 'results').glob('*.vtu'))
-                if hasattr(adapter, "artifact_paths"):
-                    paths = adapter.artifact_paths(run.workdir, run.snapshot)
-                for path in paths:
-                    if path.is_file():
-                        if not path.resolve().is_relative_to(run.workdir.resolve()):
-                            raise ValueError(f'실행 출력 경로가 실행 폴더 밖을 가리킵니다: {path}')
-                        artifacts[path.relative_to(run.workdir).as_posix()] = file_revision(path)
-                with self._native_lock:
-                    run.snapshot['artifacts'] = artifacts
-            except Exception as exc:
-                with self._native_lock:
-                    run.state = 'failed'
-                    run.error += f' 실행 출력 해시 기록 실패: {exc}'
+            # Other adapters use hashes to reopen saved input on runs cancelled
+            # before result collection. Result collection has its own budget.
+            if not reading_results and "artifacts" not in run.snapshot and not control["cleanup_failed"]:
+                try:
+                    failed_snapshot = run.snapshot.copy()
+                    record_artifacts(failed_snapshot, check_solver if is_radioss else no_checkpoint)
+                    if hasattr(adapter, "artifact_paths") and run.state == "completed":
+                        failed_snapshot.setdefault("outputs", failed_snapshot["artifacts"].copy())
+                    with self._native_lock:
+                        run.snapshot = failed_snapshot
+                except (_NativeCancelled, TimeoutError):
+                    pass
+                except Exception as exc:
+                    with self._native_lock:
+                        if run.state == "completed":
+                            run.parse_state = "failed"
+                            run.result["status"] = "failed"
+                        else:
+                            run.state = "failed"
+                        run.error += f' 실행 출력 해시 기록 실패: {exc}'
             with self._native_lock:
+                run.snapshot.setdefault("artifacts", {})
+                if (run.parse_state == "failed" and run.snapshot.get("preserved_frd")
+                        and "model.frd" not in run.snapshot["artifacts"]):
+                    run.result.setdefault("warnings", []).append(
+                        "보존된 원본 FRD를 PrePoMax에서 열 수 있습니다. SHA-256 무결성은 확인되지 않았습니다.")
                 run.finished_at = utc_now()
                 for stage in run.snapshot.get('stages', []):
                     if stage.get('state') == 'pending':
@@ -897,28 +881,31 @@ class JobManager:
                                   executor=executor, check=check, check_sizes=check_sizes, update=update)
 
     @staticmethod
-    def run_animation_converter(executable, animation, stdout, *, check_cancelled, env=None, control=None):
-        """Convert one solver output with the same owned process runner as D10."""
+    def run_radioss_conversion_batch(folder, steps, *, check_cancelled, env=None, control=None):
+        """Run all animation/history converters under a single owned gate."""
         from .native.converters import GUNZIP_LIMIT, _LOG_LIMIT
         from .result_readers import ResultError
 
         if control is None:
             control = {"process": None, "group": None, "cancel": threading.Event()}
-        stderr = stdout.with_suffix(".log")
-        deadline = time.monotonic() + 120
+        manifest = folder / "batch.json"
+        atomic_json(manifest, {"steps": steps, "output_limit": GUNZIP_LIMIT, "log_limit": _LOG_LIMIT})
+        stdout, stderr = folder / "batch.log", folder / "batch.stderr"
+        deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
 
         def check():
             check_cancelled()
             if time.monotonic() >= deadline:
-                raise ResultError("TIMEOUT", "animation converter exceeded 120 seconds")
+                raise TimeoutError(f"결과 변환 제한 시간 {POST_CONVERSION_TIMEOUT:g}초를 초과했습니다.")
 
         def check_sizes():
-            if stdout.stat().st_size > GUNZIP_LIMIT or stderr.stat().st_size > _LOG_LIMIT:
-                raise ResultError("INVALID_DATASET", "animation converter exceeded the output size limit")
+            for path in (stdout, stderr):
+                if path.stat().st_size > _LOG_LIMIT:
+                    raise ResultError("INVALID_DATASET", f"{path.name}: converter exceeded the file size limit")
 
         try:
             JobManager._run_owned_converter(
-                control, [str(executable), str(animation)], stdout.parent, stdout, stderr,
+                control, {"converter_batch": str(manifest)}, folder, stdout, stderr,
                 external_environment(env), executor=subprocess.Popen, check=check, check_sizes=check_sizes,
                 update=lambda **_: None,
             )
@@ -926,14 +913,17 @@ class JobManager:
             if control["process"] is not None:
                 _finish_owned(control, cancel=True, term_grace=5, wait_timeout=5, confirm_tree=True)
                 control["process"] = None
+        receipt = json.loads(manifest.with_suffix(".receipt.json").read_text(encoding="utf-8"))
+        if not isinstance(receipt, list) or len(receipt) != len(steps):
+            raise ResultError("INVALID_DATASET", "converter batch receipt is incomplete")
+        return receipt
 
     @staticmethod
     def _run_owned_converter(control, argv, cwd, stdout, stderr, env, *, executor, check, check_sizes, update):
         from .native.operations import read_object
         from .result_readers import ResultError
 
-        create_suspended = 0x00000004
-        config = ({"creationflags": subprocess.CREATE_NO_WINDOW | create_suspended}
+        config = ({"creationflags": subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED}
                   if os.name == "nt" else {"start_new_session": True})
         gate = acknowledgement = None
         try:
@@ -946,6 +936,8 @@ class JobManager:
                     acknowledgement = stdout.parent / f".converter-{nonce}.json"
                     argv = [*windows_gate_command(gate, argv, stdout, acknowledgement), str(stderr)]
                     kwargs["stdout"] = subprocess.DEVNULL
+                elif isinstance(argv, dict):
+                    argv = windows_gate_command(None, argv, None)
                 process = executor(argv, **kwargs)
                 control["process"] = process
                 if os.name == "nt":
