@@ -35,10 +35,10 @@
 CAELab은 다중 솔버와 전용 전처리기를 결합하는 유연한 아키텍처를 채택하며, 특정 프로그램이 모든 전처리를 독점하지 않는다.
 
 ### 1.1 솔버별 전처리기 소유권 및 포맷 경계 (DESIGN §2.1 준수)
-* **CalculiX 전처리**: PrePoMax(`.pmx` $\rightarrow$ `.inp` 내보내기) 우선 및 FreeCAD FEM 호환 체계. Workbench는 독자적인 FE 모델 생성기가 아니며, 변환 어댑터(`msh_c3d10.py`)를 통해 메시를 C3D10 덱으로 조립하거나 PrePoMax가 생성한 `.inp`를 소비한다.
+* **CalculiX 전처리**: PrePoMax(`.pmx` $\rightarrow$ `.inp` 내보내기) 우선 및 FreeCAD FEM 호환 체계. Workbench는 독자적인 FE 모델 생성기가 아니며, Prep 메시는 Prep의 헤드리스 `export-calculix` include로만 넘기며(WB-09, 예전 Workbench `msh_c3d10.py` 변환기는 폐기) PrePoMax가 생성한 `.inp`를 소비한다.
 * **OpenRadioss 전처리**: `caelab-prep` (CourantPrep)이 소유. RAD 포맷(`/BEGIN`, `/PART`, `/MAT`, `/PROP`, `/BCS`) 세션 및 `.caeprep` 작업 문서를 단일 소유하며, 솔버 실행용 `_0000.rad`를 명시적으로 export한다.
   - **Prep FORM/TEXT 편집 범위 한정**: Prep의 FORM/TEXT는 지원된 선택 RAD 카드의 schema 필드만 typed command로 편집하며, 구조·미지원 필드 변경은 거부한다.
-* **MSH 파일의 위상**: Gmsh MSH 4.1은 독립 교환 자산(Exchange Asset)이며, Prep에서는 `external_mesh.py`를 통해 명시적 프로파일/단위 검토 후 native 채택(`adopt`)되고, Workbench에서는 C3D10 변환 파이프라인의 입력으로 취급된다.
+* **MSH 파일의 위상**: Gmsh MSH 4.1은 독립 교환 자산(Exchange Asset)이며, Prep에서는 `external_mesh.py`를 통해 명시적 프로파일/단위 검토 후 native 채택(`adopt`)된다. Workbench는 MSH를 직접 C3D10 덱으로 변환하지 않으며(WB-09), CalculiX로는 Prep의 `export-calculix` include나 PrePoMax `.inp`로 전달한다.
 
 ### 1.2 창(Window) 역할 및 상호작용 분리
 * **`ProjectWindow` (부모 런처)**: 프로젝트 파일(JSON / `project.json`)을 관리하며, 계산 노드 파이프라인(`ProgramNode`), 입력/문서/출력 바인딩, 전용 프로그램 실행(`open_program`)을 총괄.

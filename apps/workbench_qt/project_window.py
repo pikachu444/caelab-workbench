@@ -841,9 +841,9 @@ class ExternalProgramsDialog(QDialog):
         form.setVerticalSpacing(8)
         for status in statuses:
             spec = status.spec
-            # Programs that cannot run here get no path row, unless a path
-            # is already configured for them.
-            if not spec.offered() and not self._configured.get(spec.id):
+            # Programs that cannot run here get no path row. A stored path
+            # stays in the registry because saving only updates edited rows.
+            if not spec.offered():
                 continue
             label = "OpenCourant / OpenRadioss" if spec.id == "opencourant" else spec.name
             row = QVBoxLayout()

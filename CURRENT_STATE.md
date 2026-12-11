@@ -2,7 +2,7 @@
 
 ## v1.0 결정 반영 — 프로그램 목록 정리(`WB-13`)·라이선스(`WB-17`) — 2026-12-12
 
-- 프로젝트 상자의 프로그램 선택과 외부 프로그램 경로 설정에서 실행할 수 없는 프로그램을 숨겼습니다. Salome(열기 연결 없음)과 FEniCSx(해석 상자 실행기 없음)는 모든 환경에서, Code_Aster는 Windows에서 숨기고 Linux에서는 그대로 보입니다. LS-DYNA는 원래 목록에 없습니다. 이 프로그램을 이미 쓰는 저장 프로젝트는 그대로 열리고 선택도 유지되며, 경로를 이미 설정했다면 경로 설정 화면에도 남습니다. API(`Workbench.set_node_program`)와 `caelab.pde`는 바꾸지 않았습니다. [목록 정책 시험](tests/test_wb13_program_listing.py)
+- 프로젝트 상자의 프로그램 선택과 외부 프로그램 경로 설정에서 실행할 수 없는 프로그램을 숨겼습니다. Salome(열기 연결 없음)과 FEniCSx(해석 상자 실행기 없음)는 모든 환경에서, Code_Aster는 Windows에서 숨기고 Linux에서는 그대로 보입니다. LS-DYNA는 원래 목록에 없습니다. 이 프로그램을 이미 쓰는 저장 프로젝트는 그대로 열리고 선택도 유지되며, 이미 저장한 경로는 경로 설정 화면에 보이지 않아도 저장 시 지워지지 않습니다. API(`Workbench.set_node_program`)와 `caelab.pde`는 바꾸지 않았습니다. [목록 정책 시험](tests/test_wb13_program_listing.py)
 - `WB-09` v1.0 결정에 따라 CalculiX 전처리는 화면에서 PrePoMax가 전담합니다. 제품 코드 어디에서도 쓰지 않던 Workbench의 MSH→C3D10 변환기(`caelab/adapters/msh_c3d10.py`, 약 1,200줄)와 그 전용 시험 2개를 폐기했습니다. Prep 메시를 CalculiX로 넘기는 경로는 Prep의 헤드리스 `export-calculix` 하나로 모았습니다(Prep PR #97). 화면 연동은 v1.1에서 C3D8I/C3D20R 지원, 경계 세트, 실제 PrePoMax 가져오기 검증 등 조건을 충족한 뒤 엽니다.
 - 두 저장소를 Apache License 2.0으로 지정했습니다. `LICENSE`·`NOTICE`를 추가하고 패키지 메타데이터(`License-Expression: Apache-2.0`)와 휠에 포함했으며, Windows 번들에도 함께 넣습니다. 외부 프로그램·라이브러리는 각자의 라이선스를 따릅니다.
 

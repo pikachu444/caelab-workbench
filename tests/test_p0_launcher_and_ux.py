@@ -183,7 +183,7 @@ def test_program_settings_path_browse_save_and_reload(qt_app, tmp_path, monkeypa
     observed = []
 
     def save_or_reopen(dialog):
-        assert set(dialog.path_edits) == {spec.id for spec in PROGRAMS}
+        assert set(dialog.path_edits) == {spec.id for spec in PROGRAMS if spec.offered()}
         edit = dialog.path_edits["gmsh"]
         observed.append(edit.text())
         if len(observed) == 1:

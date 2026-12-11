@@ -2,6 +2,7 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import json
 import subprocess
 import urllib.request
 
@@ -94,10 +95,15 @@ def test_path_dialog_hides_unrunnable_programs_unless_configured(app, tmp_path):
         assert "calculix" in dialog.path_edits and "opencourant" in dialog.path_edits
     finally:
         dialog.deleteLater()
-    registry.write_text('{"programs": {"salome": {"path": "C:/SALOME/run_salome.bat"}}}', encoding="utf-8")
+    registry.write_text('{"programs": {"salome": {"path": "C:/SALOME/run_salome.bat"}, '
+                        '"calculix": {"path": "C:/ccx/ccx.exe"}}}', encoding="utf-8")
     dialog = ExternalProgramsDialog(registry, statuses)
     try:
-        assert dialog.path_edits["salome"].text() == "C:/SALOME/run_salome.bat"
-        assert all("FEniCSx" not in label.text() for label in dialog.findChildren(QLabel))
+        assert "salome" not in dialog.path_edits
+        dialog.path_edits["calculix"].setText("C:/ccx2/ccx.exe")
+        dialog.accept()
     finally:
         dialog.deleteLater()
+    stored = json.loads(registry.read_text(encoding="utf-8"))
+    # The hidden program's stored path survives a save of the visible rows.
+    assert stored["programs"]["salome"]["path"] == "C:/SALOME/run_salome.bat"
