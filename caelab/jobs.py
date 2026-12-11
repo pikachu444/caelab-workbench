@@ -360,7 +360,7 @@ class JobManager:
                     run.error += f' 실행 기록 저장 실패: {write_error}'
 
     def _run_native(self, run_id, status, timeout):
-        from .native.adapter import OpenRadiossAdapter
+        from .native.adapter import CalculiXAdapter, OpenRadiossAdapter
         from .result_readers import no_checkpoint
 
         with self._native_lock:
@@ -509,9 +509,14 @@ class JobManager:
                     check_cancelled()
                     if file_revision(run.workdir / item["execution_path"]) != item["execution_sha256"]:
                         raise ValueError(f"실행 중 보존 입력이 변경되었습니다: {item['execution_path']}")
-            update(state="completed", parse_state="reading", error="")
+            if isinstance(adapter, CalculiXAdapter):
+                frd = run.workdir / "model.frd"
+                if frd.is_file() and not frd.is_symlink():
+                    snapshot["preserved_frd"] = fingerprint(frd)
+            update(state="completed", parse_state="reading", snapshot=snapshot, error="")
             if run.state == "completed":
                 reading_results = True
+                conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
 
                 def check_conversion():
                     check_cancelled()
@@ -526,20 +531,18 @@ class JobManager:
                         from .native.operations import artifact_path, sha256_file
                         from .native.radioss import animation_paths
 
-                        # Register the solver's closed animation files before
-                        # starting the optional automatic conversion budget.
-                        raw_animations = {}
+                        # Save each closed animation's digest before conversion
+                        # so a later timeout can still leave a manual retry.
+                        raw_animations = snapshot.setdefault("artifacts", {})
                         for path in animation_paths(run.workdir):
-                            check_cancelled()
+                            check_conversion()
                             raw_animations[path.name] = sha256_file(
-                                artifact_path(run.workdir, path.name), check_cancelled)
-                        snapshot["artifacts"] = raw_animations
+                                artifact_path(run.workdir, path.name), check_conversion)
                         update(snapshot=snapshot)
                         collect_options = {
                             "converter_installation": status.path,
                             "run_batch": partial(self.run_radioss_conversion_batch, env=request.env, control=control),
                         }
-                    conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
                     collect_error = None
                     try:
                         result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
@@ -625,6 +628,10 @@ class JobManager:
                         run.error += f' 실행 출력 해시 기록 실패: {exc}'
             with self._native_lock:
                 run.snapshot.setdefault("artifacts", {})
+                if (run.parse_state == "failed" and run.snapshot.get("preserved_frd")
+                        and "model.frd" not in run.snapshot["artifacts"]):
+                    run.result.setdefault("warnings", []).append(
+                        "보존된 원본 FRD를 PrePoMax에서 열 수 있습니다. SHA-256 무결성은 확인되지 않았습니다.")
                 run.finished_at = utc_now()
                 for stage in run.snapshot.get('stages', []):
                     if stage.get('state') == 'pending':

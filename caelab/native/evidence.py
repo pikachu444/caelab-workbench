@@ -405,7 +405,7 @@ def verify_evidence(evidence: dict, asset_root: Path) -> list[str]:
 
 
 def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
-    """Only open recorded, intact exchange files from this selected run."""
+    """Open verified exchange files or a preserved CalculiX FRD from the selected run."""
     _terminal(run)
     files = run.result.get('exchange_files', [])
     if frame_index is not None:
@@ -435,6 +435,12 @@ def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
         if not path.is_file():
             raise ValueError(f'교환 파일이 없습니다: {relative}')
         if not expected.get(relative):
+            preserved = run.snapshot.get('preserved_frd')
+            if (native_format == 'frd' and run.parse_state == 'failed' and run.returncode == 0
+                    and run.state in ('completed', 'cancelled') and preserved):
+                if fingerprint(path) != preserved:
+                    raise ValueError('보존된 원본 FRD가 솔버 종료 이후 변경되었습니다.')
+                return path
             raise ValueError('교환 파일 무결성을 확인할 수 없습니다. 새로 계산한 실행을 선택하세요.')
         if _sha(path) != expected[relative]:
             raise ValueError(f'교환 파일 해시가 일치하지 않습니다: {relative}')

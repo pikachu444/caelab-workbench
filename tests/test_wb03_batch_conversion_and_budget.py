@@ -119,6 +119,48 @@ def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
+def test_raw_animation_hashing_obeys_postprocessing_stop(tmp_path, monkeypatch, radioss_probe, stop):
+    from caelab.native import operations
+
+    wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
+    monkeypatch.setattr(jobs, "POST_CONVERSION_TIMEOUT", 3)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=time.sleep))
+    sha256_file = operations.sha256_file
+    batch_started = []
+
+    def hash_animation(path, check):
+        assert path.name == "tetcaseA001"
+        if stop == "timeout":
+            clock.now = 4.0
+        else:
+            assert wb.cancel_native_run(path.parent.name)
+        check()
+        return sha256_file(path, check)
+
+    def run_batch(folder, steps, **kwargs):
+        batch_started.append(folder)
+        return [{"returncode": 1} for _ in steps]
+
+    monkeypatch.setattr(operations, "sha256_file", hash_animation)
+    monkeypatch.setattr(jobs.JobManager, "run_radioss_conversion_batch", staticmethod(run_batch))
+    try:
+        submitted = wb.submit_native(project, node.id)
+        run = _wait(wb, project, submitted.id)
+        assert batch_started == []
+        assert (run.state, run.returncode, run.parse_state) == (
+            "completed" if stop == "timeout" else "cancelled", 0, "failed",
+        )
+        if stop == "timeout":
+            assert "결과 변환 제한 시간 3초" in run.error
+        assert (run.workdir / "tetcaseA001").is_file()
+        assert "tetcaseA001" not in run.snapshot["artifacts"]
+    finally:
+        assert wb.close()
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
 def test_rereview_calculix_does_not_hash_after_postprocessing_stops(tmp_path, monkeypatch, stop):
     from caelab import connections
     from caelab.native import adapter, operations
@@ -127,12 +169,17 @@ def test_rereview_calculix_does_not_hash_after_postprocessing_stops(tmp_path, mo
     wb = Workbench()
     project = wb.new_native_project("CalculiX postprocessing budget")
     node = wb.add_program_node(project, "analysis", "calculix")
+    results = wb.add_program_node(project, "results", "prepomax")
+    wb.connect_nodes(project, node.id, results.id)
     source = tmp_path / "input.inp"
     source.write_text("*HEADING\nCalculiX probe\n", encoding="ascii")
     wb.set_node_file(project, node.id, source)
     wb.save_native_project(project, tmp_path / "project.json")
     spec = next(spec for spec in connections.PROGRAMS if spec.id == "calculix")
-    monkeypatch.setattr(wb, "programs", lambda: [connections.ProgramStatus(spec, sys.executable)])
+    prepomax = next(spec for spec in connections.PROGRAMS if spec.id == "prepomax")
+    monkeypatch.setattr(wb, "programs", lambda: [
+        connections.ProgramStatus(spec, sys.executable), connections.ProgramStatus(prepomax, sys.executable),
+    ])
     program = "from pathlib import Path; Path('model.frd').write_bytes(b'opaque results')"
     monkeypatch.setattr(connections, "calculix_run_request", lambda status, cwd: connections.LaunchRequest(
         [sys.executable, "-c", program], cwd, dict(os.environ), spec.id))
@@ -164,8 +211,19 @@ def test_rereview_calculix_does_not_hash_after_postprocessing_stops(tmp_path, mo
         assert (run.state, run.returncode, run.parse_state) == (
             "cancelled" if stop == "cancel" else "completed", 0, "failed",
         )
-        assert (run.workdir / "model.frd").read_bytes() == b"opaque results"
+        raw_frd = run.workdir / "model.frd"
+        assert raw_frd.read_bytes() == b"opaque results"
         assert reads == []
+        launches = []
+        monkeypatch.setattr(wb.jobs, "launch", lambda request: launches.append(request))
+        wb.open_native_results(project, results.id)
+        request, = launches
+        assert request.argv[-2:] == ["-f", str(raw_frd)]
+        assert any("FRD" in warning and "SHA-256" in warning for warning in run.result["warnings"])
+        raw_frd.write_bytes(b"changed since the solver exited")
+        with pytest.raises(ValueError, match="변경"):
+            wb.open_native_results(project, results.id)
+        assert launches == [request]
     finally:
         assert wb.close()
 
@@ -290,10 +348,33 @@ def test_rereview_oversize_step_stops_its_tree_before_next_step(tmp_path, monkey
     assert "sourceA001" in error and "size limit" in error
 
 
-@pytest.mark.parametrize("title", ['Gauge "Left", local var 24', 'Panel 3", right'])
-def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, monkeypatch, title):
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows nested converter jobs")
+def test_successful_windows_converter_waits_for_csv_written_by_descendant(tmp_path, monkeypatch):
     monkeypatch.setattr(radioss, "_find_converter", lambda *_: Path(sys.executable))
-    csv_bytes = f'"time","INTERNAL ENERGY","{title}"\n0,10,2\n1,12,3\n'.encode("ascii")
+    csv_bytes = b'"time","INTERNAL ENERGY"\n0,10\n1,12\n'
+    writer = f"import time; from pathlib import Path; time.sleep(.6); Path('history.csv').write_bytes({csv_bytes!r})"
+    wrapper = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {writer!r}])"
+    (tmp_path / "sourceT01").write_text(wrapper, encoding="ascii")
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 12\n", encoding="ascii")
+
+    result = radioss.collect_radioss_results(tmp_path)
+
+    assert result["conversion_errors"] == []
+    history, = result["history"]["sources"]
+    assert (tmp_path / history["csv_file"]).read_bytes() == csv_bytes
+
+
+@pytest.mark.parametrize("title,second_local", [
+    ('Gauge "Left", local var 24', False),
+    ('Panel 3", right', False),
+    ('Gages "left","right"', False),
+    ('Gages "left","right"', True),
+])
+def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, monkeypatch, title, second_local):
+    monkeypatch.setattr(radioss, "_find_converter", lambda *_: Path(sys.executable))
+    header = f'"time","INTERNAL ENERGY","KINETIC ENERGY","{title}"'
+    data = f'{header},"Panel"\n0,10,4,2,5\n1,12,3,3,6\n' if second_local else f'{header}\n0,10,4,2\n1,12,3,3\n'
+    csv_bytes = data.encode("ascii")
     history_program = f"from pathlib import Path\nPath('history.csv').write_bytes({csv_bytes!r})\n"
     (tmp_path / "sourceT01").write_text(history_program, encoding="ascii")
     (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 12\n", encoding="ascii")
@@ -302,8 +383,15 @@ def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, 
 
     history, = result["history"]["sources"]
     assert history["time"] == [0, 1]
-    assert history["series"] == [
+    assert history["series"][:2] == [
         {"column_index": 1, "name": "INTERNAL ENERGY", "values": [10, 12]},
-        {"column_index": 2, "name": title, "values": [2, 3]},
+        {"column_index": 2, "name": "KINETIC ENERGY", "values": [4, 3]},
     ]
+    if second_local:
+        assert history["series"][2:] == [
+            {"column_index": 3, "name": "Column 3", "values": [2, 3]},
+            {"column_index": 4, "name": "Column 4", "values": [5, 6]},
+        ]
+    else:
+        assert history["series"][2:] == [{"column_index": 3, "name": title, "values": [2, 3]}]
     assert (tmp_path / history["csv_file"]).read_bytes() == csv_bytes

@@ -45,6 +45,10 @@ class _WindowsRunGroup:
                         ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD)]
         class Extended(c.Structure):
             _fields_ = [("limits", Limits), ("io", c.c_ulonglong * 6), ("memory", c.c_size_t * 4)]
+        class Accounting(c.Structure):
+            _fields_ = [("times", c.c_longlong * 4), ("page_faults", w.DWORD), ("total", w.DWORD),
+                        ("active", w.DWORD), ("terminated", w.DWORD)]
+        self._accounting = Accounting()
         self.api = c.WinDLL("kernel32", use_last_error=True)
         self.api.CreateJobObjectW.argtypes, self.api.CreateJobObjectW.restype = [w.LPVOID, w.LPCWSTR], w.HANDLE
         self.api.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
@@ -83,28 +87,25 @@ class _WindowsRunGroup:
             raise c.WinError(c.get_last_error())
         self.close()
 
+    def active(self):
+        import ctypes as c
+
+        info = self._accounting
+        if not self.api.QueryInformationJobObject(self.handle, 1, c.byref(info), c.sizeof(info), None):
+            raise c.WinError(c.get_last_error())
+        return info.active
+
     def finish(self, *, grace, timeout):
         import ctypes as c
-        from ctypes import wintypes as w
-
-        class Accounting(c.Structure):
-            _fields_ = [("times", c.c_longlong * 4), ("page_faults", w.DWORD), ("total", w.DWORD),
-                        ("active", w.DWORD), ("terminated", w.DWORD)]
-
-        def active():
-            info = Accounting()
-            if not self.api.QueryInformationJobObject(self.handle, 1, c.byref(info), c.sizeof(info), None):
-                raise c.WinError(c.get_last_error())
-            return info.active
 
         deadline = time.monotonic() + grace
-        while active() and time.monotonic() < deadline:
+        while self.active() and time.monotonic() < deadline:
             time.sleep(.025)
-        if active():
+        if self.active():
             if not self.api.TerminateJobObject(self.handle, 126):
                 raise c.WinError(c.get_last_error())
             deadline = time.monotonic() + timeout
-            while active():
+            while self.active():
                 if time.monotonic() >= deadline:
                     raise TimeoutError("converter Job Object still has active descendants")
                 time.sleep(.025)
@@ -148,7 +149,9 @@ def _batch(manifest, environment):
                         # A nested job owns this step without leaving the batch's job.
                         group = _WindowsRunGroup(process)
                         _resume_owned_windows_process(process)
-                    while process.poll() is None:
+                    # The owning worker still checks cancellation and the
+                    # deadline while this step's descendants finish writing.
+                    while (group.active() if group is not None else process.poll() is None):
                         oversized = _oversized_output(limits)
                         if oversized is not None:
                             if group is None:
@@ -161,8 +164,10 @@ def _batch(manifest, environment):
                             if group is None:
                                 process.kill()
                                 process.wait(timeout=5)
-                            else:
+                            elif oversized is not None:
                                 group.finish(grace=0, timeout=5)
+                            else:
+                                group.close()
                         except (OSError, subprocess.TimeoutExpired) as exc:
                             raise RuntimeError("converter process tree could not be stopped") from exc
                 returncode = process.wait()

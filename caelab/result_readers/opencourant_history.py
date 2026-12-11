@@ -96,14 +96,12 @@ def _times(coordinates, *, minimum=1):
         raise ResultError("INVALID_DATASET", "sample times must be finite and strictly increasing")
 
 
-def _producer_header(line):
-    # th_to_csv wraps native titles in quotes without escaping embedded quotes.
-    text = line.rstrip("\r\n")
-    quoted = text.removesuffix(",")
-    if not quoted.startswith('"time","') or not quoted.endswith('"'):
-        raise csv.Error("unrecognized th_to_csv header")
-    columns = tuple(quoted[1:-1].split('","'))
-    return (*columns, "") if quoted != text else columns
+_GLOBAL_HEADERS = (
+    "time", "INTERNAL ENERGY", "KINETIC ENERGY", "X-MOMENTUM", "Y-MOMENTUM", "Z-MOMENTUM", "MASS",
+    "TIME STEP", "ROTATION ENERGY", "EXTERNAL WORK", "SPRING ENERGY", "CONTACT ENERGY", "HOURGLASS ENERGY",
+    "ELASTIC CONTACT ENERGY", "FRICTIONAL CONTACT ENERGY", "DAMPING CONTACT ENERGY", "PLASTIC WORK",
+    "ADDED MASS", "PERCENTAGE ADDED MASS", "INLET MASS", "OUTLET MASS", "INLET ENERGY", "OUTLET ENERGY",
+)
 
 
 def _trim_producer_delimiter(header, width):
@@ -113,6 +111,33 @@ def _trim_producer_delimiter(header, width):
     return header
 
 
+def _producer_header(line, width):
+    # The producer writes each title literally between quotes. Its numeric row
+    # gives the width even when the header has extra apparent delimiters.
+    try:
+        standard = _trim_producer_delimiter(tuple(next(csv.reader([line], strict=True))), width)
+        if len(standard) == width:
+            return standard
+    except csv.Error:
+        pass
+    fields = tuple(line.rstrip("\r\n").removesuffix(",")[1:-1].split('","'))
+    if len(fields) <= width:
+        return fields
+    globals_found = []
+    for label, expected in zip(fields, _GLOBAL_HEADERS):
+        if label.strip() != expected:
+            break
+        globals_found.append(label)
+    count = len(globals_found)
+    if count >= width:
+        return fields
+    if count == width - 1:
+        return (*globals_found, '","'.join(fields[count:]))
+    # More than one remaining title makes the split ambiguous. Keep the
+    # verified global labels and expose the other samples by their position.
+    return (*globals_found, *(f"Column {index}" for index in range(count, width)))
+
+
 def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=False) -> dict:
     """Read exact header cells and finite data rows without synthesizing time."""
     check = check_cancelled or no_checkpoint
@@ -120,27 +145,22 @@ def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=Fals
     try:
         with Path(csv_path).open(encoding=encoding, errors=errors, newline="") as stream:
             producer_line = stream.readline() if positional_headers else ""
-            reader = csv.reader(chain((producer_line,), stream) if producer_line else stream, strict=True)
-            try:
-                raw_header = tuple(next(reader, ()))
-            except csv.Error:
-                if not positional_headers:
-                    raise
-                check()
-                stream.seek(0)
-                stream.readline()
-                raw_header = _producer_header(producer_line)
+            native_header = (producer_line.startswith('"time","')
+                             and producer_line.rstrip("\r\n").removesuffix(",").endswith('"'))
+            if native_header:
+                # The native converter writes its entire header on one line.
                 reader = csv.reader(stream, strict=True)
+                raw_header = ()
+            else:
+                reader = csv.reader(chain((producer_line,), stream) if producer_line else stream, strict=True)
+                raw_header = tuple(next(reader, ()))
             normalized = None if positional_headers else _headers(raw_header)
             rows = []
             for index, row in enumerate(reader):
                 check()
                 if positional_headers and index == 0:
-                    raw_header = _trim_producer_delimiter(raw_header, len(row))
-                    if len(raw_header) != len(row):
-                        # A quote followed by a comma can be accepted as a
-                        # column boundary even inside an unescaped native title.
-                        raw_header = _trim_producer_delimiter(_producer_header(producer_line), len(row))
+                    raw_header = (_producer_header(producer_line, len(row)) if native_header
+                                  else _trim_producer_delimiter(raw_header, len(row)))
                 if len(row) != len(raw_header):
                     raise ResultError("INVALID_DATASET", f"CSV row {index} has the wrong width")
                 if positional_headers:
@@ -152,7 +172,7 @@ def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=Fals
                     rows.append(samples)
                 else:
                     rows.append(tuple(map(float, row)))
-            if positional_headers:
+            if positional_headers and (rows or not native_header):
                 # Native runs expose the producer's columns by index. Labels
                 # including "NO NAME" can be repeated in unbound history files.
                 normalized = tuple(map(_normalized, raw_header))
