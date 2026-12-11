@@ -301,7 +301,7 @@ def _active_rad_paths(root, snapshot, paths, check):
     return tuple(active.items())
 
 
-def _rad_snapshot_metadata(root, receipt, check, *, animation):
+def _rad_snapshot_metadata(root, receipt, check, *, animation, shell_topology_only=False):
     paths = tuple(dict.fromkeys(snapshot_deck_paths(root, receipt)))
     if not paths:
         return None, [], {}
@@ -331,10 +331,17 @@ def _rad_snapshot_metadata(root, receipt, check, *, animation):
                 row = next((row for row in rows if row.strip()), "")
                 default_isolid = int(row[:10].strip() or "0")
             if head == "NODE" and animation:
-                if len(card) > 1 and int(card[1]) != 0:
+                if len(card) > 2 or (len(card) == 2 and not re.fullmatch(r"[0-9]{1,10}", card[1])):
+                    raise ValueError("invalid RAD /NODE unit identifier")
+                if not shell_topology_only and len(card) == 2 and int(card[1]) != 0:
                     raise ValueError("local RAD node units are unsupported")
                 for row in rows:
                     if not row.strip():
+                        continue
+                    if shell_topology_only:
+                        # Local units scale XYZ, while shell coverage only needs IDs.
+                        node, = _rad_fields(row, (10,), int)
+                        add(nodes, str(node), None)
                         continue
                     node, x, y, z = _rad_fields(row, (10, 20, 20, 20), lambda v: float(v.upper().replace("D", "E")))
                     if not node.is_integer() or not all(map(math.isfinite, (x, y, z))):
@@ -420,11 +427,15 @@ def _rad_snapshot_metadata(root, receipt, check, *, animation):
                 elif nip == 0 and law_id not in {0, 1, 91, 136}:
                     nip = 3
                 shell_nip_by_id[eid] = nip
-            mesh = {"node_coordinates": nodes, "elements": elements, "shell_ids": sorted(map(int, shells)),
+            mesh = {"elements": elements, "shell_ids": sorted(map(int, shells)),
                     "solid_ids": sorted(map(int, solids)), "shell_nip_by_id": shell_nip_by_id}
+            if not shell_topology_only:
+                mesh["node_coordinates"] = nodes
         return mesh, history, formulations
     except _RadIncludePathError as exc:
         raise ResultError("PATH_ESCAPE", str(exc)) from exc
+    except TimeoutError:
+        raise
     except (OSError, ValueError, IndexError, KeyError) as exc:
         if isinstance(exc, ResultError):
             raise

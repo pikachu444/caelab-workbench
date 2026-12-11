@@ -1408,7 +1408,10 @@ class NativeAnalysisWindow(QMainWindow):
                     component_name = component.get('name', components)
                     self._append_row(self.field_table, [field_label, component_labels.get(component_name, component_name),
                                      '?' if low is None else f'{low:.4g}', '?' if high is None else f'{high:.4g}', field_unit])
-                lines.append(f"{field_label} ({components}) — 판독 절점 {coverage.get('record_count', '?')} / 메시 절점 {coverage.get('mesh_node_count', '?')}")
+                if item.get('association') == 'cell' or ('mesh_element_count' in coverage and 'mesh_node_count' not in coverage):
+                    lines.append(f"{field_label} ({components}) — 판독 요소 {coverage.get('record_count', '?')} / 메시 요소 {coverage.get('mesh_element_count', '?')}")
+                else:
+                    lines.append(f"{field_label} ({components}) — 판독 절점 {coverage.get('record_count', '?')} / 메시 절점 {coverage.get('mesh_node_count', '?')}")
                 for component in component_rows:
                     low, high = component.get("minimum"), component.get("maximum")
                     if low is not None and high is not None:

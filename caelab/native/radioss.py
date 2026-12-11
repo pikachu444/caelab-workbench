@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -464,9 +466,11 @@ def _read_exchange_frame(path: Path, checkpoint, shell_nip):
         grid.point_data, ("NativeNodeId", "NODE_ID", "node_id"), len(grid.points), "RadiossNodeId")
     element_ids, source_element_ids = _frame_ids(
         grid.cell_data, ("NativeElementId", "ELEMENT_ID"), len(grid.cells), "RadiossElementId")
-    if ({"NativeElementId", "ELEMENT_ID"} & grid.cell_data.keys()
-            and any((vtk_fields.shell_layer_number(name) or 0) > 1 for name in grid.cell_data)):
-        grid.shell_nip_by_id = shell_nip()
+    numbered_layers = [name for name in grid.cell_data if (vtk_fields.shell_layer_number(name) or 0) > 1]
+    if numbered_layers:
+        native_ids = bool({"NativeElementId", "ELEMENT_ID"} & grid.cell_data.keys())
+        require_archive = legacy and any("Coverage_" + name not in grid.cell_data for name in numbered_layers)
+        grid.shell_nip_by_id = shell_nip(native_ids, require_archive)
         grid.element_ids = (element_ids if source_element_ids is None
                             else [source_element_ids[element] for element in element_ids])
     displacement = grid.point_data.get("Displacement" if legacy else "DISP")
@@ -549,6 +553,11 @@ def _frame_name(path):
 def _frame_order(path):
     name = _frame_name(path)
     return name.casefold().rstrip("0123456789"), int(re.search(r"\d+$", name)[0])
+
+
+def animation_paths(workdir):
+    return sorted((path for path in workdir.iterdir()
+                   if path.is_file() and re.fullmatch(r".*A\d{3,}", path.name, re.I)), key=_frame_order)
 
 
 def _frame_key(path):
@@ -677,13 +686,35 @@ def _write_pvd(workdir, frames, checkpoint):
     return relative
 
 
+@contextmanager
+def _conversion_folder(workdir: Path):
+    """Private batch folder that is removed even while a killed converter's
+    handles are still closing on Windows."""
+    folder = tempfile.mkdtemp(prefix=".rad-convert-", dir=workdir)
+    try:
+        yield folder
+    finally:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                shutil.rmtree(folder)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+
 def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_installation=None, run_batch=None) -> dict:
     workdir = Path(workdir).resolve()
     checkpoint = check_cancelled or (lambda: None)
     checkpoint()
+    shell_warnings: list[str] = []
 
     @cache
-    def shell_nip():
+    def load_shell_nip():
         from .converters import _rad_snapshot_metadata
         from .operations import INPUT_SNAPSHOT, artifact_path, read_object, with_input_snapshot
 
@@ -691,17 +722,26 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
         try:
             receipt = read_object(artifact_path(workdir, "job.json"))
             receipt = with_input_snapshot(receipt, artifact_path(workdir, INPUT_SNAPSHOT))
-            mesh, _, _ = _rad_snapshot_metadata(workdir, receipt, checkpoint, animation=True)
+            mesh, _, _ = _rad_snapshot_metadata(workdir, receipt, checkpoint, animation=True, shell_topology_only=True)
+            if not mesh or not mesh["shell_nip_by_id"]:
+                return {}, "no archived shell integration counts"
         except TimeoutError:
             raise
-        except (OSError, ValueError, KeyError):
+        except FileNotFoundError:
+            return {}, "the archived run receipt or input deck is missing"
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             checkpoint()
-            return {}
-        return {int(element): nip for element, nip in mesh["shell_nip_by_id"].items()} if mesh else {}
+            return {}, str(exc)
+        return {int(element): nip for element, nip in mesh["shell_nip_by_id"].items()}, None
+
+    def shell_nip(native_ids, require_archive):
+        counts, error = load_shell_nip() if native_ids else ({}, "native element IDs are missing")
+        if require_archive and error and not shell_warnings:
+            shell_warnings.append(f"Numbered shell stress coverage could not be verified: {error}")
+        return counts
 
     listings = sorted(workdir.glob("*_0001.out")) or sorted(workdir.glob("*.out"))
-    animations = sorted((path for path in workdir.iterdir()
-                         if path.is_file() and re.fullmatch(r".*A\d{3,}", path.name, re.I)), key=_frame_order)
+    animations = animation_paths(workdir)
     histories = sorted(path for path in workdir.iterdir() if path.name.upper().endswith("T01") and path.is_file())
     rendered = sorted(path for folder in (workdir, workdir / "results") for path in folder.glob("*")
                       if path.suffix.lower() in {".vtk", ".vtu"} and path.is_file())
@@ -734,7 +774,7 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
         from ..jobs import JobManager
 
         run_batch = JobManager.run_radioss_conversion_batch
-    with tempfile.TemporaryDirectory(prefix=".rad-convert-", dir=workdir) as folder:
+    with _conversion_folder(workdir) as folder:
         batch_dir = Path(folder)
         steps = []
         frames, pending, frame_warnings, frame_errors, geometry_only = _publish_frames(
@@ -780,6 +820,7 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
     if len(frames) > 1:
         exchange_files.insert(0, _write_pvd(workdir, frames, checkpoint))
     exchange_files.extend(source["csv_file"] for source in history)
+    warnings.extend(shell_warnings)
     warnings.extend(conversion_errors)
 
     if not inputs:
@@ -790,7 +831,7 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
         warnings.append("Hourglass ratio is undefined because internal energy is zero.")
     status = "failed" if failure or (not inputs and not listings) else "readable"
     if status == "readable" and (not inputs or not listings or not energies or geometry_only or
-                                 len(frames) != len(inputs) or conversion_errors):
+                                 len(frames) != len(inputs) or conversion_errors or shell_warnings):
         status = "partial"
     primary = inputs[0].relative_to(workdir).as_posix() if inputs else listings[-1].name if listings else None
     return {"status": status, "frames": frames, "exchange_files": exchange_files,

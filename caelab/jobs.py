@@ -32,6 +32,7 @@ from .solvers.base import ResultSet, SolverConverter
 from .validate.checker import validate_model
 from .native.input_snapshot import snapshot_input
 from .native.run_store import NativeRun, RunStore, TERMINAL_STATES, atomic_json, utc_now
+from .native.windows_gate import _CREATE_SUSPENDED, _WindowsRunGroup, _resume_owned_windows_process
 from .project import FileReference, file_revision
 
 JOB_STATES = ("queued", "preparing", "running", "succeeded", "failed", "cancelled")
@@ -185,103 +186,6 @@ def _posix_group_alive(pgid):
                 return True
         return False
     return True
-
-
-def _resume_owned_windows_process(process):
-    # Popen closes the initial thread handle. Resume only after assigning the
-    # suspended process to the Job Object, so it cannot spawn an unowned child.
-    import ctypes as c
-    from ctypes import wintypes as w
-
-    resume = c.WinDLL("ntdll").NtResumeProcess
-    resume.argtypes, resume.restype = [w.HANDLE], c.c_long
-    status = resume(w.HANDLE(int(process._handle)))
-    if status < 0:
-        raise OSError(f"Could not resume converter (NTSTATUS {status & 0xffffffff:#010x})")
-
-
-class _WindowsRunGroup:
-    """Kernel Job ownership, with solver release gated until assignment succeeds."""
-    def __init__(self, process):
-        import ctypes as c
-        from ctypes import wintypes as w
-        # Structure layouts follow the Windows SDK JOBOBJECT_* definitions.
-        class Limits(c.Structure):
-            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
-                        ("minimum", c.c_size_t), ("maximum", c.c_size_t), ("active", w.DWORD),
-                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD)]
-        class Extended(c.Structure):
-            _fields_ = [("limits", Limits), ("io", c.c_ulonglong * 6), ("memory", c.c_size_t * 4)]
-        self.api = c.WinDLL("kernel32", use_last_error=True)
-        self.api.CreateJobObjectW.argtypes, self.api.CreateJobObjectW.restype = [w.LPVOID, w.LPCWSTR], w.HANDLE
-        self.api.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
-        self.api.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
-        self.api.CloseHandle.argtypes = [w.HANDLE]
-        self.api.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
-        self.api.QueryInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPVOID]
-        self.handle = self.api.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise c.WinError(c.get_last_error())
-        try:
-            information = Extended()
-            self._information = information
-            information.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not self.api.SetInformationJobObject(self.handle, 9, c.byref(information), c.sizeof(information)):
-                raise c.WinError(c.get_last_error())
-            if not self.api.AssignProcessToJobObject(self.handle, w.HANDLE(int(process._handle))):
-                raise c.WinError(c.get_last_error())
-        except Exception:
-            self.close()
-            raise
-
-    def disown(self):
-        """Keep a successfully opened external GUI alive after this owner exits."""
-        import ctypes as c
-        self._information.limits.flags = 0
-        if not self.api.SetInformationJobObject(self.handle, 9, c.byref(self._information),
-                                               c.sizeof(self._information)):
-            raise c.WinError(c.get_last_error())
-        self.close()
-
-    def terminate(self):
-        # Explicit termination also covers failure after disown cleared limits.
-        if self.handle and not self.api.TerminateJobObject(self.handle, 126):
-            import ctypes as c
-            raise c.WinError(c.get_last_error())
-        self.close()
-
-    def finish(self, *, grace, timeout):
-        import ctypes as c
-        from ctypes import wintypes as w
-
-        class Accounting(c.Structure):
-            _fields_ = [("times", c.c_longlong * 4), ("page_faults", w.DWORD), ("total", w.DWORD),
-                        ("active", w.DWORD), ("terminated", w.DWORD)]
-
-        def active():
-            info = Accounting()
-            if not self.api.QueryInformationJobObject(self.handle, 1, c.byref(info), c.sizeof(info), None):
-                raise c.WinError(c.get_last_error())
-            return info.active
-
-        deadline = time.monotonic() + grace
-        while active() and time.monotonic() < deadline:
-            time.sleep(.025)
-        if active():
-            if not self.api.TerminateJobObject(self.handle, 126):
-                raise c.WinError(c.get_last_error())
-            deadline = time.monotonic() + timeout
-            while active():
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("converter Job Object still has active descendants")
-                time.sleep(.025)
-        self.close()
-
-    def close(self):
-        if self.handle:
-            if not self.api.CloseHandle(self.handle):
-                raise OSError("Windows Job handle 종료를 확인하지 못했습니다.")
-            self.handle = None
 
 
 class _ExternalLaunchError(RuntimeError):
@@ -504,7 +408,8 @@ class JobManager:
                 if path.is_file():
                     if not path.resolve().is_relative_to(root):
                         raise ValueError(f'실행 출력 경로가 실행 폴더 밖을 가리킵니다: {path}')
-                    digests[path] = sha256_file(path, check)
+                    relative = path.relative_to(run.workdir).as_posix()
+                    digests[path] = snapshot.get("artifacts", {}).get(relative) or sha256_file(path, check)
             snapshot["artifacts"] = {path.relative_to(run.workdir).as_posix(): digests[path]
                                      for path in paths if path in digests}
             if include_outputs:
@@ -607,7 +512,6 @@ class JobManager:
             update(state="completed", parse_state="reading", error="")
             if run.state == "completed":
                 reading_results = True
-                conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
 
                 def check_conversion():
                     check_cancelled()
@@ -619,10 +523,23 @@ class JobManager:
                 try:
                     collect_options = {}
                     if is_radioss:
+                        from .native.operations import artifact_path, sha256_file
+                        from .native.radioss import animation_paths
+
+                        # Register the solver's closed animation files before
+                        # starting the optional automatic conversion budget.
+                        raw_animations = {}
+                        for path in animation_paths(run.workdir):
+                            check_cancelled()
+                            raw_animations[path.name] = sha256_file(
+                                artifact_path(run.workdir, path.name), check_cancelled)
+                        snapshot["artifacts"] = raw_animations
+                        update(snapshot=snapshot)
                         collect_options = {
                             "converter_installation": status.path,
                             "run_batch": partial(self.run_radioss_conversion_batch, env=request.env, control=control),
                         }
+                    conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
                     collect_error = None
                     try:
                         result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
@@ -686,10 +603,9 @@ class JobManager:
             except OSError:
                 pass
         finally:
-            # Other adapters also use hashes to reopen saved input on cancelled
-            # runs. Radioss result hashing stays inside its conversion budget.
-            if ("artifacts" not in run.snapshot and not control["cleanup_failed"]
-                    and (not is_radioss or not reading_results)):
+            # Other adapters use hashes to reopen saved input on runs cancelled
+            # before result collection. Result collection has its own budget.
+            if not reading_results and "artifacts" not in run.snapshot and not control["cleanup_failed"]:
                 try:
                     failed_snapshot = run.snapshot.copy()
                     record_artifacts(failed_snapshot, check_solver if is_radioss else no_checkpoint)
@@ -1000,8 +916,7 @@ class JobManager:
         from .native.operations import read_object
         from .result_readers import ResultError
 
-        create_suspended = 0x00000004
-        config = ({"creationflags": subprocess.CREATE_NO_WINDOW | create_suspended}
+        config = ({"creationflags": subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED}
                   if os.name == "nt" else {"start_new_session": True})
         gate = acknowledgement = None
         try:

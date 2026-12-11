@@ -6,6 +6,7 @@ import csv
 import hashlib
 import math
 import re
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -105,13 +106,21 @@ def _producer_header(line):
     return (*columns, "") if quoted != text else columns
 
 
+def _trim_producer_delimiter(header, width):
+    # th_to_csv may append a delimiter after the last global header.
+    if header[-1:] == ("",) and len(header) == width + 1:
+        return header[:-1]
+    return header
+
+
 def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=False) -> dict:
     """Read exact header cells and finite data rows without synthesizing time."""
     check = check_cancelled or no_checkpoint
     encoding, errors = ("utf-8", "replace") if positional_headers else ("ascii", "strict")
     try:
         with Path(csv_path).open(encoding=encoding, errors=errors, newline="") as stream:
-            reader = csv.reader(stream, strict=True)
+            producer_line = stream.readline() if positional_headers else ""
+            reader = csv.reader(chain((producer_line,), stream) if producer_line else stream, strict=True)
             try:
                 raw_header = tuple(next(reader, ()))
             except csv.Error:
@@ -119,15 +128,19 @@ def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=Fals
                     raise
                 check()
                 stream.seek(0)
-                raw_header = _producer_header(stream.readline())
+                stream.readline()
+                raw_header = _producer_header(producer_line)
                 reader = csv.reader(stream, strict=True)
             normalized = None if positional_headers else _headers(raw_header)
             rows = []
             for index, row in enumerate(reader):
                 check()
-                if positional_headers and index == 0 and raw_header[-1:] == ("",) and len(raw_header) == len(row) + 1:
-                    # th_to_csv adds a delimiter after the last global header.
-                    raw_header = raw_header[:-1]
+                if positional_headers and index == 0:
+                    raw_header = _trim_producer_delimiter(raw_header, len(row))
+                    if len(raw_header) != len(row):
+                        # A quote followed by a comma can be accepted as a
+                        # column boundary even inside an unescaped native title.
+                        raw_header = _trim_producer_delimiter(_producer_header(producer_line), len(row))
                 if len(row) != len(raw_header):
                     raise ResultError("INVALID_DATASET", f"CSV row {index} has the wrong width")
                 if positional_headers:

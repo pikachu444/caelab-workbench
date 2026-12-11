@@ -1,6 +1,7 @@
 """WB-03 checks at the real gate and Workbench worker boundaries."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -76,6 +77,8 @@ def test_one_owned_gate_converts_every_animation_and_history(tmp_path, monkeypat
 
 def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatch, radioss_probe,
                                                             unbudgeted_output_reads):
+    from caelab.native.operations import plan_conversion
+
     wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
     monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
     monkeypatch.setattr(jobs, "POST_CONVERSION_TIMEOUT", 3.0)
@@ -104,8 +107,65 @@ def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatc
             ("starter", "completed", 0), ("engine", "completed", 0),
         ]
         assert unbudgeted_output_reads == []
-        assert "tetcaseA001" not in run.snapshot["artifacts"]
-        assert (run.workdir / "tetcaseA001").read_bytes().startswith(b"\x00\x01")
+        raw = run.workdir / "tetcaseA001"
+        assert raw.read_bytes().startswith(b"\x00\x01")
+        plan = plan_conversion(wb._run_store(project), run.id, "OC-ANIM-1", sys.executable, ["A001"],
+                               {"allow_custom_executable": True})
+        digest = project_files.file_revision(raw)
+        assert run.snapshot["artifacts"][raw.name] == digest
+        assert plan["source_artifacts"][0]["sha256"] == digest
+    finally:
+        assert wb.close()
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+def test_rereview_calculix_does_not_hash_after_postprocessing_stops(tmp_path, monkeypatch, stop):
+    from caelab import connections
+    from caelab.native import adapter, operations
+    from caelab.workbench import Workbench
+
+    wb = Workbench()
+    project = wb.new_native_project("CalculiX postprocessing budget")
+    node = wb.add_program_node(project, "analysis", "calculix")
+    source = tmp_path / "input.inp"
+    source.write_text("*HEADING\nCalculiX probe\n", encoding="ascii")
+    wb.set_node_file(project, node.id, source)
+    wb.save_native_project(project, tmp_path / "project.json")
+    spec = next(spec for spec in connections.PROGRAMS if spec.id == "calculix")
+    monkeypatch.setattr(wb, "programs", lambda: [connections.ProgramStatus(spec, sys.executable)])
+    program = "from pathlib import Path; Path('model.frd').write_bytes(b'opaque results')"
+    monkeypatch.setattr(connections, "calculix_run_request", lambda status, cwd: connections.LaunchRequest(
+        [sys.executable, "-c", program], cwd, dict(os.environ), spec.id))
+    clock = SimpleNamespace(offset=0.0)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock.offset,
+                                                     sleep=time.sleep))
+    monkeypatch.setattr(jobs, "POST_CONVERSION_TIMEOUT", 3.0)
+    reads = []
+    sha256_file = operations.sha256_file
+
+    def observe(path, *args):
+        if path.name == "model.frd":
+            reads.append(path)
+        return sha256_file(path, *args)
+
+    def stop_collection(self, workdir, *, check_cancelled):
+        if stop == "cancel":
+            assert wb.cancel_native_run(workdir.name)
+        else:
+            clock.offset = 4.0
+        check_cancelled()
+        pytest.fail("result collection continued after its stop")
+
+    monkeypatch.setattr(operations, "sha256_file", observe)
+    monkeypatch.setattr(adapter.CalculiXAdapter, "collect_results", stop_collection)
+    try:
+        submitted = wb.submit_native(project, node.id)
+        run = _wait(wb, project, submitted.id)
+        assert (run.state, run.returncode, run.parse_state) == (
+            "cancelled" if stop == "cancel" else "completed", 0, "failed",
+        )
+        assert (run.workdir / "model.frd").read_bytes() == b"opaque results"
+        assert reads == []
     finally:
         assert wb.close()
 
@@ -188,9 +248,52 @@ def test_review_oversize_converter_output_only_fails_its_step(tmp_path, monkeypa
     assert (tmp_path / "sourceA002").is_file()
 
 
-def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows nested converter jobs")
+def test_rereview_oversize_step_stops_its_tree_before_next_step(tmp_path, monkeypatch):
+    from caelab.native import converters
+    from test_p0_launcher_and_ux import LEGACY
+
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
+    monkeypatch.setattr(converters, "GUNZIP_LIMIT", 1024)
+    launches = observe_batches(monkeypatch)
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 24\n", encoding="ascii")
+    heartbeat = (
+        "from pathlib import Path\nimport time\n"
+        "while True:\n"
+        " with Path('heartbeat').open('ab') as out: out.write(b'.')\n"
+        " time.sleep(.02)\n"
+    )
+    oversized = (
+        "from pathlib import Path\nimport subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {heartbeat!r}])\n"
+        "while not Path('heartbeat').is_file(): time.sleep(.02)\n"
+        "print('x' * 2048, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    next_step = (
+        "from pathlib import Path\nimport time\n"
+        "heartbeat = Path('heartbeat')\n"
+        "size_before = heartbeat.stat().st_size\n"
+        "time.sleep(.4)\n"
+        "assert heartbeat.stat().st_size == size_before, 'previous converter descendant still writes'\n"
+        f"print({LEGACY!r})\n"
+    )
+    (tmp_path / "sourceA001").write_text(oversized, encoding="ascii")
+    (tmp_path / "sourceA002").write_text(next_step, encoding="ascii")
+
+    result = radioss.collect_radioss_results(tmp_path)
+
+    batch, = launches
+    assert len(batch) == 2
+    assert [frame["name"] for frame in result["frames"]] == ["sourceA002"]
+    error, = result["conversion_errors"]
+    assert "sourceA001" in error and "size limit" in error
+
+
+@pytest.mark.parametrize("title", ['Gauge "Left", local var 24', 'Panel 3", right'])
+def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, monkeypatch, title):
     monkeypatch.setattr(radioss, "_find_converter", lambda *_: Path(sys.executable))
-    csv_bytes = b'"time","INTERNAL ENERGY","Gauge "Left", local var 24"\n0,10,2\n1,12,3\n'
+    csv_bytes = f'"time","INTERNAL ENERGY","{title}"\n0,10,2\n1,12,3\n'.encode("ascii")
     history_program = f"from pathlib import Path\nPath('history.csv').write_bytes({csv_bytes!r})\n"
     (tmp_path / "sourceT01").write_text(history_program, encoding="ascii")
     (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 12\n", encoding="ascii")
@@ -201,6 +304,6 @@ def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, 
     assert history["time"] == [0, 1]
     assert history["series"] == [
         {"column_index": 1, "name": "INTERNAL ENERGY", "values": [10, 12]},
-        {"column_index": 2, "name": 'Gauge "Left", local var 24', "values": [2, 3]},
+        {"column_index": 2, "name": title, "values": [2, 3]},
     ]
     assert (tmp_path / history["csv_file"]).read_bytes() == csv_bytes

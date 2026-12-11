@@ -151,7 +151,9 @@ def test_review_native_gps_von_mises(tmp_path, gps_names, cell_vm):
     assert frame["summary"]["max_nodal_von_mises"] == max(max(samples[name]) for name in gps_names)
 
 
-def test_review_shell_layer_coverage_uses_archived_effective_nip(tmp_path):
+@pytest.mark.parametrize("node_card", [b"/NODE", b"/NODE/1", b"/NODE/7"])
+@pytest.mark.parametrize("supported", [True, False], ids=["valid-property", "unsupported-property"])
+def test_review_shell_layer_coverage_uses_archived_effective_nip(tmp_path, node_card, supported):
     from test_postprocessing_readers import _rad_mesh_deck, _vtk
 
     second_shell = (
@@ -159,18 +161,39 @@ def test_review_shell_layer_coverage_uses_archived_effective_nip(tmp_path):
         "/SH3N/30\n" + "".join(f"{i:10d}" for i in (303, 11, 12, 13)) + "\n/END\n"
     ).encode()
     deck = tmp_path / "source_0000.rad"
-    deck.write_bytes(_rad_mesh_deck(material=None).replace(b"/END\n", second_shell))
+    content = _rad_mesh_deck(material=None).replace(b"/END\n", second_shell)
+    node_block = node_card + b"\n"
+    if node_card != b"/NODE":
+        unit_id = node_card.removeprefix(b"/NODE/")
+        local_units = f"{'kg':>20}{'m':>20}{'s':>20}\n".encode("ascii")
+        model_units = f"{'Mg':>20}{'mm':>20}{'s':>20}\n".encode("ascii")
+        node_block = b"/UNIT/" + unit_id + b"\nLocal metre coordinates\n" + local_units + node_block
+        content = content.replace(b"#RADIOSS STARTER\n", b"#RADIOSS STARTER\n/BEGIN\nShell probe\n      2024\n"
+                                  + model_units * 2)
+    content = content.replace(b"/NODE\n", node_block)
+    if not supported:
+        content = content.replace(b"/PROP/SHELL/7", b"/PROP/UNSUPPORTED/7")
+    deck.write_bytes(content)
     (tmp_path / "job.json").write_text(json.dumps({"snapshot": {
         "execution_input": deck.name, "files": [{"execution_path": deck.name, "sha256": file_revision(deck)}],
     }}), encoding="ascii")
     (tmp_path / "sourceA001.vtk").write_text(_vtk(extra_shell=True), encoding="ascii")
-    frame, = collect_radioss_results(tmp_path)["frames"]
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 24\n", encoding="ascii")
+    result = collect_radioss_results(tmp_path)
+    frame, = result["frames"]
     grid = vtk_fields.read_vtu(tmp_path / frame["vtu_file"])
     name = "2DELEM_Stress_(layer__3)_"
-    np.testing.assert_equal(grid.cell_data[name][:, 0], [np.nan, np.nan, 5])
+    np.testing.assert_equal(grid.cell_data[name][:, 0], [np.nan, np.nan, 5 if supported else np.nan])
     assert np.isfinite(grid.cell_data["3DELEM_Stress"][1]).all()
     field = next(field for field in frame["fields"] if field["name"] == name)
-    assert field["coverage"] == {"mesh_element_count": 3, "record_count": 1}
+    assert field["coverage"] == {"mesh_element_count": 3, "record_count": int(supported)}
+    if supported:
+        assert result["status"] == "readable"
+        assert not result["warnings"]
+    else:
+        assert result["status"] == "partial"
+        warning, = result["warnings"]
+        assert "shell" in warning.lower() and "cannot resolve property 7" in warning
 
 
 @pytest.mark.parametrize("appended", [False, True], ids=["ascii", "vtk-fallback"])
