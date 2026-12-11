@@ -134,7 +134,7 @@ stateDiagram-v2
   - **기구현 실적 (PR34, PR62, PR63)**: 정확히 두 인접 평면 패치의 직선 스윕 및 공유 경계 정합(`structured_geometry.py`), divisions/global layers 분할 및 레시피 보존/재생성. (단일 패치 제한은 `mesh_workflow.py`의 코너/벡터 편집 UI에 한정)
   - **신규 제안 범위 (미구현)**: 양단 바이어스(Biasing ratio), 다중 3개 이상 패치 스윕, 곡면 가이드 스윕.
 * **3.2 4면체 테트라 메시어 (Tetrahedral Meshing)**:
-  - **기구현 직선 Tet10 (`msh_c3d10.py` 및 Prep worker)**: `SecondOrderLinear=1`, 직선 midside 8-ULP 예산, corner-scaled Jacobian $J \ge 0.5$, 6개 코너 모서리 비 $\le 4$, 및 **실제 10절점 좌표에 대한 전 참조요소 양의 Jacobian 인증(`certify_straight_tet10`)**.
+  - **기구현 직선 Tet10 (Prep worker; 예전 Workbench `msh_c3d10.py` 변환기는 WB-09로 폐기)**: `SecondOrderLinear=1`, 직선 midside 8-ULP 예산, corner-scaled Jacobian $J \ge 0.5$, 6개 코너 모서리 비 $\le 4$, 및 **실제 10절점 좌표에 대한 전 참조요소 양의 Jacobian 인증(`certify_straight_tet10`)**.
   - **신규 곡면 Tet10 (미구현 제안)**: 곡면 형상 투영 midside는 형상 연계 및 고차 요소 전역 유효성 검증이 요구되는 별도 신규 범위로 분리.
 * **3.3 품질 검사**: 음수 체적 요소 원천 차단.
 
