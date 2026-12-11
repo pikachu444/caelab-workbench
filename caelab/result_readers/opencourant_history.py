@@ -95,6 +95,16 @@ def _times(coordinates, *, minimum=1):
         raise ResultError("INVALID_DATASET", "sample times must be finite and strictly increasing")
 
 
+def _producer_header(line):
+    # th_to_csv wraps native titles in quotes without escaping embedded quotes.
+    text = line.rstrip("\r\n")
+    quoted = text.removesuffix(",")
+    if not quoted.startswith('"time","') or not quoted.endswith('"'):
+        raise csv.Error("unrecognized th_to_csv header")
+    columns = tuple(quoted[1:-1].split('","'))
+    return (*columns, "") if quoted != text else columns
+
+
 def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=False) -> dict:
     """Read exact header cells and finite data rows without synthesizing time."""
     check = check_cancelled or no_checkpoint
@@ -102,7 +112,15 @@ def read_th_csv(csv_path: Path, *, check_cancelled=None, positional_headers=Fals
     try:
         with Path(csv_path).open(encoding=encoding, errors=errors, newline="") as stream:
             reader = csv.reader(stream, strict=True)
-            raw_header = tuple(next(reader, ()))
+            try:
+                raw_header = tuple(next(reader, ()))
+            except csv.Error:
+                if not positional_headers:
+                    raise
+                check()
+                stream.seek(0)
+                raw_header = _producer_header(stream.readline())
+                reader = csv.reader(stream, strict=True)
             normalized = None if positional_headers else _headers(raw_header)
             rows = []
             for index, row in enumerate(reader):

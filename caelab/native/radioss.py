@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import cache
 from itertools import accumulate, count
 import math
 import os
@@ -360,7 +361,8 @@ def _write_vtu(path: Path, nodes, cells, *, frame_index=0, time_value=None, disp
     _write_xml(root, path)
 
 
-_VM_NAMES = ("VON_MISES", "2DELEM_Von_Mises", "3DELEM_Von_Mises")
+_VM_NAMES = ("VON_MISES", "1DELEM_Von_Mises", "2DELEM_Von_Mises", "3DELEM_Von_Mises", "SPHELEM_Von_Mises")
+_GPS_VM_NAMES = ("GPS1_Von_Mises", "GPS2_Von_Mises")
 _TENSOR_COMPONENTS = ("SXX", "SXY", "SXZ", "SYX", "SYY", "SYZ", "SZX", "SZY", "SZZ")
 
 
@@ -403,15 +405,24 @@ def _animation_fields(grid, checkpoint):
         use = valid & ~np.isfinite(merged)
         merged[use] = values[use, 0]
 
-    nodal_name = next((name for name in ("VON_MISES", "VON_MISES_NODAL") if name in grid.point_data), None)
-    has_native_vm = nodal_name == "VON_MISES" or "RadiossNativeNodalVonMises" in grid.field_data
-    nodal_source = "native" if has_native_vm else "cell_mean"
+    stored_native_vm = "RadiossNativeNodalVonMises" in grid.field_data
+    nodal_names = ["VON_MISES", *_GPS_VM_NAMES]
+    nodal_names.insert(1 if stored_native_vm else len(nodal_names), "VON_MISES_NODAL")
+    nodal_source = "cell_mean"
     nodal = None
-    if nodal_name is not None:
-        nodal = grid.point_data[nodal_name]
-        if nodal.shape != (len(grid.points), 1):
-            raise ResultError("INVALID_DATASET", "invalid nodal Von Mises scalar array")
-        nodal = np.where(vtk_fields.valid_field_rows(grid.point_data, nodal_name)[:, None], nodal, np.nan)
+    for name in nodal_names:
+        values = grid.point_data.get(name)
+        if values is None:
+            continue
+        if values.shape != (len(grid.points), 1):
+            raise ResultError("INVALID_DATASET", f"invalid {name} scalar array")
+        values = np.where(vtk_fields.valid_field_rows(grid.point_data, name)[:, None], values, np.nan)
+        if name in _GPS_VM_NAMES:
+            point_fields[name] = (values, ("VM",))
+        if nodal is None:
+            nodal = values
+            if name != "VON_MISES_NODAL" or stored_native_vm:
+                nodal_source = "native"
     if any(name in grid.cell_data for name in _VM_NAMES):
         cell_fields["VON_MISES"] = (merged[:, None], ("VM",))
         if nodal is None:
@@ -426,17 +437,18 @@ def _animation_fields(grid, checkpoint):
     if nodal is not None:
         point_fields["VON_MISES_NODAL"] = (nodal, ("VM",))
 
-    for arrays, target in ((grid.point_data, point_fields), (grid.cell_data, cell_fields)):
+    for arrays, names, target in ((grid.point_data, grid.component_names, point_fields),
+                                  (grid.cell_data, grid.cell_component_names, cell_fields)):
         for name, values in arrays.items():
             if "stress" not in name.lower() or values.shape[1] not in (6, 9):
                 continue
-            components = grid.component_names.get(name)
-            if not components or not all(components):
-                components = (_TENSOR_COMPONENTS if values.shape[1] == 9 else
-                              tuple(f"C{i}" for i in range(1, 7)))
+            defaults = _TENSOR_COMPONENTS if values.shape[1] == 9 else tuple(f"C{i}" for i in range(1, 7))
+            components = tuple(label or default for label, default in zip(names.get(name, defaults), defaults))
             valid = vtk_fields.valid_field_rows(arrays, name)
             if target is cell_fields:
                 valid &= active & masks.get(name.split("_", 1)[0], active)
+                valid &= vtk_fields.shell_layer_mask(
+                    grid, name, assume_coverage=grid.profile != "OC-ANIM-1" or "Coverage_" + name in arrays)
                 if grid.profile == "OC-ANIM-1" and name == "3DELEM_Stress" and values.shape[1] == 9:
                     values = vtk_fields.native_solid_tensor(values).reshape(-1, 9)
             values = np.where(valid[:, None], values, np.nan)
@@ -444,7 +456,7 @@ def _animation_fields(grid, checkpoint):
     return point_fields, cell_fields, nodal_source
 
 
-def _read_exchange_frame(path: Path, checkpoint):
+def _read_exchange_frame(path: Path, checkpoint, shell_nip):
     legacy = path.suffix.lower() == ".vtk"
     grid = (vtk_fields.read_animation_geometry(path, check_cancelled=checkpoint) if legacy
             else vtk_fields.read_vtu(path, node_id_policy="one_based", check_cancelled=checkpoint))
@@ -452,6 +464,11 @@ def _read_exchange_frame(path: Path, checkpoint):
         grid.point_data, ("NativeNodeId", "NODE_ID", "node_id"), len(grid.points), "RadiossNodeId")
     element_ids, source_element_ids = _frame_ids(
         grid.cell_data, ("NativeElementId", "ELEMENT_ID"), len(grid.cells), "RadiossElementId")
+    if ({"NativeElementId", "ELEMENT_ID"} & grid.cell_data.keys()
+            and any((vtk_fields.shell_layer_number(name) or 0) > 1 for name in grid.cell_data)):
+        grid.shell_nip_by_id = shell_nip()
+        grid.element_ids = (element_ids if source_element_ids is None
+                            else [source_element_ids[element] for element in element_ids])
     displacement = grid.point_data.get("Displacement" if legacy else "DISP")
     points = grid.points
     geometry_state = "deformed" if legacy else "stored"
@@ -504,20 +521,22 @@ def _frame_fields(options, node_count, cell_count, nodal_source, checkpoint):
                     summary["max_velocity"] = maximum
             if name == "VON_MISES":
                 summary["max_cell_von_mises"] = maximums[0]
-            elif name == "VON_MISES_NODAL":
+            elif association == "point" and name in ("VON_MISES_NODAL", *_GPS_VM_NAMES):
                 field["source"] = nodal_source
-                summary["max_nodal_von_mises"] = maximums[0]
+                previous = summary["max_nodal_von_mises"]
+                if maximums[0] is not None and (previous is None or maximums[0] > previous):
+                    summary["max_nodal_von_mises"] = maximums[0]
             fields.append(field)
     summary["max_von_mises"] = max((summary[key] for key in ("max_cell_von_mises", "max_nodal_von_mises")
                                     if summary[key] is not None), default=None)
     return fields, summary
 
 
-def _decode_animation(sidecars, checkpoint):
+def _decode_animation(sidecars, checkpoint, shell_nip):
     error = None
     for path in sidecars:
         try:
-            return _read_exchange_frame(path, checkpoint), None
+            return _read_exchange_frame(path, checkpoint, shell_nip), None
         except ResultError as exc:
             error = exc.code
     return None, error
@@ -538,7 +557,7 @@ def _frame_key(path):
     return f"frame-{int(indexed[1]):06d}" if indexed else name
 
 
-def _publish_frames(workdir, inputs, animations, sidecars, converter, steps, batch_dir, checkpoint):
+def _publish_frames(workdir, inputs, animations, sidecars, converter, steps, batch_dir, checkpoint, shell_nip):
     frames, pending, warnings, conversion_errors = [], [], [], []
     geometry_only = False
     used_indices = {int(path.stem[6:]) for path in inputs if not animations and path.stem.lower().startswith("frame-")}
@@ -550,11 +569,13 @@ def _publish_frames(workdir, inputs, animations, sidecars, converter, steps, bat
         relative = f"results/frame-{index:06d}.vtu"
         existing = workdir / relative
         matching = sidecars.get(_frame_key(animation), [])
-        if animations and existing.is_file():
-            matching = [*matching, existing]
+        fallback = [existing] if animations and existing.is_file() else []
         nodes, cells = _read_ascii_animation(animation, checkpoint) if animations else ({}, {})
-        decoded, error = ((nodes, cells, {}), None) if nodes and cells else _decode_animation(matching, checkpoint)
-        if not animations or existing in matching:
+        if nodes and cells:
+            decoded, error = (nodes, cells, {}), None
+        else:
+            decoded, error = _decode_animation(matching if converter else [*matching, *fallback], checkpoint, shell_nip)
+        if not animations or fallback:
             relative = f"results/decoded/frame-{index:06d}.vtu"
         if decoded is not None:
             frame, warning = _publish_frame(workdir, animation, inputs[-1], index, relative, decoded, checkpoint)
@@ -564,7 +585,7 @@ def _publish_frames(workdir, inputs, animations, sidecars, converter, steps, bat
                 warnings.append(warning)
         elif converter is not None:
             output = batch_dir / f"animation-{index}.vtk"
-            pending.append((len(steps), animation, index, relative, output))
+            pending.append((len(steps), animation, index, relative, output, fallback))
             steps.append(_conversion_step([str(converter), animation.name], workdir, output, output))
         elif animations:
             conversion_errors.append(_undecoded(animation, error or "anim_to_vtk executable was not found"))
@@ -660,6 +681,24 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
     workdir = Path(workdir).resolve()
     checkpoint = check_cancelled or (lambda: None)
     checkpoint()
+
+    @cache
+    def shell_nip():
+        from .converters import _rad_snapshot_metadata
+        from .operations import INPUT_SNAPSHOT, artifact_path, read_object, with_input_snapshot
+
+        checkpoint()
+        try:
+            receipt = read_object(artifact_path(workdir, "job.json"))
+            receipt = with_input_snapshot(receipt, artifact_path(workdir, INPUT_SNAPSHOT))
+            mesh, _, _ = _rad_snapshot_metadata(workdir, receipt, checkpoint, animation=True)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, KeyError):
+            checkpoint()
+            return {}
+        return {int(element): nip for element, nip in mesh["shell_nip_by_id"].items()} if mesh else {}
+
     listings = sorted(workdir.glob("*_0001.out")) or sorted(workdir.glob("*.out"))
     animations = sorted((path for path in workdir.iterdir()
                          if path.is_file() and re.fullmatch(r".*A\d{3,}", path.name, re.I)), key=_frame_order)
@@ -699,7 +738,7 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
         batch_dir = Path(folder)
         steps = []
         frames, pending, frame_warnings, frame_errors, geometry_only = _publish_frames(
-            workdir, inputs, animations, sidecars, converter, steps, batch_dir, checkpoint)
+            workdir, inputs, animations, sidecars, converter, steps, batch_dir, checkpoint, shell_nip)
         warnings.extend(frame_warnings)
         conversion_errors.extend(frame_errors)
         pending_history = (_history_steps(workdir, histories, history_converter, steps, batch_dir, checkpoint)
@@ -708,16 +747,18 @@ def collect_radioss_results(workdir: Path, *, check_cancelled=None, converter_in
             receipts = run_batch(batch_dir, steps, check_cancelled=checkpoint) if steps else []
         except ResultError as exc:
             receipts = [{"error": str(exc), "code": exc.code} for _ in steps]
-        for step, animation, index, relative, output in pending:
+        for step, animation, index, relative, output, fallback in pending:
             checkpoint()
             error = _conversion_issue(receipts[step])
             decoded = None
             if error is None:
-                decoded, error = _decode_animation([output], checkpoint)
+                decoded, error = _decode_animation([output], checkpoint, shell_nip)
             if decoded is None:
-                message = _undecoded(animation, error)
-                conversion_errors.append(message)
-                continue
+                decoded, _ = _decode_animation(fallback, checkpoint, shell_nip)
+                if decoded is None:
+                    conversion_errors.append(_undecoded(animation, error))
+                    continue
+                conversion_errors.append(f"{animation.name}: native animation conversion failed ({error}); saved VTU was used.")
             frame, warning = _publish_frame(workdir, animation, inputs[-1], index, relative, decoded, checkpoint)
             frames.append(frame)
             if warning:

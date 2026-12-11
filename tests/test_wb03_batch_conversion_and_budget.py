@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from caelab import jobs
+from caelab import jobs, project as project_files
 from caelab.native import radioss
 from test_radioss_runs import _project, _wait, radioss_probe  # noqa: F401
 from test_radioss_runs import FIXTURES
@@ -28,6 +28,21 @@ def observe_batches(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", observe)
     return launches
+
+
+@pytest.fixture
+def unbudgeted_output_reads(monkeypatch):
+    reads = []
+    original = project_files.file_revision
+
+    def observe(path):
+        name = Path(path).name
+        if name.endswith((".rst", "A001")):
+            reads.append(name)
+        return original(path)
+
+    monkeypatch.setattr(project_files, "file_revision", observe)
+    return reads
 
 
 @pytest.mark.parametrize("frame_count", [2, 6, 11])
@@ -59,7 +74,8 @@ def test_one_owned_gate_converts_every_animation_and_history(tmp_path, monkeypat
     assert not list(tmp_path.glob(".rad-convert-*"))
 
 
-def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatch, radioss_probe):
+def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatch, radioss_probe,
+                                                            unbudgeted_output_reads):
     wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
     monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
     monkeypatch.setattr(jobs, "POST_CONVERSION_TIMEOUT", 3.0)
@@ -87,7 +103,8 @@ def test_conversion_timeout_keeps_successful_solver_receipt(tmp_path, monkeypatc
         assert [(stage["name"], stage["state"], stage["returncode"]) for stage in run.snapshot["stages"]] == [
             ("starter", "completed", 0), ("engine", "completed", 0),
         ]
-        assert "tetcaseA001" in run.snapshot["artifacts"]
+        assert unbudgeted_output_reads == []
+        assert "tetcaseA001" not in run.snapshot["artifacts"]
         assert (run.workdir / "tetcaseA001").read_bytes().startswith(b"\x00\x01")
     finally:
         assert wb.close()
@@ -109,7 +126,8 @@ def test_conversion_failure_keeps_successful_solver_receipt(tmp_path, monkeypatc
         assert wb.close()
 
 
-def test_cancel_during_conversion_stops_converter_descendant(tmp_path, monkeypatch, radioss_probe):
+def test_cancel_during_conversion_stops_converter_descendant(tmp_path, monkeypatch, radioss_probe,
+                                                            unbudgeted_output_reads):
     wb, project, node = _project(tmp_path, FIXTURES / "tetra" / "tetcase_0000.rad")
     monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
     original_step = radioss._conversion_step
@@ -141,6 +159,48 @@ def test_cancel_during_conversion_stops_converter_descendant(tmp_path, monkeypat
         before = heartbeat.read_bytes()
         time.sleep(0.15)
         assert heartbeat.read_bytes() == before
+        assert unbudgeted_output_reads == []
         assert not list(run.workdir.glob(".rad-convert-*"))
     finally:
         assert wb.close()
+
+
+def test_review_oversize_converter_output_only_fails_its_step(tmp_path, monkeypatch):
+    from caelab.native import converters
+    from test_p0_launcher_and_ux import LEGACY
+
+    monkeypatch.setattr(radioss, "_find_anim_to_vtk", lambda _: Path(sys.executable))
+    monkeypatch.setattr(converters, "GUNZIP_LIMIT", 1024)
+    launches = observe_batches(monkeypatch)
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 24\n", encoding="ascii")
+    for index in (1, 2, 3):
+        code = "print('x' * 2048)" if index == 2 else f"print({LEGACY!r})"
+        (tmp_path / f"sourceA{index:03}").write_text(code, encoding="ascii")
+
+    result = radioss.collect_radioss_results(tmp_path)
+
+    batch, = launches
+    assert len(batch) == 3
+    assert [frame["name"] for frame in result["frames"]] == ["sourceA001", "sourceA003"]
+    assert result["status"] == "partial"
+    error, = result["conversion_errors"]
+    assert "sourceA002" in error and "size limit" in error
+    assert (tmp_path / "sourceA002").is_file()
+
+
+def test_review_history_preserves_unescaped_quotes_and_global_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr(radioss, "_find_converter", lambda *_: Path(sys.executable))
+    csv_bytes = b'"time","INTERNAL ENERGY","Gauge "Left", local var 24"\n0,10,2\n1,12,3\n'
+    history_program = f"from pathlib import Path\nPath('history.csv').write_bytes({csv_bytes!r})\n"
+    (tmp_path / "sourceT01").write_text(history_program, encoding="ascii")
+    (tmp_path / "source_0001.out").write_text("INTERNAL ENERGY = 12\n", encoding="ascii")
+
+    result = radioss.collect_radioss_results(tmp_path)
+
+    history, = result["history"]["sources"]
+    assert history["time"] == [0, 1]
+    assert history["series"] == [
+        {"column_index": 1, "name": "INTERNAL ENERGY", "values": [10, 12]},
+        {"column_index": 2, "name": 'Gauge "Left", local var 24', "values": [2, 3]},
+    ]
+    assert (tmp_path / history["csv_file"]).read_bytes() == csv_bytes

@@ -1,6 +1,7 @@
 """WB-01 regression checks and raw-converter oracles for the UC-2 fixture."""
 
 import csv
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -92,6 +93,153 @@ TENSORS 3DELEM_Stress double
     assert [component["name"] for component in fields["3DELEM_Stress"]["components"]] == [
         "SXX", "SXY", "SXZ", "SYX", "SYY", "SYZ", "SZX", "SZY", "SZZ",
     ]
+
+
+def test_review_mixed_solid_line_and_sph_von_mises(tmp_path):
+    from test_p0_launcher_and_ux import LEGACY
+
+    mixed = LEGACY.replace("CELLS 1 5\n4 0 1 2 3\nCELL_TYPES 1\n10",
+                           "CELLS 4 13\n4 0 1 2 3\n2 0 1\n1 2\n2 2 3\nCELL_TYPES 4\n10 3 1 3")
+    mixed = mixed.replace("CELL_DATA 1", "CELL_DATA 4").replace("\n72\n", "\n72 73 74 75\n")
+    mixed += """SCALARS EROSION_STATUS int 1
+LOOKUP_TABLE default
+1 1 1 0
+SCALARS 3DELEM_Von_Mises double 1
+LOOKUP_TABLE default
+30 900 900 900
+SCALARS 1DELEM_Von_Mises double 1
+LOOKUP_TABLE default
+800 50 800 1000
+SCALARS SPHELEM_Von_Mises double 1
+LOOKUP_TABLE default
+700 700 75 700
+"""
+    (tmp_path / "sourceA001.vtk").write_text(mixed, encoding="ascii")
+    frame, = collect_radioss_results(tmp_path)["frames"]
+    grid = vtk_fields.read_vtu(tmp_path / frame["vtu_file"])
+    assert frame["summary"]["max_cell_von_mises"] == 75
+    np.testing.assert_equal(grid.cell_data["VON_MISES"].ravel(), [30, 50, 75, np.nan])
+    np.testing.assert_equal(grid.cell_data["1DELEM_Von_Mises"].ravel(), [np.nan, 50, np.nan, np.nan])
+    np.testing.assert_equal(grid.cell_data["SPHELEM_Von_Mises"].ravel(), [np.nan, np.nan, 75, np.nan])
+
+
+@pytest.mark.parametrize("gps_names,cell_vm", [
+    (("GPS1_Von_Mises",), False),
+    (("GPS2_Von_Mises",), False),
+    (("GPS2_Von_Mises", "GPS1_Von_Mises"), True),
+])
+def test_review_native_gps_von_mises(tmp_path, gps_names, cell_vm):
+    from test_p0_launcher_and_ux import LEGACY
+
+    samples = {"GPS1_Von_Mises": [20, 10, 30, 40], "GPS2_Von_Mises": [60, 50, 70, 80]}
+    point_data = "".join(
+        f"SCALARS {name} double 1\nLOOKUP_TABLE default\n{' '.join(map(str, samples[name]))}\n"
+        for name in gps_names
+    )
+    legacy = LEGACY.replace("CELL_DATA", point_data + "CELL_DATA")
+    if cell_vm:
+        legacy += "SCALARS 3DELEM_Von_Mises double 1\nLOOKUP_TABLE default\n35\n"
+    (tmp_path / "sourceA001.vtk").write_text(legacy, encoding="ascii")
+    frame, = collect_radioss_results(tmp_path)["frames"]
+    grid = vtk_fields.read_vtu(tmp_path / frame["vtu_file"])
+    fields = {field["name"]: field for field in frame["fields"]}
+    assert fields["VON_MISES_NODAL"]["source"] == "native"
+    preferred = samples[sorted(gps_names)[0]]
+    assert grid.point_data["VON_MISES_NODAL"].ravel().tolist() == [preferred[i] for i in (1, 0, 2, 3)]
+    for name in gps_names:
+        assert grid.point_data[name].ravel().tolist() == [samples[name][i] for i in (1, 0, 2, 3)]
+    assert frame["summary"]["max_nodal_von_mises"] == max(max(samples[name]) for name in gps_names)
+
+
+def test_review_shell_layer_coverage_uses_archived_effective_nip(tmp_path):
+    from test_postprocessing_readers import _rad_mesh_deck, _vtk
+
+    second_shell = (
+        "/MAT/LAW1/1\nelastic\n/MAT/LAW2/2\nplastic\n/PART/30\nsecond shell\n         7         2\n"
+        "/SH3N/30\n" + "".join(f"{i:10d}" for i in (303, 11, 12, 13)) + "\n/END\n"
+    ).encode()
+    deck = tmp_path / "source_0000.rad"
+    deck.write_bytes(_rad_mesh_deck(material=None).replace(b"/END\n", second_shell))
+    (tmp_path / "job.json").write_text(json.dumps({"snapshot": {
+        "execution_input": deck.name, "files": [{"execution_path": deck.name, "sha256": file_revision(deck)}],
+    }}), encoding="ascii")
+    (tmp_path / "sourceA001.vtk").write_text(_vtk(extra_shell=True), encoding="ascii")
+    frame, = collect_radioss_results(tmp_path)["frames"]
+    grid = vtk_fields.read_vtu(tmp_path / frame["vtu_file"])
+    name = "2DELEM_Stress_(layer__3)_"
+    np.testing.assert_equal(grid.cell_data[name][:, 0], [np.nan, np.nan, 5])
+    assert np.isfinite(grid.cell_data["3DELEM_Stress"][1]).all()
+    field = next(field for field in frame["fields"] if field["name"] == name)
+    assert field["coverage"] == {"mesh_element_count": 3, "record_count": 1}
+
+
+@pytest.mark.parametrize("appended", [False, True], ids=["ascii", "vtk-fallback"])
+def test_review_vtu_stress_component_labels_survive_reexport(tmp_path, appended):
+    from test_postprocessing_readers import _vtu
+
+    tensors = {
+        "Stress6": ("SZZ", "SYY", "SXX", "SYZ", "SXZ", "SXY"),
+        "Stress9": ("SYY", "SXX", "SZZ", "SXY", "SYX", "SXZ", "SZX", "SYZ", "SZY"),
+    }
+    path = tmp_path / "sourceA001.vtu"
+    content = _vtu().replace("<VTKFile ", '<VTKFile version="0.1" ')
+    root = ET.fromstring(content)
+    cell_data = root.find(".//CellData")
+    for name, components in tensors.items():
+        labels = {f"ComponentName{i}": label for i, label in enumerate(components)}
+        ET.SubElement(cell_data, "DataArray", type="Float64", Name=name,
+                      NumberOfComponents=str(len(components)), **labels).text = " ".join(
+            map(str, range(1, len(components) + 1))
+        )
+    ET.ElementTree(root).write(path)
+    if appended:
+        vtk_io = pytest.importorskip("vtkmodules.vtkIOXML")
+        reader = vtk_io.vtkXMLUnstructuredGridReader()
+        reader.SetFileName(str(path))
+        reader.Update()
+        writer = vtk_io.vtkXMLUnstructuredGridWriter()
+        writer.SetFileName(str(path))
+        writer.SetInputData(reader.GetOutput())
+        writer.SetDataModeToAppended()
+        assert writer.Write() == 1
+        assert b'format="appended"' in path.read_bytes()
+    frame, = collect_radioss_results(tmp_path)["frames"]
+    published = ET.parse(tmp_path / frame["vtu_file"])
+    fields = {field["name"]: field for field in frame["fields"]}
+    for name, components in tensors.items():
+        array = published.find(f".//CellData/DataArray[@Name='{name}']")
+        assert tuple(array.get(f"ComponentName{i}") for i in range(len(components))) == components
+        assert list(map(float, array.text.split())) == list(range(1, len(components) + 1))
+        assert tuple(component["name"] for component in fields[name]["components"]) == components
+
+
+@pytest.mark.parametrize("returncode", [0, 9])
+def test_review_saved_numbered_vtu_is_fallback_for_native_conversion(tmp_path, monkeypatch, returncode):
+    from test_p0_launcher_and_ux import LEGACY
+
+    (tmp_path / "sourceA001").write_bytes(b"\x00animation")
+    (tmp_path / "sourceA001.vtk").write_text(LEGACY, encoding="ascii")
+    previous, = collect_radioss_results(tmp_path)["frames"]
+    old_vtu = tmp_path / previous["vtu_file"]
+    old_bytes = old_vtu.read_bytes()
+    (tmp_path / "sourceA001.vtk").unlink()
+    monkeypatch.setattr("caelab.native.radioss._find_anim_to_vtk", lambda _: Path(sys.executable))
+    launches = []
+    converted = LEGACY.replace("CELL_DATA", "VECTORS Velocity double\n3 4 0  0 0 0  0 0 0  0 0 0\nCELL_DATA")
+
+    def convert(folder, steps, *, check_cancelled):
+        launches.append(steps)
+        step, = steps
+        if returncode == 0:
+            Path(step["output"]).write_text(converted, encoding="ascii")
+        return [{"returncode": returncode}]
+
+    result = collect_radioss_results(tmp_path, run_batch=convert)
+    assert len(launches) == 1
+    frame, = result["frames"]
+    assert old_vtu.read_bytes() == old_bytes
+    assert frame["summary"]["max_velocity"] == (5 if returncode == 0 else None)
+    assert bool(result["conversion_errors"]) == bool(returncode)
 
 
 def _check_raw_history(run, oc_home, oracle):

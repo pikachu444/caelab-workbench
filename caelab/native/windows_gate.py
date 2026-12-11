@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -16,20 +17,43 @@ if __package__ in (None, ""):
 from caelab.process_entry import external_environment
 
 
+def _oversized_output(limits):
+    for path, limit in limits.items():
+        with suppress(FileNotFoundError):
+            if path.stat().st_size > limit:
+                return path
+    return None
+
+
 def _batch(manifest, environment):
     """Execute native converters in the gate's existing owned process tree."""
     path = Path(manifest)
-    steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+    batch = json.loads(path.read_text(encoding="utf-8"))
     results = []
-    for step in steps:
+    for step in batch["steps"]:
+        stdout, stderr, output = (Path(step[key]) for key in ("stdout", "stderr", "output"))
+        limits = {stdout: batch["log_limit"], stderr: batch["log_limit"], output: batch["output_limit"]}
         try:
-            with Path(step["stdout"]).open("wb") as out, Path(step["stderr"]).open("wb") as err:
+            with stdout.open("wb") as out, stderr.open("wb") as err:
                 process = subprocess.Popen(
                     step["argv"], cwd=step["cwd"], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                     env=environment, shell=False,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
-                results.append({"returncode": process.wait()})
+                oversized = None
+                while process.poll() is None:
+                    oversized = _oversized_output(limits)
+                    if oversized is not None:
+                        process.kill()
+                        break
+                    time.sleep(.025)
+                returncode = process.wait()
+            oversized = oversized or _oversized_output(limits)
+            if oversized is None:
+                results.append({"returncode": returncode})
+            else:
+                results.append({"code": "INVALID_DATASET",
+                                "error": f"{oversized.name}: converter exceeded the file size limit"})
         except (OSError, ValueError) as error:
             results.append({"error": str(error)})
     path.with_suffix(".receipt.json").write_text(json.dumps(results), encoding="utf-8")

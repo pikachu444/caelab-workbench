@@ -456,13 +456,18 @@ class JobManager:
                     run.error += f' 실행 기록 저장 실패: {write_error}'
 
     def _run_native(self, run_id, status, timeout):
+        from .native.adapter import OpenRadiossAdapter
+        from .result_readers import no_checkpoint
+
         with self._native_lock:
             run, control = self._native[run_id], self._controls[run_id]
         adapter = control['adapter']
+        is_radioss = isinstance(adapter, OpenRadiossAdapter)
         store = control["store"]
         current_stage = None
         stage_offset = 0
         solver_deadline = None
+        reading_results = False
 
         def check_cancelled():
             if control["cancel"].is_set():
@@ -478,6 +483,33 @@ class JobManager:
                 for key, value in values.items():
                     setattr(run, key, copy.deepcopy(value))
                 store.write(run)
+
+        def record_artifacts(snapshot, check, *, include_outputs=False):
+            from .native.operations import sha256_file
+
+            check()
+            artifact_paths = getattr(adapter, "artifact_paths", None)
+            if artifact_paths:
+                paths = artifact_paths(run.workdir, snapshot)
+                outputs = set(paths) if include_outputs else set()
+            else:
+                paths = [run.workdir / name for name in ("model.frd", "model.dat", "job.log")]
+                paths.extend((run.workdir / "results").glob("*.pvd"))
+                paths.extend((run.workdir / "results").glob("*.vtu"))
+                outputs = {run.workdir / name for name in adapter.expected_output_names()} if include_outputs else set()
+            root = run.workdir.resolve()
+            digests = {}
+            for path in dict.fromkeys([*paths, *sorted(outputs)]):
+                check()
+                if path.is_file():
+                    if not path.resolve().is_relative_to(root):
+                        raise ValueError(f'실행 출력 경로가 실행 폴더 밖을 가리킵니다: {path}')
+                    digests[path] = sha256_file(path, check)
+            snapshot["artifacts"] = {path.relative_to(run.workdir).as_posix(): digests[path]
+                                     for path in paths if path in digests}
+            if include_outputs:
+                snapshot["outputs"] = {path.relative_to(run.workdir).as_posix(): digests[path]
+                                       for path in digests if path in outputs}
 
         try:
             initial_snapshot = {}
@@ -572,9 +604,9 @@ class JobManager:
                     check_cancelled()
                     if file_revision(run.workdir / item["execution_path"]) != item["execution_sha256"]:
                         raise ValueError(f"실행 중 보존 입력이 변경되었습니다: {item['execution_path']}")
-            update(state="completed", error="")
+            update(state="completed", parse_state="reading", error="")
             if run.state == "completed":
-                update(parse_state="reading")
+                reading_results = True
                 conversion_deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
 
                 def check_conversion():
@@ -585,35 +617,42 @@ class JobManager:
                 stage_messages = [message for stage in snapshot.get("stages", [])
                                   for message in stage.get("diagnostics", {}).get("messages", [])]
                 try:
-                    from .native.adapter import OpenRadiossAdapter
-                    from .native.operations import sha256_file
                     collect_options = {}
-                    if isinstance(adapter, OpenRadiossAdapter):
+                    if is_radioss:
                         collect_options = {
                             "converter_installation": status.path,
                             "run_batch": partial(self.run_radioss_conversion_batch, env=request.env, control=control),
                         }
-                    result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
-                    check_conversion()
+                    collect_error = None
+                    try:
+                        result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
+                    except (_NativeCancelled, TimeoutError):
+                        raise
+                    except Exception as exc:
+                        if control["process"] is not None:
+                            raise
+                        collect_error = exc
+                    record_artifacts(snapshot, check_conversion, include_outputs=True)
+                    if collect_error is not None:
+                        raise collect_error
                     if stage_messages:
                         result["warnings"] = list(dict.fromkeys([*result.get("warnings", []), *stage_messages]))
-                    artifact_paths = getattr(adapter, "artifact_paths", None)
-                    paths = artifact_paths(run.workdir, snapshot) if artifact_paths else [run.workdir / name for name in adapter.expected_output_names()]
-                    snapshot["outputs"] = {path.relative_to(run.workdir).as_posix(): sha256_file(path, check_conversion)
-                                           for path in paths if path.is_file()}
-                    check_conversion()
                     conversion_errors = result.get("conversion_errors", [])
                     error = f"결과 변환 실패: {'; '.join(conversion_errors)}" if conversion_errors else ""
-                    update(result=result, parse_state=result["status"], snapshot=snapshot, error=error)
+                    with self._native_lock:
+                        check_conversion()
+                        update(result=result, parse_state=result["status"], snapshot=snapshot, error=error)
                 except _NativeCancelled:
                     raise
                 except Exception as exc:
                     if control["process"] is not None:
                         raise
                     error = str(exc) if isinstance(exc, TimeoutError) else f"결과 판독 실패: {type(exc).__name__}: {exc}"
-                    update(parse_state="failed", result={"status": "failed", "frames": [], "exchange_files": [],
-                                                          "warnings": [*stage_messages, str(exc)], "summary": {}},
-                           error=error)
+                    with self._native_lock:
+                        check_cancelled()
+                        update(parse_state="failed", result={"status": "failed", "frames": [], "exchange_files": [],
+                                                             "warnings": [*stage_messages, str(exc)], "summary": {}},
+                               snapshot=snapshot, error=error)
         except Exception as exc:
             cleanup_error = ""
             try:
@@ -647,35 +686,29 @@ class JobManager:
             except OSError:
                 pass
         finally:
-            # Hash immutable, closed outputs on the worker, outside the UI snapshot
-            # lock. Old receipts without these hashes remain explicitly unverified.
-            try:
-                from .project import file_revision
-                artifacts = {}
-                paths = [run.workdir / name for name in ('model.frd', 'model.dat', 'job.log')]
-                paths.extend((run.workdir / 'results').glob('*.pvd'))
-                paths.extend((run.workdir / 'results').glob('*.vtu'))
-                if hasattr(adapter, "artifact_paths"):
-                    paths = adapter.artifact_paths(run.workdir, run.snapshot)
-                for path in paths:
-                    if path.is_file():
-                        if not path.resolve().is_relative_to(run.workdir.resolve()):
-                            raise ValueError(f'실행 출력 경로가 실행 폴더 밖을 가리킵니다: {path}')
-                        relative = path.relative_to(run.workdir).as_posix()
-                        artifacts[relative] = run.snapshot.get("outputs", {}).get(relative) or file_revision(path)
-                with self._native_lock:
-                    run.snapshot['artifacts'] = artifacts
+            # Other adapters also use hashes to reopen saved input on cancelled
+            # runs. Radioss result hashing stays inside its conversion budget.
+            if ("artifacts" not in run.snapshot and not control["cleanup_failed"]
+                    and (not is_radioss or not reading_results)):
+                try:
+                    failed_snapshot = run.snapshot.copy()
+                    record_artifacts(failed_snapshot, check_solver if is_radioss else no_checkpoint)
                     if hasattr(adapter, "artifact_paths") and run.state == "completed":
-                        run.snapshot.setdefault("outputs", artifacts.copy())
-            except Exception as exc:
-                with self._native_lock:
-                    if run.state == 'completed':
-                        run.parse_state = 'failed'
-                        run.result['status'] = 'failed'
-                    else:
-                        run.state = 'failed'
-                    run.error += f' 실행 출력 해시 기록 실패: {exc}'
+                        failed_snapshot.setdefault("outputs", failed_snapshot["artifacts"].copy())
+                    with self._native_lock:
+                        run.snapshot = failed_snapshot
+                except (_NativeCancelled, TimeoutError):
+                    pass
+                except Exception as exc:
+                    with self._native_lock:
+                        if run.state == "completed":
+                            run.parse_state = "failed"
+                            run.result["status"] = "failed"
+                        else:
+                            run.state = "failed"
+                        run.error += f' 실행 출력 해시 기록 실패: {exc}'
             with self._native_lock:
+                run.snapshot.setdefault("artifacts", {})
                 run.finished_at = utc_now()
                 for stage in run.snapshot.get('stages', []):
                     if stage.get('state') == 'pending':
@@ -933,12 +966,9 @@ class JobManager:
         if control is None:
             control = {"process": None, "group": None, "cancel": threading.Event()}
         manifest = folder / "batch.json"
-        atomic_json(manifest, {"steps": steps})
+        atomic_json(manifest, {"steps": steps, "output_limit": GUNZIP_LIMIT, "log_limit": _LOG_LIMIT})
         stdout, stderr = folder / "batch.log", folder / "batch.stderr"
         deadline = time.monotonic() + POST_CONVERSION_TIMEOUT
-        outputs = [Path(step["output"]) for step in steps]
-        logs = [stdout, stderr, *(Path(step["stderr"]) for step in steps)]
-        logs.extend(Path(step["stdout"]) for step in steps if step["stdout"] != step["output"])
 
         def check():
             check_cancelled()
@@ -946,14 +976,9 @@ class JobManager:
                 raise TimeoutError(f"결과 변환 제한 시간 {POST_CONVERSION_TIMEOUT:g}초를 초과했습니다.")
 
         def check_sizes():
-            for paths, limit in ((outputs, GUNZIP_LIMIT), (logs, _LOG_LIMIT)):
-                for path in paths:
-                    try:
-                        size = path.stat().st_size
-                    except FileNotFoundError:
-                        continue
-                    if size > limit:
-                        raise ResultError("INVALID_DATASET", f"{path.name}: converter exceeded the file size limit")
+            for path in (stdout, stderr):
+                if path.stat().st_size > _LOG_LIMIT:
+                    raise ResultError("INVALID_DATASET", f"{path.name}: converter exceeded the file size limit")
 
         try:
             JobManager._run_owned_converter(
