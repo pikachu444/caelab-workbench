@@ -681,8 +681,11 @@ class ExpertWindow(QMainWindow):
         mode = getattr(self, '_theme_mode', None)
         p = get_palette(mode)
         bar = self.transcript.verticalScrollBar()
-        self.transcript.restored_anchor = None
-        old_position, follow = bar.value(), bar.maximum() - bar.value() <= 32
+        # Until the reader scrolls, a reopened document stays on its saved text, not
+        # its old pixel offset: late status updates can change the layout height.
+        anchor, self.transcript.restored_anchor = self.transcript.restored_anchor, None
+        mark = self.transcript.text_mark(anchor[0]) if anchor is not None else None
+        old_position, follow = bar.value(), anchor is None and bar.maximum() - bar.value() <= 32
         self.transcript.follow_tail = follow
         preview = self.sources.currentItem()
         preview_id = preview.data(Qt.UserRole) if preview else None
@@ -828,7 +831,10 @@ class ExpertWindow(QMainWindow):
             else '입력이나 계산 결과를 첨부하고 질문을 적어 주세요.'
         )
         self.transcript.setHtml(''.join(fragments) or f'<h2 style="color:{p["text_primary"]}">어떤 점을 함께 살펴볼까요?</h2><p style="color:{p["text_secondary"]}">{empty_prompt}</p>')
-        bar.setValue(bar.maximum() if follow else old_position)
+        if anchor is not None:
+            self.transcript.restore_anchor(self.transcript.find_mark(mark, anchor[0]), anchor[1], False)
+        else:
+            bar.setValue(bar.maximum() if follow else old_position)
         proposal_id = self.proposal_choice.currentData()
         self.proposal_choice.blockSignals(True)
         self.proposal_choice.clear()
@@ -1502,6 +1508,7 @@ class ExpertWindow(QMainWindow):
         self._set_wait_text('자료 준비 중…' if operation == 'ask' else '첨부 자료를 보존하는 중')
         self.render()
         if operation == 'ask':
+            self.transcript.restored_anchor = None
             self.transcript.follow_tail = True
             self.transcript.verticalScrollBar().setValue(self.transcript.verticalScrollBar().maximum())
         mailbox = self._mailbox
@@ -1641,33 +1648,46 @@ class ExpertWindow(QMainWindow):
         if self.path is None or not self.isVisible():
             return
         try:
-            cursor = self.transcript.cursorForPosition(QPoint(0, 0))
+            # The left edge is outside the answer's frame and would find the heading above it.
+            cursor = self.transcript.cursorForPosition(QPoint(self.transcript.viewport().width() // 2, 0))
             bar = self.transcript.verticalScrollBar()
             key = self._view_key()
-            self.view_settings.setValue(key + '/anchor', cursor.position())
-            self.view_settings.setValue(key + '/offset', self.transcript.cursorRect(cursor).top())
-            self.view_settings.setValue(key + '/follow', bar.maximum() - bar.value() <= 32)
+            view = (cursor.position(), self.transcript.cursorRect(cursor).top(), bar.maximum() - bar.value() <= 32)
+            if self.transcript.restored_anchor is not None:  # A resize may have clamped the scrollbar.
+                view = (*self.transcript.restored_anchor, False)
+            block, column = self.transcript.place(view[0])
+            for name, value in zip(('anchor', 'offset', 'follow', 'block', 'column'), (*view, block, column)):
+                self.view_settings.setValue(f'{key}/{name}', value)
             self.view_settings.sync()
         except (OSError, ValueError, TypeError):
             pass  # View preferences must never prevent saving the conversation.
 
     def _read_view_state(self):
         self._pending_view = (0, 0, True)
+        self._pending_place = None
         try:
             key = self._view_key()
             if self.view_settings.contains(key + '/anchor'):
                 self._pending_view = (self.view_settings.value(key + '/anchor', 0, type=int),
                                       self.view_settings.value(key + '/offset', 0, type=int),
                                       self.view_settings.value(key + '/follow', False, type=bool))
+                if self.view_settings.contains(key + '/block'):
+                    self._pending_place = (self.view_settings.value(key + '/block', 0, type=int),
+                                           self.view_settings.value(key + '/column', 0, type=int))
         except (OSError, ValueError, TypeError):
             pass
+        self.transcript.restored_anchor = None  # Never carry another document's position.
         self.transcript.follow_tail = self._pending_view[2]
         if self.isVisible():
             QTimer.singleShot(0, self._restore_view_state)
 
     def _restore_view_state(self):
         if self._pending_view is not None:
-            self.transcript.restore_anchor(*self._pending_view)
+            position, offset, follow = self._pending_view
+            if self._pending_place is not None:
+                # Attachment warnings present when saving may not be shown yet.
+                position = self.transcript.position_at(*self._pending_place, position)
+            self.transcript.restore_anchor(position, offset, follow)
             self._pending_view = None
 
     def showEvent(self, event):  # noqa: N802

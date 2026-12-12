@@ -14,6 +14,7 @@ import pytest
 
 pytest.importorskip('PySide6')
 from PySide6.QtCore import Qt, QSettings, QPoint
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from apps.workbench_qt.expert_window import ExpertWindow
@@ -697,6 +698,123 @@ def test_reopen_restores_document_specific_reading_anchor_and_tail(window, app, 
     following.resize(850,700); following.show(); app.processEvents(); app.processEvents()
     assert following.transcript.verticalScrollBar().value() == following.transcript.verticalScrollBar().maximum()
     following.close()
+    ui.reload_document()
+
+
+def test_restored_reading_position_survives_later_status_render(window, app, tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    ui, provider = window
+    attach(ui, tmp_path, '** input')
+    provider.discuss = lambda prompt: ''.join(f'{n}번째 문단입니다.\n\n' for n in range(45))
+    ui.show(); ui.resize(850, 700); app.processEvents()
+    for index in range(2):
+        ui.question.setPlainText(f'질문 {index}')
+        ui.ask(); finish(ui, app)
+    ui.transcript.follow_tail = False
+    ui.transcript.verticalScrollBar().setValue(350)
+    app.processEvents()
+    assert ui.save_document()
+    settings_path = ui.view_settings.fileName()
+    ui.close()
+    reopened = ExpertWindow(ui.path, view_settings=QSettings(settings_path, QSettings.IniFormat))
+    reopened.resize(850, 700); reopened.show()
+    deadline = time.monotonic() + 10
+    while reopened.transcript.restored_anchor is None and time.monotonic() < deadline:
+        app.processEvents()
+    finish(reopened, app); app.processEvents()
+
+    def reading():
+        position, offset = reopened.transcript.restored_anchor
+        cursor = QTextCursor(reopened.transcript.document())
+        cursor.setPosition(position)
+        return cursor.block().text(), reopened.transcript.cursorRect(cursor).top() - offset
+
+    paragraph, drift = reading()
+    assert '번째 문단' in paragraph and drift == 0
+
+    # A render that arrives while the layout height differs keeps the text in place.
+    bar = reopened.transcript.verticalScrollBar()
+    bar.setValue(bar.value() + 40)
+    reopened.render(); app.processEvents()
+    assert reading() == (paragraph, 0)
+    # A warning added to an earlier header moves characters, not the paragraph being read.
+    monkeypatch.setattr(reopened, '_cautions', lambda source: ['첨부 원본을 다시 확인해야 합니다'])
+    reopened.render(); app.processEvents()
+    assert '첨부 원본을 다시 확인해야 합니다' in reopened.transcript.toPlainText()
+    assert reading() == (paragraph, 0)
+    # Filling a tall window does not turn the reader into a follower of new replies.
+    reopened.resize(850, 4000); app.processEvents()
+    reopened.render(); app.processEvents()
+    anchor = reopened.transcript.restored_anchor
+    reopened._save_view_state()
+    key = reopened._view_key()
+    assert (reopened.view_settings.value(key + '/anchor', type=int),
+            reopened.view_settings.value(key + '/offset', type=int)) == anchor
+    assert reopened.view_settings.value(key + '/follow', type=bool) is False
+    reopened.resize(850, 700); app.processEvents()
+    assert reading() == (paragraph, 0)
+    assert not reopened.transcript.follow_tail
+    # A narrower window wraps lines differently and still shows the same paragraph.
+    reopened.resize(560, 700); app.processEvents()
+    assert reading() == (paragraph, 0)
+    reopened.resize(850, 700); app.processEvents()
+    # The header being read keeps its place when the warning lands in that header.
+    document = reopened.transcript.document()
+    block = document.begin()
+    headers = []
+    while block.isValid():
+        if '첨부 원본을 다시 확인해야 합니다' in block.text():
+            headers.append(block)
+        block = block.next()
+    number = headers[-1].blockNumber()
+    reopened.transcript.restore_anchor(headers[-1].position(), 0, False)
+    monkeypatch.setattr(reopened, '_cautions', lambda source: ['첫 경고', '첨부 원본이 바뀌었습니다'])
+    reopened.render(); app.processEvents()
+    assert document.findBlock(reopened.transcript.restored_anchor[0]).blockNumber() == number
+    assert '첨부 원본이 바뀌었습니다' in reading()[0]
+    # Asking a question moves on to the new answer instead.
+    reopened.question.setPlainText('다음 질문')
+    reopened.ask(); finish(reopened, app)
+    assert reopened.transcript.restored_anchor is None
+    assert bar.value() == bar.maximum()
+    reopened.close()
+    ui.reload_document()
+
+
+def test_reading_position_saved_with_a_warning_reopens_before_the_warning(window, app, tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    ui, provider = window
+    attach(ui, tmp_path, '** input')
+    provider.discuss = lambda prompt: ''.join(f'{n}번째 문단입니다.\n\n' for n in range(45))
+    ui.show(); ui.resize(850, 700); app.processEvents()
+    ui.question.setPlainText('질문'); ui.ask(); finish(ui, app)
+    warned = [True]
+    monkeypatch.setattr(ExpertWindow, '_cautions', lambda self, source: ['첨부 원본 경고'] * 3 if warned[0] else [])
+    ui.render(); app.processEvents()
+    ui.transcript.follow_tail = False
+    ui.transcript.verticalScrollBar().setValue(800); app.processEvents()
+    middle = QPoint(ui.transcript.viewport().width() // 2, 0)
+    paragraph = ui.transcript.cursorForPosition(middle).block().text()
+    assert '번째 문단' in paragraph
+    assert ui.save_document()
+    settings_path = ui.view_settings.fileName()
+    ui.close()
+    warned[0] = False
+    reopened = ExpertWindow(ui.path, view_settings=QSettings(settings_path, QSettings.IniFormat))
+    reopened.resize(850, 700); reopened.show()
+    deadline = time.monotonic() + 10
+    while reopened.transcript.restored_anchor is None and time.monotonic() < deadline:
+        app.processEvents()
+    finish(reopened, app)
+
+    def reading():
+        return reopened.transcript.document().findBlock(reopened.transcript.restored_anchor[0]).text()
+
+    assert reading() == paragraph
+    warned[0] = True
+    reopened.render(); app.processEvents()
+    assert reading() == paragraph
+    reopened.close()
     ui.reload_document()
 
 

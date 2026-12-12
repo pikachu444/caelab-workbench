@@ -48,6 +48,26 @@ def test_bundled_external_start_failure_is_failed_with_original_reason(tmp_path,
             record.process.wait(timeout=5)
 
 
+def test_briefly_locked_acknowledgement_is_read_again(tmp_path, bundled_launch, monkeypatch):
+    real_open, denied = Path.open, []
+
+    def locked_open(self, *args, **kwargs):
+        if self.name == 'ack.json' and self.exists() and len(denied) < 3:
+            denied.append(self)
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', locked_open)
+    manager = jobs.JobManager()
+    record = manager.launch(LaunchRequest([sys.executable, '-c', 'pass'], tmp_path, dict(os.environ), 'probe'))
+    try:
+        assert len(denied) == 3
+        assert record.state == 'opened', record.error
+    finally:
+        if record.process is not None:
+            record.process.wait(timeout=10)
+
+
 def test_successful_handoff_survives_launcher_parent_exit(tmp_path):
     if os.name != 'nt':
         pytest.skip('Windows Job ownership')
@@ -58,7 +78,9 @@ def test_successful_handoff_survives_launcher_parent_exit(tmp_path):
         "import time; from pathlib import Path; "
         f"release=Path({str(release)!r}); deadline=time.monotonic()+8; "
         "exec('while not release.exists() and time.monotonic()<deadline:\\n time.sleep(.01)'); "
-        f"Path({str(finished)!r}).write_text('finished')"
+        # Publish atomically so the reader never sees an empty file.
+        f"partial=Path({str(finished)!r}+'.part'); partial.write_text('finished'); "
+        f"partial.replace({str(finished)!r})"
     )
     driver = '''
 import json,os,sys
@@ -83,9 +105,14 @@ assert manager.close()
         assert not finished.exists()
         release.touch()
         deadline = time.monotonic() + 3
-        while not finished.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert finished.read_text() == 'finished'
+        content = None
+        while content is None and time.monotonic() < deadline:
+            try:
+                content = finished.read_text()
+            except (FileNotFoundError, PermissionError):
+                # Not renamed yet, or Windows still holds the rename handle.
+                time.sleep(.01)
+        assert content == 'finished'
     finally:
         release.touch()
 
