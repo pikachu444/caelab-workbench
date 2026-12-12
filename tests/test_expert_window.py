@@ -964,6 +964,7 @@ def test_cancelled_and_previous_request_stage_cannot_replace_active_label(window
         assert entered[0].wait(2)
         ui.cancel_request()
         callbacks[0]('provider')
+        callbacks[0]('retrieval_assessment')
         ui._poll()
         assert '중단 요청' in ui.wait_label.text()
         release[0].set()
@@ -975,8 +976,12 @@ def test_cancelled_and_previous_request_stage_cannot_replace_active_label(window
         ui.ask()
         assert entered[1].wait(2)
         callbacks[0]('provider')
+        callbacks[0]('retrieval_assessment')
         ui._poll()
         assert '자료 준비' in ui.wait_label.text()
+        callbacks[1]('retrieval_assessment')
+        ui._poll()
+        assert '문헌 관련성 판정' in ui.wait_label.text()
         callbacks[1]('provider')
         ui._poll()
         assert '모델 응답' in ui.wait_label.text()
@@ -989,6 +994,23 @@ def test_cancelled_and_previous_request_stage_cannot_replace_active_label(window
         if ui._operation:
             ui.cancel_request()
             finish(ui, app)
+
+
+def test_trace_reports_assessment_as_part_of_provider_requests(window, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QLabel
+    ui, _ = window
+    ui.document['turns'] = [dict(question='문헌 근거', status='completed',
+                                budget_used=dict(rounds=3, assessment_calls=1, tool_calls=1))]
+    summaries = []
+    def inspect(dialog):
+        summaries.append(dialog.findChild(QLabel, 'trace_verification_badge').text())
+        return QDialog.Accepted
+    monkeypatch.setattr(QDialog, 'exec', inspect)
+    ui.show_trace_drawer()
+    assert '공급자 요청 3회 / 4회 (문헌 관련성 판정 1회 포함)' in summaries[-1]
+    del ui.document['turns'][0]['budget_used']['assessment_calls']
+    ui.show_trace_drawer()
+    assert '문헌 관련성 판정' not in summaries[-1]
 
 
 def test_background_asset_verification_lifecycle_and_stale_token_isolation(window, app, tmp_path, monkeypatch):

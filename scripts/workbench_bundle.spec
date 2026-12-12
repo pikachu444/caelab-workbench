@@ -11,13 +11,11 @@ from PyInstaller.building.utils import format_binaries_and_datas
 source = Path(SPECPATH).resolve().parent
 sys.path.insert(0, str(source))
 from scripts.bundled_optional_metadata import collect_optional_metadata
+from scripts.windows_bundle_licenses import collect_notices
 
 datas = [
     (str(source / "apps/workbench_qt/icons"), "apps/workbench_qt/icons"),
     (str(source / "caelab/solvers/installer/manifest.json"), "caelab/solvers/installer"),
-    # Apache-2.0 terms travel with every redistributed bundle.
-    (str(source / "LICENSE"), "."),
-    (str(source / "NOTICE"), "."),
 ]
 binaries = []
 # Materials and MDO record these distributions' versions.
@@ -55,6 +53,9 @@ try:
 except ImportError:
     _has_prep = False
 
+datas += collect_notices(Path(workpath) / "notices", _has_prep)
+hook_paths = [str(source / "scripts/pyi_hooks")]
+
 if _has_prep:
     import caelab_prep.adapters.mesher_v3.kernel_bridge as _kb
     hiddenimports += collect_submodules("caelab_prep")
@@ -91,6 +92,7 @@ if _has_prep:
 analysis = Analysis(
     [str(source / "apps/workbench_qt/desktop_entry.py")],
     pathex=[str(source)],
+    hookspath=hook_paths,
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -130,6 +132,7 @@ if _has_prep:
     prep_analysis = Analysis(
         [str(source / "apps/workbench_qt/prep_entry.py")],
         pathex=[str(source)],
+        hookspath=hook_paths,
         binaries=binaries,
         datas=datas,
         hiddenimports=hiddenimports,

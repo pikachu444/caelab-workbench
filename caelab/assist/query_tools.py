@@ -454,6 +454,7 @@ class QueryToolDispatcher:
         corpus_root: Path | str | None = None,
         run_store: RunStore | None = None,
         corpus_revision: str | None = None,
+        pinned_index: knowledge.PinnedKnowledgeIndex | None = None,
     ) -> None:
         self.question_scope = question_scope
         self.role_policy = role_policy
@@ -463,6 +464,7 @@ class QueryToolDispatcher:
         self.corpus_root = Path(corpus_root) if corpus_root is not None else None
         self.run_store = run_store
         self.corpus_revision = corpus_revision
+        self.pinned_index = pinned_index
 
         # Collected artifacts from actual host executions during this request
         self.collected_knowledge_entries: dict[str, knowledge.KnowledgeEntry] = {}
@@ -688,16 +690,22 @@ class QueryToolDispatcher:
             if isinstance(ev_solver, str) and ev_solver.strip():
                 solver = ev_solver
 
-        corpus_dir = self._resolve_corpus_dir()
+        # A user may switch the index while an answer is in flight. Continue with
+        # the exact index whose digest and source reviews the request already froze.
+        index = self.pinned_index.index if self.pinned_index is not None else None
+        if self.pinned_index is None:
+            corpus_dir = self._resolve_corpus_dir()
+            if corpus_dir is not None:
+                index, _ = corpus_mod.load_corpus_bundle(corpus_dir, check_cancelled=check_cancelled)
         hits_payload: list[dict[str, Any]] = []
         evidence_refs: list[dict[str, Any]] = []
         source_hashes: dict[str, str] = {}
         prov = self._base_provenance()
 
-        if corpus_dir is not None:
+        if index is not None and index.corpus_revision is not None:
             _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
             plan, specs, decision = corpus_mod.search_corpus(
-                corpus_dir,
+                index,
                 query.strip(),
                 limit=limit,
                 solver=solver,
@@ -705,10 +713,7 @@ class QueryToolDispatcher:
                 check_cancelled=check_cancelled,
                 deadline=deadline,
             )
-            _, pointer_meta = corpus_mod.load_corpus_bundle(
-                corpus_dir, check_cancelled=check_cancelled
-            )
-            revision = pointer_meta.get("revision") or pointer_meta.get("corpus_revision")
+            revision = index.corpus_revision
             if revision:
                 self.corpus_revision = str(revision)
                 prov["corpus_revision"] = self.corpus_revision
@@ -779,6 +784,7 @@ class QueryToolDispatcher:
                 query.strip(),
                 solver=solver or "",
                 limit=limit,
+                pinned_index=self.pinned_index,
                 cancel_event=_CancelEventProxy() if check_cancelled is not None else None,
                 deadline=deadline,
             )

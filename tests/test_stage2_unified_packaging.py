@@ -121,7 +121,7 @@ def test_pyproject_declares_v1_and_release_rejects_old_version(tmp_path, monkeyp
 
 def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path, monkeypatch):
     out_dir = tmp_path / "out_v1"
-    from test_windows_bundle_archive import candidate  # noqa: F401
+    from test_windows_bundle_licenses import add_notices
     # Prepare minimal static bundle tree via fake builder.main
     def fake_build_main(argv):
         out_arg = Path(argv[argv.index("--output") + 1])
@@ -151,6 +151,7 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"MZ" if rel.endswith((".exe", ".dll")) else b"data")
         builder.write_unified_install_registry(bundle)
+        add_notices(bundle, monkeypatch, prep=True)
         source_files = [
             {"path": n, "bytes": 1, "sha256": "c" * 64}
             for n in (
@@ -213,6 +214,10 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
         names = set(zf.namelist())
         assert "CAELabWorkbench/CAELabPrep.exe" in names
         assert "CAELabWorkbench/caelab-install-registry.json" in names
+        for name in ("Prep/NOTICE", "Prep/LICENSE", "Gmsh/LICENSE.txt", "GPL-3.0-only.txt",
+                     "LGPL-3.0-only.txt", "VTK/LICENSE"):
+            payload = "_internal/licenses/" + name
+            assert zf.read("CAELabWorkbench/" + payload) == (out_dir / "installer/payload" / payload).read_bytes()
 
 
 def test_prep_entry_diagnostics_runs_mesher_v3_and_adopts(tmp_path):

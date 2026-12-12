@@ -234,7 +234,7 @@ class ExpertWindow(QMainWindow):
         self.retrieval_profile_combo.setAccessibleName('근거 관련성 판정 프로필')
         self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.retrieval_profile_combo.setMinimumContentsLength(14)
-        self.retrieval_profile_combo.setToolTip('문헌 검색 후보에 적용할 검증 프로필(retrieval_assessment_profile_ref)을 선택합니다.')
+        self.retrieval_profile_combo.setToolTip('문헌 검색 후보의 관련성을 판정할 방법을 선택합니다.')
         for idx, entry in enumerate(provider_steps.list_retrieval_profiles()):
             self.retrieval_profile_combo.addItem(entry['label'], entry['ref'])
             if entry.get('tooltip'):
@@ -1166,6 +1166,8 @@ class ExpertWindow(QMainWindow):
             ver_level = caps.get('verification_level') or limits.get('verification_level') or 'contract-verified'
             probe_status = caps.get('probe_status', 'not_run')
             transport = caps.get('transport_mode') or limits.get('transport_mode') or 'prompt_only'
+            assessment = (f" (문헌 관련성 판정 {budget['assessment_calls']}회 포함)"
+                          if 'assessment_calls' in budget else '')
             badge_text = (
                 '검증 수준: 실공급자 검증 완료 (live-provider-verified)'
                 if ver_level == 'live-provider-verified' and probe_status == 'passed'
@@ -1175,7 +1177,7 @@ class ExpertWindow(QMainWindow):
                 f"{badge_text}\n"
                 f"공급자: {turn.get('provider_id')} · 모델: {turn.get('provider_model') or '-'} · "
                 f"전송 방식: {transport} · 도구 시험: {probe_status}\n"
-                f"예산 사용: 반복 {budget.get('rounds', 0)}회 / 4회, "
+                f"공급자 요청 {budget.get('rounds', 0)}회 / 4회{assessment}, "
                 f"도구 호출 {budget.get('tool_calls', 0)}회 / 6회, "
                 f"총 {budget.get('total_seconds', 0.0):.2f}초 / 85초"
             )
@@ -1530,7 +1532,8 @@ class ExpertWindow(QMainWindow):
     def _poll(self):
         if getattr(self, '_closed', False):
             return
-        labels = {'preparation': '자료 준비 중…', 'provider': '모델 응답을 기다리는 중…'}
+        labels = {'preparation': '자료 준비 중…', 'retrieval_assessment': '문헌 관련성 판정 중…',
+                  'provider': '모델 응답을 기다리는 중…'}
         while True:
             try:
                 token, stage = self._stage_mailbox.get_nowait()

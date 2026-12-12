@@ -520,6 +520,73 @@ def test_nonfinite_components_and_overflow_never_enter_json_as_numbers(tmp_path)
     json.dumps(result, allow_nan=False)
 
 
+def test_actual_ccx_thick_cylinder_plane_strain_radial_displacement(tmp_path):
+    """Lamé solution, Bower Applied Mechanics of Solids §4.1.9, axial strain zero."""
+    from caelab.workbench import Workbench
+    from test_native_jobs import wait_run
+
+    if not shutil.which("ccx"):
+        pytest.skip("Requires actual CalculiX on PATH for the pressure vessel benchmark")
+    a, b, pressure, modulus, nu = 10., 20., 10., 210000., .3  # mm, MPa
+    nr, nt = 16, 32
+
+    def node(i, j, k):
+        return 1 + i + (nr + 1) * (j + (nt + 1) * k)
+
+    deck = ["*HEADING", "Thick cylinder, plane strain", "*NODE,NSET=ALLN"]
+    constraints = ["ALLN,3,3"]
+    surfaces = {a: {}, b: {}}
+    for k in range(2):
+        for j in range(nt + 1):
+            angle = math.pi * j / (2 * nt)
+            nx, ny = math.cos(angle), math.sin(angle)
+            for i in range(nr + 1):
+                r = a + (b - a) * i / nr
+                n = node(i, j, k)
+                deck.append(f"{n},{r*nx:.12f},{r*ny:.12f},{k}")
+                if j == 0:
+                    constraints.append(f"{n},2,2")
+                if j == nt:
+                    constraints.append(f"{n},1,1")
+                if r in surfaces:
+                    surfaces[r][n] = (nx, ny)
+    deck.append("*ELEMENT,TYPE=C3D8,ELSET=WALL")
+    loads = []
+    for j in range(nt):
+        for i in range(nr):
+            e = 1 + i + j * nr
+            corners = [(i, j), (i+1, j), (i+1, j+1), (i, j+1)]
+            deck.append(str(e) + "," + ",".join(str(node(x, y, k)) for k in range(2) for x, y in corners))
+            if i == 0:
+                loads.append(f"{e},P6,{pressure}")  # inner face: nodes 4, 1, 5, 8
+    deck += ["*MATERIAL,NAME=STEEL", "*ELASTIC", f"{modulus},{nu}",
+             "*SOLID SECTION,ELSET=WALL,MATERIAL=STEEL", "*BOUNDARY", *constraints,
+             "*STEP", "*STATIC", "*DLOAD", *loads, "*NODE FILE", "U", "*END STEP"]
+    source = tmp_path / "cylinder.inp"
+    source.write_text("\n".join(deck) + "\n", encoding="ascii")
+    wb = Workbench()
+    project = wb.new_native_project()
+    analysis = wb.add_program_node(project, "analysis", "calculix")
+    wb.set_node_file(project, analysis.id, source, units={"length": "mm", "stress": "MPa"})
+    wb.save_native_project(project, tmp_path / "project.json")
+    try:
+        job = wb.submit_native(project, analysis.id, timeout=60)
+        run = wait_run(wb, project, job.id, timeout=75)
+        assert run.state == "completed" and run.parse_state == "readable", run.error
+        frame, = run.result["frames"]
+        _, arrays = _arrays(run.workdir / frame["vtu_file"])
+        vectors = iter(arrays["DISP"][1])
+        displacements = dict(zip(arrays["NativeNodeId"][1], zip(vectors, vectors, vectors, strict=True), strict=True))
+        A = pressure * a**2 / (b**2 - a**2)
+        for r, normals in surfaces.items():
+            exact = (1 + nu) * A / modulus * ((1 - 2*nu)*r + b**2/r)
+            radial = [displacements[n][0]*nx + displacements[n][1]*ny for n, (nx, ny) in normals.items()]
+            print(f"r={r:g} mm, Lamé u={exact:.9g} mm, VTU range [{min(radial):.9g}, {max(radial):.9g}]")
+            assert radial == pytest.approx([exact] * len(normals), rel=.005, abs=0)
+    finally:
+        wb.close()
+
+
 def _affine_deck(topology, stress_only=False, two_steps=False):
     coordinates = {
         "C3D4": [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)],

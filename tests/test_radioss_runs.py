@@ -459,6 +459,32 @@ def test_normal_exit_cannot_validate_a_run_that_modified_its_execution_input(tmp
         wb.close()
 
 
+def _check_shell_free_motion(run):
+    """Analytical impulse and work on the moving plate before TYPE7 contact."""
+    history, = [h for h in run.result["history"]["sources"] if h["source_file"] == "conditionsT01"]
+    channels = {s["name"]: s["values"] for s in history["series"]}
+    # Upper plate only, 10 x 10 x 0.1 mm. Each of the four nodes carries a
+    # -0.01 N CLOAD scaled by a linear ramp from 0 to 0.75 in 0.5 ms.
+    mass = 10 * 10 * .1 * 7.8e-9
+    start_momentum = -1000 * mass
+    slope = 4 * -.01 * .75 / .0005
+    times = history["time"]
+    assert times[0] == 0 and all(t1 < t2 for t1, t2 in zip(times, times[1:]))
+    samples = [t for t in times if t < .0005]
+    assert len(samples) >= 4 and samples[-1] >= .0003
+    for i, t in enumerate(samples):
+        assert channels["MASS"][i] == pytest.approx(2 * mass, rel=1e-6, abs=0)
+        assert channels["CONTACT ENERGY"][i] == 0 and channels["ADDED MASS"][i] == 0
+        pz = start_momentum + .5 * slope * t**2
+        kinetic = pz**2 / (2 * mass)
+        work = kinetic - start_momentum**2 / (2 * mass)
+        assert channels["Z-MOMENTUM"][i] == pytest.approx(pz, abs=1e-10)
+        assert channels["KINETIC ENERGY"][i] == pytest.approx(kinetic, abs=1e-7)
+        assert channels["EXTERNAL WORK"][i] == pytest.approx(work, abs=1e-7)
+        print(f"OpenCourant t={t:g} s, Pz={channels['Z-MOMENTUM'][i]:.8g} Mg mm/s, "
+              f"K={channels['KINETIC ENERGY'][i]:.8g}, W={channels['EXTERNAL WORK'][i]:.8g} N mm")
+
+
 def _actual_bundles():
     configured = os.environ.get("CAELAB_OPENCOURANT_TEST_BUNDLES")
     if configured:
@@ -487,6 +513,8 @@ def test_actual_radioss_workbench_two_stage_inputs_outputs_and_history(tmp_path,
         assert "NORMAL TERMINATION" in (run.workdir / f"{prefix}_0000.out").read_text(errors="replace")
         assert "NORMAL TERMINATION" in (run.workdir / f"{prefix}_0001.out").read_text(errors="replace")
         assert run.parse_state in {"partial", "readable"}
+        if source == (FIXTURES / "shell_include" / "conditions_0000.rad").resolve():
+            _check_shell_free_motion(run)
         if run.parse_state == "partial":
             assert run.result["warnings"]
         else:

@@ -1098,6 +1098,8 @@ def run_grounded_request(
     provider_budget_seconds: float = PROVIDER_BUDGET_SECONDS,
     overall_deadline: float | None = None,
     check_cancelled: Callable[[], Any] | None = None,
+    assessment=None,
+    on_tool_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> GroundedRunResult:
     """Execute bounded multi-round tool-calling loop strictly within cae-read-v1 budgets."""
     caps: ProviderCapabilities = (
@@ -1125,7 +1127,7 @@ def run_grounded_request(
         {"role": "user", "content": user_prompt},
     ]
 
-    rounds = 0
+    rounds = assessment.rounds if assessment is not None else 0
     calls_used = 0
     provider_elapsed = 0.0
     events: list[dict[str, Any]] = []
@@ -1133,6 +1135,11 @@ def run_grounded_request(
 
     while True:
         _check_cancelled(check_cancelled)
+        if assessment is not None:
+            guidance = assessment.review(dispatcher.collected_corpus_specs.values(), max_rounds=max_rounds)
+            if guidance:
+                messages.append({"role": "user", "content": guidance})
+            rounds = assessment.rounds
         now = time.monotonic()
         remaining_overall = deadline - now
         remaining_provider = provider_budget_seconds - provider_elapsed
@@ -1182,6 +1189,8 @@ def run_grounded_request(
         step_deadline = min(deadline, now + remaining_provider)
         step_messages = _enforce_messages_char_budget(messages, max_chars=MAX_PROMPT_CHARS)
         call_started = time.monotonic()
+        if assessment is not None:
+            assessment.rounds = rounds
         try:
             step: ProviderStep = provider.step(
                 step_messages,
@@ -1419,6 +1428,8 @@ def run_grounded_request(
                 "elapsed_ms": result.elapsed_ms,
                 "finished_at": _utc_now(),
             })
+            if on_tool_event is not None:
+                on_tool_event(events[-1])
 
 
 # ------------------------------------------------------------------ Built-in Retrieval Assessment Profiles
@@ -1454,6 +1465,8 @@ BUILTIN_RETRIEVAL_PROFILES: dict[str, dict[str, Any]] = {
 
 def list_retrieval_profiles() -> list[dict[str, Any]]:
     """Return selectable UI descriptors for built-in retrieval assessment profiles."""
+    from .relevance import profile_ref
+
     out: list[dict[str, Any]] = [
         {
             "label": "미평가 (선택 안 함)",
@@ -1470,6 +1483,12 @@ def list_retrieval_profiles() -> list[dict[str, Any]]:
                 "content_sha256": rec["content_sha256"],
             },
         })
+    # Existing stored local-only profiles must never gain a provider call on upgrade.
+    out.append({
+        "label": "AI 문헌 관련성 판정",
+        "tooltip": "현재 답변 공급자에게 질문과 문헌 후보를 별도 전송합니다. 답변과 합쳐 최대 4회 요청합니다.",
+        "ref": profile_ref(),
+    })
     return out
 
 

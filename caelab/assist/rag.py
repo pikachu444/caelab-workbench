@@ -434,6 +434,8 @@ class HybridIndex:
     vectors: np.ndarray | None = None
     corpus_revision: str | None = None
     index_digest: str | None = None
+    # Populated only by the source-verifying corpus loader, never a legacy index.
+    approved_sources: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         docs = [tokenize(f"{c.topic}\n{c.text}") for c in self.chunks]

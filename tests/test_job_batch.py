@@ -13,12 +13,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import types
 import pytest
 
 from caelab.connections import LaunchRequest, ProgramStatus, ProgramSpec
-from caelab.jobs import JobManager, BatchItem, BatchProgress, BatchRun
+from caelab.jobs import AppliedDesign, JobManager, BatchItem, BatchProgress, BatchRun
+from caelab.project import FileReference, file_revision
 from caelab.native.run_store import RunStore
 from caelab.workbench import Workbench
 from caelab.mdo.responses import ResponseSpec, extract_all_responses
@@ -59,6 +61,37 @@ def create_deck(tmp_path: Path, name: str = "deck.inp") -> Path:
     p = tmp_path / name
     p.write_text("*HEADING\nBatch Deck\n*NODE\n1, 0., 0., 0.\n", encoding="utf-8")
     return p
+
+
+@pytest.mark.parametrize("changed", ["deck.inp", "material.inc", "bracket.pmx"])
+def test_applied_design_rejects_edits_after_submission_before_launch(tmp_path, dummy_status, setup_probe, changed):
+    deck = tmp_path / "deck.inp"
+    include = tmp_path / "material.inc"
+    document = tmp_path / "bracket.pmx"
+    deck.write_bytes(b"*INCLUDE,INPUT=material.inc\n")
+    include.write_bytes(b"*ELASTIC\n2000.,0.3\n")
+    document.write_bytes(b"preprocessor revision")
+    pinned = AppliedDesign(
+        FileReference(str(deck), file_revision(deck)),
+        [FileReference(str(document), file_revision(document))],
+        {str(p): file_revision(p) for p in (deck, include)}, "study", "p1", "batch")
+    item = BatchItem("p1", deck, dummy_status, node_id="analysis", applied_design=pinned)
+    done = threading.Event()
+    manager = JobManager()
+    store = RunStore(tmp_path / "runs")
+    try:
+        def edit_while_queued(progress):
+            if progress.current_item_id == "p1" and "PREPARING" in progress.heartbeat_message:
+                (tmp_path / changed).write_bytes(b"external edit")
+        manager.submit_batch(store, [item], batch_id="batch", on_progress=edit_while_queued,
+                             on_batch_finished=lambda batch: done.set())
+        assert done.wait(10)
+        run, = store.runs("analysis")
+        assert run.state == "failed" and run.pid is None and "execution" not in run.snapshot
+        assert run.snapshot["applied_design"] == pinned.receipt()
+        assert (tmp_path / changed).read_bytes() == b"external edit"
+    finally:
+        manager.close()
 
 
 def test_stop_scheduling_finishes_current_without_cancelling_owned_process(tmp_path,dummy_status,setup_probe):

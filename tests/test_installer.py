@@ -78,7 +78,7 @@ def test_manual_entry_skips_with_reason(tmp_path, linux_installer_host):
     assert len(results) == 1
     assert results[0].status == STATUS_SKIPPED_MANUAL
     assert "signed URL" in results[0].detail
-    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text())
+    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["programs"]["codeaster"]["status"] == STATUS_SKIPPED_MANUAL
     assert "CAELAB_CODEASTER" not in registry["env"]
 
@@ -95,8 +95,8 @@ def test_manual_entry_registers_placed_file(tmp_path, linux_installer_host):
     assert results[0].status == STATUS_INSTALLED
     wrapper = tmp_path / "codeaster" / "run_aster_sif.sh"
     assert wrapper.exists()
-    assert "apptainer exec" in wrapper.read_text()
-    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text())
+    assert "apptainer exec" in wrapper.read_text(encoding="utf-8")
+    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["env"]["CAELAB_CODEASTER"] == str(wrapper)
 
 
@@ -118,6 +118,8 @@ def _tiny_manifest(archive: Path, size: int) -> dict:
 
 
 def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
+    tmp_path = tmp_path / "설치 경로"
+    tmp_path.mkdir()
     tarball = tmp_path / "tiny.tar.gz"
     with tarfile.open(tarball, "w:gz") as tf:
         data = b"#!/bin/sh\necho tiny 1.0\n"
@@ -130,7 +132,7 @@ def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
     assert first[0].status == STATUS_INSTALLED
     tool = tmp_path / "root" / "tinydir" / "bin" / "tool"
     assert tool.exists()
-    registry = json.loads((tmp_path / "root" / "caelab-install-registry.json").read_text())
+    registry = json.loads((tmp_path / "root" / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["env"]["CAELAB_TINY"] == str(tool)
     second = Installer(tmp_path / "root", manifest=_tiny_manifest(tarball, tarball.stat().st_size)).install()
     assert second[0].status == STATUS_ALREADY

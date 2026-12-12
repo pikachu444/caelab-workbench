@@ -38,12 +38,12 @@ def test_invalid_or_mixed_modes_reject_before_runtime(tmp_path, monkeypatch, arg
 def test_success_record_is_not_committed_before_runtime_returns(tmp_path, monkeypatch):
     output = tmp_path / 'diagnostic'
     def runtime(path, report):
-        assert json.loads((path / 'diagnostics.json').read_text())['status'] == 'starting'
+        assert json.loads((path / 'diagnostics.json').read_text(encoding='utf-8'))['status'] == 'starting'
         report['errors'].append('PNG verification failed')
         return 1
     monkeypatch.setattr(diagnostics, '_run', runtime)
     assert diagnostics.main(['--output', str(output)]) == 1
-    saved = json.loads((output / 'diagnostics.json').read_text())
+    saved = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'failed' and saved['errors'] == ['PNG verification failed']
 
 
@@ -53,8 +53,22 @@ def test_runtime_exception_preserves_failure_record(tmp_path, monkeypatch):
     monkeypatch.setattr(diagnostics, '_run', fail)
     output = tmp_path / 'failure'
     assert diagnostics.main(['--output', str(output)]) == 1
-    result = json.loads((output / 'diagnostics.json').read_text())
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
     assert result['status'] == 'failed' and result['errors'] == ['RuntimeError: renderer failed']
+
+
+@pytest.mark.parametrize('status', ['passed', 'failed', 'timed_out'])
+def test_slow_check_retains_functional_outcome(tmp_path, monkeypatch, status):
+    def runtime(path, report):
+        report['timed_out'] = status == 'timed_out'
+        return 0 if status == 'passed' else 1
+    output = tmp_path / 'slow'
+    monkeypatch.setattr(diagnostics, '_run', runtime)
+    monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=iter([10., 88.6]).__next__))
+    assert diagnostics.main(['--output', str(output)]) == (0 if status == 'passed' else 1)
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
+    assert result['status'] == status and result['slow']
+    assert result['elapsed_s'] == pytest.approx(78.6)
 
 
 def test_vtk_cleanup_failure_still_closes_owned_qt_widget():
@@ -94,7 +108,7 @@ def test_source_subprocess_paints_renders_and_exits_normally(tmp_path):
     result = subprocess.run([sys.executable, '-B', '-m', 'apps.workbench_qt.desktop_entry',
                              '--caelab-diagnostics', '--output', str(output)],
                             cwd=Path(__file__).resolve().parents[1], env=environment,
-                            capture_output=True, timeout=30, check=False)
+                            capture_output=True, timeout=diagnostics.CALLER_TIMEOUT_SECONDS, check=False)
     assert result.returncode == 0, result.stderr.decode(errors='replace')
     report = json.loads((output / 'diagnostics.json').read_text('utf-8'))
     assert report['status'] == 'passed' and report['event_loop_exit_code'] == 0

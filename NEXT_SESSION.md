@@ -15,7 +15,7 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 | 전문가 자문 | D01 프레임 전달, D08 이론·문헌 질문, D09 원문 검색·근거 판정, D20 중 AI 읽기 도구 | D09·D20의 실제 AI 공급자, 실제 문헌·직접 고른 파일로 도구 왕복 | D20 관련성 판단의 별도 공급자 호출과 호출 예산 반영(현재는 로컬 문자열 대조), D21 수치 인용과 답변의 독립 검토 |
 | 재료 연구 | D02 공통 자료 계약, D04 동정 서비스, D05 Prony 2항 동정, D06 저장·복구, D07 동정 화면, D18 연구창·프로젝트 연결 | D05·D07의 실제 측정 CSV로 동정 → 별도 시험 확인 → 저장 → 새 프로세스 재열기 | D12 Prony 전체 온도·항 수, D13 LAW33 발포체, D14 Ogden, D15 Drucker–Prager, D16 직교이방·XBP, D17 Johnson–Cook·Chaboche |
 | 결과와 RP | D10 결과 변환 작업, D11 OpenCourant 결과 판독, D22 중 RP 수동 파일 준비 | D22의 실제 RP 첫 화면과 시간·필드·층 | D22 중 RP 자동 연결 |
-| 전처리 | D03 표시 일괄 갱신, D19 중 LAW1 탄성 값 적용, D23 메시 편집 6종, D25 중 삼각형 엣지 분할 | D19 저장한 Workbench 평가 결과로 적용한 뒤 실제 해석 응답, D23의 실제 Starter/Engine 확인 | D19 LAW1 이외 지원 카드의 동정 계수와 곡선·축 적용, D23 일반 CAD 재메시, D25 나머지 편집 연산, D24 100만 요소 성능, D31 8개 제품 비교, D38 대표 조립 종단 연결 |
+| 전처리 | D03 표시 일괄 갱신, D19 중 LAW1 탄성 값 적용, D23 메시 편집 6종과 연결된 쉘 절점 모핑, D25 중 삼각형 엣지 분할 | D19 저장한 Workbench 평가 결과로 적용한 뒤 실제 해석 응답, D23의 실제 Starter/Engine 확인과 모핑의 실제 Windows 화면 조작 | D19 LAW1 이외 지원 카드의 동정 계수와 곡선·축 적용, D23 일반 CAD 재메시, D25 나머지 편집 연산, D24 100만 요소 성능, D31 8개 제품 비교, D38 대표 조립 종단 연결 |
 | 메셔와 형상 | Mesher V3.0 | CI에서 제외한 산업·실무 CAD 메시의 품질 실패 | V3.1 자유곡면 자동 분할, D26 선·셸면, D27 중립면, D28 Quad 확대, D29 Sweep Hex 확대, D30 혼합 전이, D39 Auto-Tet·형상 정리 |
 | 연계·배포·인수 | D32 CAD·PrePoMax·MDO 연계, D34 Windows 통합 패키징 | D32의 실제 CAD → PrePoMax → CalculiX → ParaView와 MDO 설계 적용·재해석·연구 재열기, 보조 해석 창의 이력 보존, D34 설치본의 저장·재열기·실제 솔버·업데이트·복구, D33 Windows 실화면 | [#141](https://github.com/pikachu444/caelab-workbench/issues/141) 번들 라이선스 고지, D35 Code_Aster·FEniCSx 연결, D36 전체 인수. D37 검증 환경 준비는 병행 |
 
@@ -37,7 +37,7 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 - 두 저장소의 라이선스는 Apache-2.0입니다.
 - CalculiX 전처리 화면은 PrePoMax가 전담하고, Prep 메시는 헤드리스 `export-calculix`로만 넘깁니다.
 - Salome과 FEniCSx는 모든 환경에서, Code_Aster는 Windows에서 프로그램 목록에 숨깁니다. 기존 프로젝트의 선택과 저장된 경로는 유지합니다.
-- [REA-BeidPrep](https://github.com/pikachu444/REA-BeidPrep)은 별도 제품 저장소입니다. 메셔 기술을 선별해 가져올 때만 참고합니다.
+- [REA-BeidPrep](https://github.com/pikachu444/REA-BeidPrep)은 별도 제품 저장소이며 진행 상태와 다음 작업은 그 저장소의 [HANDOFF](https://github.com/pikachu444/REA-BeidPrep/blob/main/HANDOFF.md)를 따릅니다. 여기서는 메셔 기술을 선별해 가져올 때만 참고합니다.
 
 ## 새 PC 준비
 

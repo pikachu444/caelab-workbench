@@ -40,6 +40,20 @@ POST_CONVERSION_TIMEOUT = 120.0
 
 
 @dataclass
+class AppliedDesign:
+    """Project input and exact source closure at the user's rerun request."""
+    reference: FileReference
+    prerequisites: list[FileReference]
+    source_hashes: dict[str, str]
+    study_id: str
+    point_id: str
+    batch_id: str
+
+    def receipt(self):
+        return dict(study_id=self.study_id, point_id=self.point_id, batch_id=self.batch_id)
+
+
+@dataclass
 class BatchItem:
     item_id: str
     input_path: str | Path
@@ -58,6 +72,7 @@ class BatchItem:
     duration_sec: float = 0.0
     error: str = ""
     scalar_responses: dict[str, float] = field(default_factory=dict)
+    applied_design: AppliedDesign | None = None
 
 
 @dataclass
@@ -267,10 +282,11 @@ class JobManager:
             run = self._native.get(run_id)
             return copy.deepcopy(run) if run is not None else None
 
-    def submit_native(self, store: RunStore, node_id: str, reference, status, timeout=3600, prerequisites=(), suppress_select: bool = False) -> NativeRun:
+    def submit_native(self, store: RunStore, node_id: str, reference, status, timeout=3600,
+                      prerequisites=(), suppress_select: bool = False, *, applied_design=None) -> NativeRun:
         from .native.adapter import get_solver_adapter
         return self._submit_owned(store, node_id, reference, status, timeout, prerequisites,
-                                  suppress_select, adapter=get_solver_adapter(status.spec.id))
+                                  suppress_select, adapter=get_solver_adapter(status.spec.id), applied_design=applied_design)
 
     def submit_model(self, store: RunStore, model: StructuralModel, converter: SolverConverter,
                      status: ProgramStatus, timeout=3600) -> NativeRun:
@@ -287,7 +303,7 @@ class JobManager:
         return self._submit_owned(store, MODEL_NODE_ID, reference, status, timeout, adapter=adapter)
 
     def _submit_owned(self, store, node_id, reference, status, timeout=3600,
-                      prerequisites=(), suppress_select=False, *, adapter) -> NativeRun:
+                      prerequisites=(), suppress_select=False, *, adapter, applied_design=None) -> NativeRun:
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout은 양의 유한한 초 단위 값이어야 합니다.")
         with self._native_lock:
@@ -301,7 +317,10 @@ class JobManager:
                 run = NativeRun(run_id, node_id, store.root / run_id, solver_id=status.spec.id, input_path=reference.path,
                                 units=dict(reference.units), unit_source=reference.unit_source,
                                 log_path=str(store.root / run_id / "job.log"))
+                if applied_design is not None:
+                    run.snapshot["applied_design"] = applied_design.receipt()
                 control = {"cancel": threading.Event(), "process": None, "group": None, "thread": None, "store": store,
+                           "source_hashes": dict(applied_design.source_hashes) if applied_design is not None else None,
                            "prerequisites": copy.deepcopy(prerequisites), "stale_input": reference.stale,
                            "registered_input_revision": reference.revision, "cleanup_failed": False,
                            "adapter": adapter, "lease": lease, "lease_release_attempted": False}
@@ -420,7 +439,7 @@ class JobManager:
                                        for path in digests if path in outputs}
 
         try:
-            initial_snapshot = {}
+            initial_snapshot = dict(run.snapshot)
             persist_input = getattr(adapter, 'persist_input', None)
             if persist_input is not None:
                 initial_snapshot = persist_input(run.workdir)
@@ -443,6 +462,13 @@ class JobManager:
             snapshot.update(initial_snapshot)
             snapshot["prerequisites"] = lineage
             update(snapshot=snapshot, input_revision=snapshot["input_revision"])
+            # An external editor need not respect the Studio's file locks. Check
+            # the bytes actually staged, including every INCLUDE, before launch.
+            if control["source_hashes"] is not None:
+                sources = {entry["source_path"]: entry["original_sha256"] for entry in snapshot["files"]}
+                if (len(sources) != len(snapshot["files"]) or sources != control["source_hashes"]
+                        or snapshot["input_revision"] != control["registered_input_revision"]):
+                    raise ValueError("Applied design input or INCLUDE changed before solver launch")
             if status.spec.id in {"radioss", "openradioss", "opencourant"} and snapshot["input_revision"] != control["registered_input_revision"]:
                 raise ValueError("등록한 Starter 원본이 변경되었습니다. 입력 파일을 다시 등록한 뒤 실행하세요.")
             check_cancelled()
@@ -1245,7 +1271,8 @@ class JobManager:
                             break
                         continue
 
-                    ref = FileReference(
+                    applied = item.applied_design
+                    ref = applied.reference if applied is not None else FileReference(
                         path=str(input_path),
                         revision=file_revision(input_path),
                         units=dict(item.units),
@@ -1269,6 +1296,8 @@ class JobManager:
                         ref,
                         item.status,
                         timeout=item.timeout,
+                        prerequisites=applied.prerequisites if applied else (),
+                        applied_design=applied,
                         suppress_select=True,
                     )
                 except Exception as exc:

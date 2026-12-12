@@ -25,11 +25,11 @@ jobs:
           path: caelab-workbench
           fetch-depth: 0
 
-      - name: Checkout caelab-prep (pinned verified Stage 1 main)
+      - name: Checkout caelab-prep with Apache license and notice
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: pikachu444/caelab-prep
-          ref: 3849a5f1b9169edef1deca7796b44b6a147ee6fe
+          ref: cab52b4408f9ff574d208423759b9b7068d5ddf9
           path: caelab-prep
           fetch-depth: 1
 
@@ -51,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          python -m pytest -q tests/test_windows_bundle_archive.py tests/test_windows_installer.py tests/test_desktop_entry.py tests/test_bundle_external_launch.py tests/test_stage2_unified_packaging.py --tb=short
+          python -m pytest -q tests/test_windows_bundle_archive.py tests/test_windows_bundle_licenses.py tests/test_windows_bundle_manifest.py tests/test_windows_installer.py tests/test_desktop_entry.py tests/test_bundle_external_launch.py tests/test_stage2_unified_packaging.py --tb=short
 
       - name: Build unified CAELab_v1.0_Portable.zip and CAELab_v1.0_Setup.exe
         shell: pwsh
@@ -90,6 +90,9 @@ jobs:
           app_dir, tag, temp_root = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
           wb_exe, prep_exe = app_dir / "CAELabWorkbench.exe", app_dir / "CAELabPrep.exe"
           assert wb_exe.is_file() and prep_exe.is_file()
+          from scripts.windows_bundle_licenses import verify_notices
+          verify_notices(app_dir, compare_installed=True)
+          print(f"[{tag}] Verified notices against build inputs, external Qt DLLs and Virtual Keyboard exclusion")
           unrelated = temp_root / ("unrelated_" + tag)
           unrelated.mkdir(parents=True, exist_ok=True)
           env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME", "CAELAB_PREP", "CAELAB_INSTALL_REGISTRY"}}
@@ -115,7 +118,7 @@ jobs:
               placed_shim = True
               print(f"[{tag}] Using CI-only Mesa opengl32sw.dll shim for GPU-less runner WGL rendering")
           try:
-              r3 = subprocess.run([str(wb_exe), "--caelab-diagnostics", "--output", str(diag_wb)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+              r3 = subprocess.run([str(wb_exe), "--caelab-diagnostics", "--output", str(diag_wb)], cwd=str(unrelated), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
           finally:
               if placed_shim:
                   gl_shim.unlink(missing_ok=True)
@@ -129,6 +132,7 @@ jobs:
           print("[" + tag + "] WB:", json.dumps(wb_rep, ensure_ascii=True))
           '
 
+          Set-Location -LiteralPath caelab-workbench
           $isoRoot = Join-Path $runnerTemp "CAELab 검증 v1.0"
           python -m zipfile -e "$zip" "$isoRoot"
           python -c $pyVerify (Join-Path $isoRoot "CAELabWorkbench") "portable" "$runnerTemp"
