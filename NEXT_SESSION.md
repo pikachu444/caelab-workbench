@@ -26,7 +26,7 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 ## 남은 작업 순서
 
 1. **[#141](https://github.com/pikachu444/caelab-workbench/issues/141) Windows 번들의 제3자 라이선스 의무.** Gmsh(GPL) 라이선스 전문과 대응 소스 제공 방법, Qt/PySide6 라이선스 전문, VTK 저작권 고지를 넣습니다. GPLv3 전용인 Qt Virtual Keyboard 플러그인을 번들에서 뺍니다(Prep `scripts/packaging/`에 제외 처리가 있습니다). `windows-release-package.yml`의 caelab-prep 고정 커밋은 LICENSE·NOTICE가 없는 옛 버전이므로 올립니다. Qt 라이브러리는 사용자가 교체할 수 있어야 하고, Gmsh 소스 제공 안내는 배포 페이지에도 있어야 합니다. 통합 Setup·Portable과 Prep 단독 포터블이 모두 대상이며, 새로 빌드한 결과물을 풀어 직접 확인해야 완료입니다. 전체 완료 조건은 이슈를 따릅니다. 그 전에는 같은 워크플로의 업로드 단계(`if: false`)를 풀지 않고 설치 파일을 공개하지 않습니다.
-2. **작은 정리:** [#125](https://github.com/pikachu444/caelab-workbench/issues/125) Windows에서 실패하는 시험 코드, [#133](https://github.com/pikachu444/caelab-workbench/issues/133) 시험 머리말 정정, [#132](https://github.com/pikachu444/caelab-workbench/issues/132) 자가 진단의 10초 제한. 간헐 실패하는 `test_reopen_restores_document_specific_reading_anchor_and_tail` 조사: 2026-12-12 CI의 Linux·Windows Python 3.12에서 같은 값(`2207 == 149`)으로 실패했고 같은 코드의 다른 실행은 통과했습니다. 대화 창을 다시 열 때 읽던 위치 대신 다른 위치가 보이는 제품 결함인지, 시험이 복원을 충분히 기다리지 않는 것인지 확인해야 합니다.
+2. **작은 정리:** [#125](https://github.com/pikachu444/caelab-workbench/issues/125) Windows에서 실패하는 시험 코드, [#133](https://github.com/pikachu444/caelab-workbench/issues/133) 시험 머리말 정정, [#132](https://github.com/pikachu444/caelab-workbench/issues/132) 자가 진단의 10초 제한.
 3. **결과를 믿을 근거:** [#130](https://github.com/pikachu444/caelab-workbench/issues/130) Prep 7부품 볼트 조립체부터 Workbench 실행과 반력 평형까지의 끝단 시험, [#129](https://github.com/pikachu444/caelab-workbench/issues/129) 해석해·표준 문제 검증 묶음.
 4. **Prep 후속:** [prep #98](https://github.com/pikachu444/caelab-prep/issues/98) 큰 기준 해석을 CalculiX 반복 해법으로 바꿔 CI에 되돌리기, [prep #92](https://github.com/pikachu444/caelab-prep/issues/92)~[#94](https://github.com/pikachu444/caelab-prep/issues/94), CI에서 제외한 메셔 품질 실패(실제 결함이며 Prep CURRENT_STATE에 기록).
 5. **구현된 항목의 남은 확인:** 진행표의 "남은 확인" 열. 실제 자료·외부 프로그램·AI 공급자가 필요하므로 준비된 것부터 진행하고, 없는 것은 사용자에게 알립니다.
@@ -68,7 +68,7 @@ cd ..\caelab-workbench
 
 - **Prep:** 산업·실무 CAD 메시 시험의 품질 실패는 실제 결함이며 아직 고치지 않았습니다. CI가 제외한 목록은 [prep-tests.yml](https://github.com/pikachu444/caelab-prep/blob/main/.github/workflows/prep-tests.yml)의 `--deselect`와 [Prep CURRENT_STATE](https://github.com/pikachu444/caelab-prep/blob/main/CURRENT_STATE.md)에 있습니다. `test_real_solver_response`는 메모리를 많이 씁니다. 변경한 부분의 시험과 CI 작업 단위로 실행하는 편이 안전합니다.
 - **Workbench:** 이전 Windows PC에서는 `test_installer.py::test_archive_install_and_idempotency`(#125)와 `test_stage2_unified_packaging.py`의 `test_prep_entry_*` 2건이 실패했고, `test_gui_dependencies.py`의 `PIP_CHECK` 시험은 실행에 따라 실패했습니다.
-- **GitHub CI:** Windows 작업은 시간 초과로 가끔 실패하며 매번 다른 시험이 걸립니다. 로그로 원인을 확인한 뒤 재실행합니다. `test_expert_window.py::test_reopen_restores_document_specific_reading_anchor_and_tail`은 시간 초과와 다른 간헐 실패입니다(남은 작업 2번).
+- **GitHub CI:** Windows 작업은 시간 초과로 가끔 실패하며 매번 다른 시험이 걸립니다. 로그로 원인을 확인한 뒤 재실행합니다.
 
 CalculiX·PrePoMax·OpenCourant 등 외부 프로그램은 저장소에 없으므로 필요할 때 설치하고 [경로를 지정](docs/tutorials/workbench_quickstart.md)합니다. 외부 프로그램이 없어 건너뛴 시험은 통과가 아니라 미확인으로 보고합니다.
 

@@ -205,14 +205,17 @@ def _launch_bundled_external(request: LaunchRequest, timeout: float = 10.0):
             release.touch()
             deadline = time.monotonic() + timeout
             while True:
+                # Check first: a gate that exits right after writing its receipt is not lost.
+                exited = process.poll() is not None
                 try:
                     with acknowledgement.open('rb') as stream:
                         data = stream.read(4097)
-                except FileNotFoundError:
-                    if process.poll() is not None:
+                except (FileNotFoundError, PermissionError) as error:
+                    # Windows can briefly deny access while the gate's rename handle closes.
+                    if exited and isinstance(error, FileNotFoundError):
                         raise RuntimeError(f'External launch gate exited before acknowledgement: {process.returncode}')
                     if time.monotonic() >= deadline:
-                        raise TimeoutError('External launch acknowledgement timed out')
+                        raise TimeoutError('External launch acknowledgement timed out') from error
                     time.sleep(.01)
                     continue
                 if len(data) > 4096:

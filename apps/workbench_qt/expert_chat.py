@@ -142,6 +142,41 @@ class ChatBrowser(QTextBrowser):
         else:
             self._apply_restored_anchor()
 
+    def text_mark(self, position):
+        """Identify a paragraph by its text, so text added above it does not matter."""
+        block = self.document().findBlock(position)
+        if not block.isValid():
+            return None
+        text, offset, repeat = block.text(), position - block.position(), 0
+        previous = block.previous()
+        while previous.isValid():
+            repeat += previous.text() == text
+            previous = previous.previous()
+        return text, repeat, offset, block.blockNumber()
+
+    def find_mark(self, mark, fallback):
+        if mark is None:
+            return fallback
+        text, repeat, offset, number = mark
+        block = self.document().begin()
+        while block.isValid():
+            if block.text() == text:
+                if repeat == 0:
+                    return block.position() + offset
+                repeat -= 1
+            block = block.next()
+        # The paragraph itself changed, such as a header that gained a warning.
+        return self.position_at(number, offset, fallback)
+
+    def place(self, position):
+        """Paragraph number and column; header warnings change neither for other text."""
+        block = self.document().findBlock(position)
+        return block.blockNumber(), position - block.position()
+
+    def position_at(self, number, column, fallback):
+        block = self.document().findBlockByNumber(number)
+        return block.position() + min(column, block.length() - 1) if block.isValid() else fallback
+
     def _apply_restored_anchor(self):
         if self.restored_anchor is None:
             return

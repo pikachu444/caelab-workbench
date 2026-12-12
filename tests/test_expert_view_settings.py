@@ -77,6 +77,9 @@ def test_view_state_roundtrips_through_the_selected_ini(expert, tmp_path, monkey
             cursorForPosition=lambda point: cursor,
             cursorRect=lambda value: SimpleNamespace(top=lambda: -3),
             verticalScrollBar=lambda: SimpleNamespace(maximum=lambda: 120, value=lambda: 30),
+            restored_anchor=None,
+            viewport=lambda: SimpleNamespace(width=lambda: 400),
+            place=lambda position: (2, 5),
         ),
     )
     source._view_key = lambda: expert.ExpertWindow._view_key(source)
@@ -85,14 +88,15 @@ def test_view_state_roundtrips_through_the_selected_ini(expert, tmp_path, monkey
     anchors = []
     restored = SimpleNamespace(
         path=document, view_settings=expert._view_settings(), isVisible=lambda: False,
-        transcript=SimpleNamespace(restore_anchor=lambda *values: anchors.append(values)),
+        transcript=SimpleNamespace(restore_anchor=lambda *values: anchors.append(values),
+                                   position_at=lambda block, column, fallback: {(2, 5): 23}[block, column]),
     )
     restored._view_key = lambda: expert.ExpertWindow._view_key(restored)
     expert.ExpertWindow._read_view_state(restored)
     assert restored._pending_view == (17, -3, False)
     assert restored.transcript.follow_tail is False
     expert.ExpertWindow._restore_view_state(restored)
-    assert anchors == [(17, -3, False)]
+    assert anchors == [(23, -3, False)]  # The paragraph decides; the raw position is a fallback.
     assert restored._pending_view is None
     assert not document.exists()
 

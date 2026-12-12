@@ -48,6 +48,26 @@ def test_bundled_external_start_failure_is_failed_with_original_reason(tmp_path,
             record.process.wait(timeout=5)
 
 
+def test_briefly_locked_acknowledgement_is_read_again(tmp_path, bundled_launch, monkeypatch):
+    real_open, denied = Path.open, []
+
+    def locked_open(self, *args, **kwargs):
+        if self.name == 'ack.json' and self.exists() and len(denied) < 3:
+            denied.append(self)
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', locked_open)
+    manager = jobs.JobManager()
+    record = manager.launch(LaunchRequest([sys.executable, '-c', 'pass'], tmp_path, dict(os.environ), 'probe'))
+    try:
+        assert len(denied) == 3
+        assert record.state == 'opened', record.error
+    finally:
+        if record.process is not None:
+            record.process.wait(timeout=10)
+
+
 def test_successful_handoff_survives_launcher_parent_exit(tmp_path):
     if os.name != 'nt':
         pytest.skip('Windows Job ownership')
