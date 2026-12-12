@@ -145,10 +145,10 @@ class RelevanceSession:
                     tools=(), deadline=self.deadline, cancel=self.checkpoint,
                 )
                 self.checkpoint()
-                event["usage"] = {key: n for key, n in step.usage.items()
-                                  if key in {"prompt_tokens", "completion_tokens", "total_tokens",
-                                             "input_tokens", "output_tokens", "promptTokenCount",
-                                             "candidatesTokenCount", "totalTokenCount"} and type(n) is int}
+                event["usage"] = step.token_usage()
+                if step.truncated:
+                    event["finish_reason"] = step.finish_reason
+                    reason = "RETRIEVAL_ASSESSMENT_TRUNCATED"
                 raw = None if step.protocol_error or step.tool_calls else step.final_text
             else:
                 # OpenScience's structured-action wrapper expects tool_call/final, not this schema.

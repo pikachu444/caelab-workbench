@@ -154,6 +154,12 @@ def clear_probe_cache() -> None:
 
 
 # ------------------------------------------------------------------ Step envelope
+def _token_limit(reason: str | None) -> bool:
+    return isinstance(reason, str) and reason.strip().lower() in {
+        "length", "max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens",
+    }
+
+
 @dataclass(frozen=True)
 class ProviderStep:
     """Normalized single-round output from any provider adapter."""
@@ -165,6 +171,26 @@ class ProviderStep:
     finish_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     protocol_error: str | None = None
+
+    def __post_init__(self):
+        if self.truncated:
+            # Even syntactically valid text or a complete-looking tool call can
+            # be just the first part of a response cut off by the provider.
+            object.__setattr__(self, "protocol_error", "출력 토큰 한도에 도달해 공급자 응답이 중간에 끊겼습니다.")
+            object.__setattr__(self, "assistant_message", {"role": "assistant", "content": ""})
+            object.__setattr__(self, "tool_calls", ())
+            object.__setattr__(self, "structured_claims", None)
+            object.__setattr__(self, "final_text", None)
+
+    @property
+    def truncated(self) -> bool:
+        return _token_limit(self.finish_reason)
+
+    def token_usage(self) -> dict[str, int]:
+        return {key: n for key, n in self.usage.items()
+                if key in {"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
+                           "output_tokens", "promptTokenCount", "candidatesTokenCount", "totalTokenCount"}
+                and type(n) is int}
 
 
 def _redact_secret_text(text: str, *, secrets: Sequence[str] = ()) -> str:
@@ -415,6 +441,9 @@ class ChatToolsAdapter:
                 protocol_error="공급자 응답에 choices[0] 객체가 없습니다.",
             )
         choice = choices[0]
+        if _token_limit(choice.get("finish_reason")):
+            return ProviderStep(assistant_message={}, finish_reason=choice["finish_reason"],
+                                usage=data["usage"] if isinstance(data.get("usage"), dict) else {})
         msg = choice.get("message")
         if not isinstance(msg, dict):
             return ProviderStep(
@@ -572,6 +601,9 @@ class AnthropicMessagesAdapter:
             check_cancelled=cancel,
             transport_urlopen=self.urlopen,
         )
+        if _token_limit(data.get("stop_reason")):
+            return ProviderStep(assistant_message={}, finish_reason=data["stop_reason"],
+                                usage=data["usage"] if isinstance(data.get("usage"), dict) else {})
         blocks = data.get("content")
         if not isinstance(blocks, list):
             return ProviderStep(
@@ -745,6 +777,9 @@ class GeminiGenerateContentAdapter:
                 assistant_message={"role": "assistant", "content": ""},
                 protocol_error="Gemini 응답에 candidates[0]이 없습니다.",
             )
+        if _token_limit(candidates[0].get("finishReason")):
+            return ProviderStep(assistant_message={}, finish_reason=candidates[0]["finishReason"],
+                                usage=data["usageMetadata"] if isinstance(data.get("usageMetadata"), dict) else {})
         content = candidates[0].get("content") or {}
         parts = content.get("parts")
         if not isinstance(parts, list):
@@ -1317,6 +1352,7 @@ def run_grounded_request(
                 "status": "failed",
                 "round": rounds,
                 "error": safe_proto,
+                **({"finish_reason": step.finish_reason, "usage": step.token_usage()} if step.truncated else {}),
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(

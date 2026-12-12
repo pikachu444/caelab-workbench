@@ -1031,6 +1031,73 @@ def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeyp
     assert discussions.discussion_issues(path)
 
 
+@pytest.mark.parametrize("adapter, response, finish", [
+    (provider_steps.ChatToolsAdapter,
+     {"choices": [{"finish_reason": "length", "message": {"tool_calls": [{"function": {}}]}}]}, "length"),
+    (provider_steps.AnthropicMessagesAdapter,
+     {"stop_reason": "max_tokens", "content": [{"type": "tool_use"}]}, "max_tokens"),
+    (provider_steps.GeminiGenerateContentAdapter,
+     {"candidates": [{"finishReason": "MAX_TOKENS"}]}, "MAX_TOKENS"),
+])
+def test_d20_token_limit_is_recorded_before_decoding_partial_wire_data(adapter, response, finish):
+    provider = adapter(model="test", api_key="test", endpoint="https://example.invalid",
+                       urlopen=lambda *_args, **_kwargs: _FakeHTTPResp(response))
+    step = provider.step([{"role": "user", "content": "question"}], tools=[])
+    assert step.finish_reason == finish and "토큰" in step.protocol_error
+    assert not step.tool_calls and not step.final_text
+
+
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "MAX_TOKENS"])
+@pytest.mark.parametrize("tool_call", [False, True])
+def test_d20_token_limit_never_accepts_an_answer_or_runs_a_tool(tmp_path, monkeypatch, finish, tool_call):
+    path, _ = _assessment_setup(tmp_path, monkeypatch)
+    call = query_tools.ToolCallV1("cut", "knowledge_search", {"query": "contact"})
+    step = provider_steps.ProviderStep(
+        assistant_message={}, final_text=None if tool_call else "partial [근거: invented:id]",
+        tool_calls=(call,) if tool_call else (), finish_reason=finish, usage={"completion_tokens": 512},
+    )
+    provider = _ScriptedToolProvider([step])
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path)
+    assert turn["status"] == "failed" and not turn["reply"] and not turn["claims"]
+    assert not turn["citations"]["verified"] and "토큰" in turn["error"]
+    assert turn["budget_used"]["tool_calls"] == 0
+    assert len(provider.seen_messages) == turn["budget_used"]["rounds"] == 1
+    assets = tmp_path / "assets"
+    trace = json.loads((assets / turn["tool_trace_ref"]["path"]).read_bytes())
+    error = json.loads((assets / trace["events"][1]["path"]).read_bytes())
+    assert error["status"] == "failed" and error["finish_reason"] == finish
+    assert error["usage"] == {"completion_tokens": 512}
+    assert not discussions.discussion_issues(path)
+
+
+def test_d20_token_limit_rejects_even_valid_assessment_and_preserves_answer_round(tmp_path, monkeypatch):
+    path, ref = _assessment_setup(tmp_path, monkeypatch)
+
+    class Provider(_ScriptedToolProvider):
+        def step(self, messages, *, tools, **kwargs):
+            if not tools:
+                valid = _assessment_reply(json.loads(messages[1]["content"]))
+                return provider_steps.ProviderStep(assistant_message={}, final_text=json.dumps(valid),
+                                                   finish_reason="MAX_TOKENS", usage={"candidatesTokenCount": 512})
+            return provider_steps.ProviderStep(assistant_message={}, final_text="General guidance", finish_reason="stop")
+
+    monkeypatch.setattr(experts, "get_provider", lambda _id: Provider([]))
+    turn = _ask_theory(path, retrieval_assessment_profile_ref=ref)
+    assert turn["status"] == "completed" and turn["reply"] == "General guidance"
+    assert turn["budget_used"]["rounds"] == 2 and turn["budget_used"]["assessment_calls"] == 1
+    assert not turn["capability_limits"]["semantic_relevance_assessed"]
+    decision, = turn["retrieval_decisions"]
+    assert decision["status"] == "insufficient"
+    assert "RETRIEVAL_ASSESSMENT_TRUNCATED" in decision["missing_evidence"]
+    assets = tmp_path / "assets"
+    trace = json.loads((assets / turn["tool_trace_ref"]["path"]).read_bytes())
+    event = json.loads((assets / trace["events"][1]["path"]).read_bytes())
+    assert event["status"] == "failed" and event["finish_reason"] == "MAX_TOKENS"
+    assert event["usage"] == {"candidatesTokenCount": 512}
+    assert not discussions.discussion_issues(path)
+
+
 class _PromptAssessor(experts.ExpertProvider):
     id = "prompt-test"
     name = "Prompt test"
