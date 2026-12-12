@@ -85,9 +85,14 @@ assert manager.close()
         assert not finished.exists()
         release.touch()
         deadline = time.monotonic() + 3
-        while not finished.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert finished.read_text() == 'finished'
+        content = None
+        while content is None and time.monotonic() < deadline:
+            try:
+                content = finished.read_text()
+            except (FileNotFoundError, PermissionError):
+                # Not renamed yet, or Windows still holds the rename handle.
+                time.sleep(.01)
+        assert content == 'finished'
     finally:
         release.touch()
 
