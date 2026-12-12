@@ -428,6 +428,44 @@ def test_parent_project_concurrent_edit_refuses_association(service,tmp_path):
     owner.close()
 
 
+def test_pre_upgrade_current_rerun_opens_without_promoting_a_temporary_node(service, tmp_path):
+    wb = service.workbench
+    project = wb.new_native_project()
+    pre = project.add_node("preprocessor", "prepomax")
+    node = project.add_node("analysis", "calculix")
+    document = tmp_path / "model.pmx"
+    document.write_bytes(b"saved geometry")
+    project.set_file(pre.id, document, "document")
+    project.set_file(pre.id, service.input_path, "output")
+    project.connect(pre.id, node.id)
+    path = wb.save_native_project(project, tmp_path / "legacy.json")
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        owner.configure(service.study.space, service.study.objectives,
+                        service.study.constraints, service.response_units)
+        first, = measured(owner, (2.25,))
+        owner.apply(owner.prepare_apply(first.point_id))
+        # 04ab9be stored reruns through ordinary point dispatch on a temporary node.
+        legacy = owner._add_point(first.physical_values, source_point_id=first.point_id)
+        owner.submit([legacy.point_id], fresh=True)
+        owner.current_rerun_id = legacy.point_id
+        expected = owner.result_file(legacy.point_id)
+        owner.save()
+    finally:
+        owner.close()
+    project = wb.open_native_project(path)
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        assert owner.result_file(current=True) == expected
+        assert not wb.native_runs(project, node.id)
+        document.write_bytes(b"changed geometry")
+        with pytest.raises(ValueError, match="changed"):
+            owner.result_file(current=True)
+        assert owner.result_file(legacy.point_id) == expected
+    finally:
+        owner.close()
+
+
 def test_linked_rerun_uses_active_deck_and_keeps_its_provenance_when_detached(service, tmp_path):
     wb = service.workbench
     project = wb.new_native_project()

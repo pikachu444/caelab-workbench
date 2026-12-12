@@ -1066,10 +1066,26 @@ class MDOStudyService:
         if not point_id:
             raise ValueError("Select an actual historical run or perform the separate current rerun")
         run = self._verified_run(point_id, applicable=current)
-        if current and self._project_rerun_input() is not None:
-            live = next((entry for entry in self.workbench.native_runs(self.project, self.node_id)
-                         if entry.id == run.id and entry.workdir == run.workdir), None)
-            if live is None or live.stale:
+        binding = self._project_rerun_input() if current else None
+        if binding is not None:
+            if "applied_design" in run.snapshot:
+                valid = any(entry.id == run.id and entry.workdir == run.workdir and not entry.stale
+                            for entry in self.workbench.native_runs(self.project, self.node_id))
+            else:
+                # Older projects kept the applied point under the study's own
+                # temporary node. Keep it readable without rewriting selection
+                # or claiming that it captured the parent analysis metadata.
+                row = self._record(point_id)
+                valid = (
+                    run.node_id == f"mdo:{self.study_id}:{point_id}"
+                    and run.workdir.parent == self._run_root and run.solver_id == "calculix"
+                    and self.current_point_id is not None and row.source_point_id == self.current_point_id
+                    and row.physical_values == self._record(self.current_point_id).physical_values
+                    and {p: transaction.digest(b) for p, b in self._render(row.physical_values).items()}
+                    == self._current_hashes
+                    and all(parent.status == "ready" for parent in binding[1])
+                )
+            if not valid:
                 raise ValueError("Current analysis changed; select a historical result or rerun the applied design")
         return native_results_file(run)
 
