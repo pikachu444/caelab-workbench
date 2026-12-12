@@ -41,7 +41,9 @@ def _source_metadata_changed(item: dict) -> bool:
             and any(current[key] != saved[key] for key in
                     ("st_size", "st_mtime_ns", "st_ctime_ns", "st_ino") if key in saved)):
         return True
-    digest = item.get("original_sha256") or item.get("source_sha256") or item.get("sha256")
+    # JobManager records upstream document hashes under FileReference.revision.
+    digest = (item.get("original_sha256") or item.get("source_sha256")
+              or item.get("sha256") or item.get("revision"))
     if not digest:
         return False
     try:

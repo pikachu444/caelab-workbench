@@ -484,8 +484,8 @@ def test_linked_rerun_uses_active_deck_and_keeps_its_provenance_when_detached(se
 
 
 @pytest.mark.parametrize("change", ["solver", "input", "stale", "store", "study", "parent",
-                                    "units", "document", "replace_document"])
-def test_project_rerun_rejects_changed_binding_before_creating_a_point(service, tmp_path, change):
+                                    "units", "document", "preserved_metadata", "replace_document"])
+def test_project_rerun_rejects_changed_binding_before_creating_a_point(service, tmp_path, change, monkeypatch):
     wb = service.workbench
     project = wb.new_native_project()
     node = project.add_node("analysis", "calculix")
@@ -514,6 +514,16 @@ def test_project_rerun_rejects_changed_binding_before_creating_a_point(service, 
             project.input_file(node.id).units["length"] = "m"
         elif change == "document":
             document.write_bytes(b"modified geometry")
+        elif change == "preserved_metadata":
+            import os
+            stat = document.stat()
+            saved = fingerprint(document)
+            document.write_bytes(b"modified")
+            os.utime(document, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            # Linux can also change ctime. Exercise the digest even on those filesystems.
+            monkeypatch.setattr("caelab.workbench.fingerprint",
+                                lambda path: saved if Path(path) == document else fingerprint(path))
+            assert pre.files["document"].status == "changed"
         elif change == "replace_document":
             replacement = tmp_path / "replacement.pmx"
             replacement.write_bytes(b"geometry")
@@ -531,7 +541,7 @@ def test_project_rerun_rejects_changed_binding_before_creating_a_point(service, 
         with pytest.raises(ValueError, match="changed|CalculiX analysis"):
             owner.result_file(current=True)
         assert owner.result_file(previous) == original
-        if change in ("units", "document", "replace_document"):
+        if change in ("units", "document", "preserved_metadata", "replace_document"):
             assert wb.native_runs(project, node.id)[0].stale
         else:
             with pytest.raises(ValueError, match="changed|CalculiX analysis"):

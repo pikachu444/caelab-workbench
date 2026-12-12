@@ -9,6 +9,20 @@
 - **전문가 자문(D20)**. 기존 로컬 판정 방식은 유지한다. 사용자가 AI 판정을 선택하면 답변과 같은 공급자·모델에 별도 요청하고 그 호출도 예산에 포함한다. 검색을 마친 뒤 판정 중 취소하거나 시간이 초과돼도 완료된 도구 호출과 근거를 보존한다. 로컬 HTTP 모의 공급자로 2회 요청과 원문 변경 시 근거 무효화를 확인했다.
 - **Windows**. 통합 패키지에서 고지와 라이선스 원문을 수집하고 Qt Virtual Keyboard를 제외한다. 공개 업로드는 차단한 상태다(#141). 자가 진단은 10초 이상 소요를 별도 표시하고, Qt 이벤트 루프의 120초 제한과 호출 측 180초 제한을 구분한다(#132). 한글 경로와 CP949 환경의 인코딩 문제를 수정하고 조립체 시험 설명을 정정했다(#125, #133).
 
+<a id="solver-controls"></a>
+
+### 실제 솔버 검산 결과 (#129, #130)
+
+| 문제와 출처 | 기준값과 허용 오차 | 로컬 실행 결과 |
+|---|---|---|
+| CalculiX 2.21, 두꺼운 원통의 내압. [Lamé 평면변형률 해](https://www.opengeosys.org/docs/benchmarks/small-deformations/pressure_bc/pressure_bc.pdf#page=1), [C3D8의 P6 면](https://github.com/Dhondtguido/CalculiX/blob/99ef753d0903cd3cb2ac090080085740ff422222/doc/CalculiX.tex#L17797) | 내·외반경 10, 20 mm, 내압 10 MPa, E = 210,000 MPa, ν = 0.3. 내·외면 반경 방향 변위는 각각 0.000907936508, 0.000577777778 mm. 모든 경계 절점의 상대 오차 0.5% 이내 | 1/4 원통의 VTU에서 내면 0.000907184059~0.000907185198 mm, 외면 0.000577401508~0.000577402347 mm. 최대 오차 0.083% 미만 |
+| OpenCourant 20261011, 두 판의 접촉 전 운동. [절점 하중](https://www.2023.help.altair.com/2023/hwsolvers/rad/topics/solvers/rad/cload_starter_r.htm), [T01 전역 이력](https://help.altair.com/hwsolvers/rad/topics/solvers/rad/time_histories_overview_starter_r.htm) | 상판 질량 m = 7.8×10⁻⁸ Mg, 시간 t의 단위는 s. Pz = −7.8×10⁻⁵ − 30t², K = Pz²/(2m), 외력 일 W = K − 0.039. 절대 오차 한도는 운동량 10⁻¹⁰ Mg·mm/s, 에너지와 일 각각 10⁻⁷ N·mm | 0.5 ms 이전 5개 표본 통과. 0.40097 ms에서 Pz = −8.282331×10⁻⁵ Mg·mm/s, K = 0.04397244 N·mm, W = 0.004972438 N·mm |
+| [Prep 조립체](https://github.com/pikachu444/caelab-prep/blob/cab52b4408f9ff574d208423759b9b7068d5ddf9/tests/test_mesher_complex_3d_benchmarks.py), [CalculiX RF와 집합별 합계](https://github.com/Dhondtguido/CalculiX/blob/99ef753d0903cd3cb2ac090080085740ff422222/doc/CalculiX.tex#L26579-L26626) | 13,155절점 중 고정 833개와 하중 23개를 분리. 2단계의 하중 (0, 0, −1,000) N과 두 지지부 반력의 벡터 잔차 및 각 집합의 절점 합과 DAT 합계 차이가 모두 0.001 N 미만 | 기준 Z 반력 508.1552 + 491.8448 N, 적용 후 508.9764 + 491.0236 N. 두 경우 모두 X·Y 성분이 상쇄되며 DAT 출력 정밀도에서 잔차 0 N |
+
+**충돌 후 정확도는 미확인이다.** 같은 OpenCourant 예제의 Engine 출력은 1.894 ms에서 에너지 오차 −66.2%를 보고했다. 이 예제에서 접촉 이후의 에너지 보존이나 충격 응답을 검증했다고 해석하면 안 된다.
+
+재현 절차는 [제품 CI](.github/workflows/product-tests.yml)의 실제 솔버 작업을 따른다. [원통](tests/test_native_results.py)과 [두 판](tests/test_radioss_runs.py)은 각각 `actual_ccx`, `actual_radioss`로 선택한다. [조립체](tests/test_prep_calculix_study.py)는 `CAELAB_PREP_SOURCE`가 가리키는 동일한 Prep 체크아웃의 CAD 확장을 설치하고 `CAELAB_CCX`에 실제 실행 파일을 지정한다. 이 작업은 JUnit 결과에서 건너뛴 사례도 실패로 처리한다.
+
 ## CI 간헐 실패에서 찾은 결함 2건 수정 — 2026-12-12
 
 - **전문가 대화 창의 읽던 위치**: 대화를 다시 연 직후 첨부 확인 같은 상태 갱신으로 화면을 다시 그리면, 읽던 글 대신 이전 픽셀 위치로 돌아가 몇 줄 밀렸습니다. 사용자가 스크롤하거나 새 질문을 보내기 전까지는 읽던 문단을 유지합니다. 앞쪽에 경고 문구가 추가되거나 창 크기를 바꿔도 같습니다. 저장할 때 읽던 문단이 아니라 그 위 제목을 기준으로 잡던 문제도 고쳤습니다.
