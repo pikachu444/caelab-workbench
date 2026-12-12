@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "caelab-workbench"
 version = "1.0.0"
 description = "CAE research workbench: native program connections and evidence-based expert discussion"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = ["numpy>=1.26", "filelock>=3.13"]
 
 [project.scripts]

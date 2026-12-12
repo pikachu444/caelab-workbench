@@ -143,4 +143,4 @@ MDO의 `MDOStudioWindow`는 Workbench를 통해 `caelab.mdo`의 `VariableSpace`(
 .\.venv\Scripts\python.exe scripts/check_doc_sync.py --mode pre-push
 ```
 
-문서 동기화의 `pre-push` 검사는 커밋된 브랜치 차이를 대상으로 하므로 미커밋 diff도 확인해야 합니다. Qt offscreen 검사는 실제 화면 조작·외부 솔버 검증과 구분합니다. [Issues](https://github.com/pikachu444/caelab-workbench/issues)에 버전·환경·재현 순서와 비밀정보를 제거한 로그를 첨부해 문제를 보고할 수 있습니다. 현재 별도 라이선스 파일이나 패키지 라이선스 선언은 없습니다.
+문서 동기화의 `pre-push` 검사는 커밋된 브랜치 차이를 대상으로 하므로 미커밋 diff도 확인해야 합니다. Qt offscreen 검사는 실제 화면 조작·외부 솔버 검증과 구분합니다. [Issues](https://github.com/pikachu444/caelab-workbench/issues)에 버전·환경·재현 순서와 비밀정보를 제거한 로그를 첨부해 문제를 보고할 수 있습니다. CAELab Workbench는 [Apache License 2.0](LICENSE)으로 배포합니다([NOTICE](NOTICE)). 함께 쓰는 외부 프로그램·라이브러리는 각자의 라이선스를 따르며, Windows 번들에도 LICENSE와 NOTICE를 함께 넣습니다.

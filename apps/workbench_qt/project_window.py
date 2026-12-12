@@ -841,6 +841,10 @@ class ExternalProgramsDialog(QDialog):
         form.setVerticalSpacing(8)
         for status in statuses:
             spec = status.spec
+            # Programs that cannot run here get no path row. A stored path
+            # stays in the registry because saving only updates edited rows.
+            if not spec.offered():
+                continue
             label = "OpenCourant / OpenRadioss" if spec.id == "opencourant" else spec.name
             row = QVBoxLayout()
             row.setSpacing(2)
@@ -1736,9 +1740,11 @@ class ProjectWindow(QMainWindow):
         if node.kind in {'preprocessor', 'analysis', 'mesh', 'results'}:
             from caelab.connections import PROGRAMS
             role = {'preprocessor': 'preprocessor', 'analysis': 'solver', 'mesh': 'mesh', 'results': 'postprocessor'}[node.kind]
+            # Hidden programs stay selected for projects that already use them.
             choices = [spec for spec in PROGRAMS
-                       if spec.role == role or (node.kind == 'preprocessor' and spec.id == 'freecad')
-                       or (node.kind == 'results' and spec.id == 'prepomax')]
+                       if (spec.offered() or spec.id == node.program_id)
+                       and (spec.role == role or (node.kind == 'preprocessor' and spec.id == 'freecad')
+                            or (node.kind == 'results' and spec.id == 'prepomax'))]
             self.program_choice.blockSignals(True)
             self.program_choice.clear()
             for spec in choices:

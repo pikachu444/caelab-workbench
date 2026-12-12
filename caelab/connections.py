@@ -34,6 +34,15 @@ class ProgramSpec:
     executables: tuple[str, ...]
     notes: str = ""
     platforms: tuple[str, ...] = ()
+    # Hosts where the program is offered for new choices. None offers it
+    # everywhere; () never offers it. Saved projects that already use the
+    # program still open and keep it (WB-13).
+    listed: tuple[str, ...] | None = None
+
+    def offered(self, host: str | None = None) -> bool:
+        if self.listed is None:
+            return True
+        return (host or host_platform()) in self.listed
 
 
 PROGRAMS: tuple[ProgramSpec, ...] = (
@@ -67,7 +76,8 @@ PROGRAMS: tuple[ProgramSpec, ...] = (
     ProgramSpec(
         "salome", "Salome", "preprocessor", "CAELAB_SALOME",
         ("salome", "run_salome"),
-        "Code_Aster의 표준 전처리기. MED 형식으로 내보낸다.",
+        "Code_Aster의 표준 전처리기. MED 형식으로 내보낸다. 열기 연결이 구현되지 않아 목록에 표시하지 않는다.",
+        listed=(),
     ),
     ProgramSpec(
         "gmsh", "Gmsh", "mesh", "CAELAB_GMSH",
@@ -82,7 +92,9 @@ PROGRAMS: tuple[ProgramSpec, ...] = (
     ProgramSpec(
         "codeaster", "Code_Aster", "solver", "CAELAB_CODEASTER",
         ("run_aster", "codeaster"),
-        "구조 솔버. Salome-Meca 배포에 포함되며, 입력은 MED 메시와 .comm 명령 파일이다.",
+        "구조 솔버. Salome-Meca 배포에 포함되며, 입력은 MED 메시와 .comm 명령 파일이다. "
+        "Windows 실행 연결은 구현되지 않아 Linux에서만 목록에 표시한다.",
+        listed=("linux",),
     ),
     ProgramSpec(
         "opencourant", "OpenCourant", "solver", "CAELAB_OPENCOURANT",
@@ -93,7 +105,9 @@ PROGRAMS: tuple[ProgramSpec, ...] = (
         "fenicsx", "FEniCSx", "solver", "CAELAB_FENICSX_PYTHON",
         (),
         "PDE 라인 실행 환경. dolfinx가 든 파이썬을 환경변수로 지정한다. "
-        "PDE는 공통 모델 스키마에 넣지 않고 자체 형식을 유지한다 (DESIGN §3.3).",
+        "PDE는 공통 모델 스키마에 넣지 않고 자체 형식을 유지한다 (DESIGN §3.3). "
+        "프로젝트 해석 상자에서 실행할 수 없어 목록에 표시하지 않으며 caelab.pde API로 사용한다.",
+        listed=(),
     ),
     ProgramSpec(
         "paraview", "ParaView", "postprocessor", "CAELAB_PARAVIEW",

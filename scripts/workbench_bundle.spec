@@ -15,6 +15,9 @@ from scripts.bundled_optional_metadata import collect_optional_metadata
 datas = [
     (str(source / "apps/workbench_qt/icons"), "apps/workbench_qt/icons"),
     (str(source / "caelab/solvers/installer/manifest.json"), "caelab/solvers/installer"),
+    # Apache-2.0 terms travel with every redistributed bundle.
+    (str(source / "LICENSE"), "."),
+    (str(source / "NOTICE"), "."),
 ]
 binaries = []
 # Materials and MDO record these distributions' versions.

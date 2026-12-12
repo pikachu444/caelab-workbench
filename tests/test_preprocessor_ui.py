@@ -92,19 +92,20 @@ def test_program_choice_changes_actual_node_and_keeps_documents(window, tmp_path
     pre = window.add_box('preprocessor')
     assert window.register_file(pre.node_id, write(tmp_path, 'study.pmx'), 'document')
     select(window, pre)
-    assert window.program_choice.findData('salome') >= 0
+    # WB-13: Salome has no open path, so it is not offered for new choices.
+    assert window.program_choice.findData('salome') < 0
     assert window.program_choice.findData('gmsh') < 0  # meshing is a separate role
-    window.program_choice.setCurrentIndex(window.program_choice.findData('salome'))
+    window.program_choice.setCurrentIndex(window.program_choice.findData('caelab_prep'))
     node = window.project.nodes[pre.node_id]
-    assert node.program_id == 'salome'
+    assert node.program_id == 'caelab_prep'
     assert node.files['document'].path.endswith('study.pmx')
     assert node.files['document'].stale
     assert '갱신 필요' in window.document_summary.text()
     analysis = window.add_box('analysis')
     select(window, analysis)
-    assert window.program_choice.findData('codeaster') >= 0
-    window.program_choice.setCurrentIndex(window.program_choice.findData('codeaster'))
-    assert window.project.nodes[analysis.node_id].program_id == 'codeaster'
+    assert window.program_choice.findData('opencourant') >= 0
+    window.program_choice.setCurrentIndex(window.program_choice.findData('opencourant'))
+    assert window.project.nodes[analysis.node_id].program_id == 'opencourant'
 
 
 def test_edit_document_dialog_does_not_request_physical_units(window, tmp_path, monkeypatch):
