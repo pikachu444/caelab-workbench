@@ -6,7 +6,7 @@
 
 왼쪽 **프로그램** 목록에서 CAELab Prep, OpenCourant 등 작업에 필요한 프로그램을 추가합니다. **도구 → 외부 프로그램 경로 설정...**에서 자동 탐색 결과를 확인하고 실행 파일을 지정합니다. **도구 → 재료 연구실 (Material Study)...**에서 독립 재료 연구 창을 엽니다. 외부 솔버와 전처리기는 별도로 설치합니다.
 
-**무엇을 어떤 순서로 개발할지는 [전체 개발 계획](docs/review/2026-10-23-codex-improvement-plan.md#execution-order)을 먼저 읽으세요.** 지금 할 세 코드 작업, 첫 Prony 사용자 납품, 기존 미완료를 포함한 전체 실행 목록과 완료 조건을 정리했습니다. [작업별 파일·선행·다음 단계](docs/specs/cae-research/IMPLEMENTATION_TASKS_ko.md#whole-backlog)에서 개발을 바로 배정할 수 있습니다.
+**지금까지의 진행표와 다음에 할 일은 [작업 재개](NEXT_SESSION.md)를 먼저 읽으세요.** 요구와 완료 조건은 [전체 개발 계획](docs/review/2026-10-23-codex-improvement-plan.md#execution-order)과 [작업별 파일·선행·다음 단계](docs/specs/cae-research/IMPLEMENTATION_TASKS_ko.md#whole-backlog)에 있습니다.
 
 **외부 CAE 프로그램의 입력·실행·결과와 전문가 대화를 프로젝트로 관리하는 Windows용 Qt 워크벤치입니다.** CAD·메시·해석 조건의 정밀 편집은 각 전용 프로그램에서 수행합니다. Workbench는 파일 연결, 실행별 입력 사본·로그·결과의 출처, 저장과 재개를 관리합니다.
 
