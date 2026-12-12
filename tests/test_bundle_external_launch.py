@@ -58,7 +58,9 @@ def test_successful_handoff_survives_launcher_parent_exit(tmp_path):
         "import time; from pathlib import Path; "
         f"release=Path({str(release)!r}); deadline=time.monotonic()+8; "
         "exec('while not release.exists() and time.monotonic()<deadline:\\n time.sleep(.01)'); "
-        f"Path({str(finished)!r}).write_text('finished')"
+        # Publish atomically so the reader never sees an empty file.
+        f"partial=Path({str(finished)!r}+'.part'); partial.write_text('finished'); "
+        f"partial.replace({str(finished)!r})"
     )
     driver = '''
 import json,os,sys
