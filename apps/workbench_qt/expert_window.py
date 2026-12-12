@@ -6,7 +6,6 @@ import copy
 import html
 import hashlib
 import inspect
-import json
 import os
 import queue
 import sys
@@ -23,7 +22,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
-from caelab.assist import experts, provider_steps
+from caelab.assist import discussions, experts, provider_steps
 from caelab.workbench import Workbench
 from .theme import (UI_FONT_STACK, MONO_FONT_STACK, build_stylesheet, current_theme_mode, get_palette,
                     register_theme_listener, status_badge_style, theme_toggle_label, toggle_theme_mode)
@@ -1155,7 +1154,8 @@ class ExpertWindow(QMainWindow):
         layout.addWidget(detail_view, 1)
 
         def _render_turn(_idx=None):
-            turn = turn_combo.currentData()
+            index = turn_combo.currentIndex()
+            turn = turns[index] if 0 <= index < len(turns) else None
             if not isinstance(turn, dict):
                 summary_label.setText('대화 기록이 아직 없습니다.')
                 detail_view.setPlainText('')
@@ -1181,6 +1181,14 @@ class ExpertWindow(QMainWindow):
                 f"도구 호출 {budget.get('tool_calls', 0)}회 / 6회, "
                 f"총 {budget.get('total_seconds', 0.0):.2f}초 / 85초"
             )
+            trace = {}
+            if turn.get('tool_trace_ref') or turn.get('provided_materials'):
+                try:
+                    trace = discussions.verified_turn_trace(self.document, turn, self.assets)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    summary_label.setText('무결성 확인 실패')
+                    detail_view.setPlainText(str(exc))
+                    return
             lines = []
             cites = turn.get('citations') or {}
             lines.append('[인용 검증]')
@@ -1195,26 +1203,20 @@ class ExpertWindow(QMainWindow):
                     f"미충족: {dec.get('missing_evidence', [])} | 한계: {dec.get('limitations', [])}"
                 )
             lines.append('')
+            for chunk in trace.get('chunks', ()):
+                source = [chunk['citation_id'], chunk.get('topic'), chunk.get('edition')]
+                for field, unit in (('page', '쪽'), ('line', '행'), ('char', '자')):
+                    start, end = chunk.get(field + '_start'), chunk.get(field + '_end')
+                    if start is not None:
+                        source.append(f'{start}–{end}{unit}' if end is not None and end != start else f'{start}{unit}')
+                lines.extend((' · '.join(str(value) for value in source if value), chunk['text'], ''))
             lines.append('[추적 이벤트 체인 (trace.json)]')
-            trace_ref = turn.get('tool_trace_ref')
-            if self.assets and isinstance(trace_ref, dict) and isinstance(trace_ref.get('path'), str):
-                trace_file = self.assets / trace_ref['path']
-                if trace_file.is_file():
-                    try:
-                        trace_obj = json.loads(trace_file.read_text(encoding='utf-8'))
-                        for ev_ref in trace_obj.get('events') or []:
-                            ev_path = self.assets / ev_ref.get('path', '')
-                            if ev_path.is_file():
-                                ev = json.loads(ev_path.read_text(encoding='utf-8'))
-                                lines.append(
-                                    f"  seq={ev.get('seq')} stage={ev.get('stage')} status={ev.get('status')} "
-                                    + (f"call={ev.get('call')} err={ev.get('error')}" if 'call' in ev else '')
-                                )
-                    except Exception as exc:
-                        lines.append(f"  추적 파일 읽기 오류: {exc}")
-                else:
-                    lines.append('  추적 파일이 디스크에 없습니다.')
-            else:
+            for ev in trace.get('events', ()):
+                lines.append(
+                    f"  seq={ev.get('seq')} stage={ev.get('stage')} status={ev.get('status')} "
+                    + (f"call={ev.get('call')} err={ev.get('error')}" if 'call' in ev else '')
+                )
+            if not trace.get('events'):
                 lines.append('  기록된 추적 참조가 없습니다.')
             detail_view.setPlainText('\n'.join(lines))
 

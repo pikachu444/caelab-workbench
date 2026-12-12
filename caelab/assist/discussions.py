@@ -683,7 +683,7 @@ def _verify_legacy_materials(document, turn, context, stored_chunks):
         raise ValueError("evidence_pack 첨부 근거 또는 추적 자료와 발언 불일치")
 
 
-def _turn_artifact_issues(document, turn, asset_root):
+def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
     refs_present = any(turn.get(key) is not None for key in _REQUEST_ARTIFACT_KEYS)
     completed = turn.get("status") == "completed"
     # V1 and legacy reference-free case turns predate immutable request artifacts.
@@ -773,8 +773,11 @@ def _turn_artifact_issues(document, turn, asset_root):
         if not isinstance(events, list) or not events:
             raise ValueError("추적 이벤트가 없습니다.")
         previous = None
+        verified_events = []
         for seq, event_ref in enumerate(events, 1):
             event = _read_request_json(asset_root, event_ref, turn_id, "trace_event")
+            if contents is not None:
+                verified_events.append(event)
             if type(event.get("seq")) is not int or event["seq"] != seq or event.get("previous_event_sha256") != previous:
                 raise ValueError("추적 이벤트 순서 또는 연결 해시 불일치")
             if seq == 1 and event.get("request_context_sha256") != (context_ref or {}).get("sha256"):
@@ -803,9 +806,20 @@ def _turn_artifact_issues(document, turn, asset_root):
         if (completed and context is not None and "evidence_pack_hash" not in context
                 and "initial_request_context_ref" not in context):
             _verify_legacy_materials(document, turn, context, stored_chunks)
+        if contents is not None and not issues:
+            contents.update(events=verified_events, chunks=stored_chunks)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         report("tool_trace_ref", error)
     return issues
+
+
+def verified_turn_trace(document, turn, asset_root):
+    """Return only the events and excerpts read during this verification pass."""
+    contents = {}
+    issues = _turn_artifact_issues(document, turn, asset_root, contents=contents)
+    if issues:
+        raise ValueError("\n".join(issues))
+    return contents
 
 
 def request_artifact_issues(document, asset_root):

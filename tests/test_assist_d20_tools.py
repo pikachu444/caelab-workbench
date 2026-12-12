@@ -1316,8 +1316,39 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
     monkeypatch.delenv("CAELAB_CORPUS_INDEX_DIR")
     assert discussions.load_discussion(path)["turns"][-1] == turn
     assert not discussions.discussion_issues(path)
-    chunk_path.write_bytes(chunk_path.read_bytes().replace(b"penalty stiffness", b"altered stiffness"))
-    assert discussions.discussion_issues(path)
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPlainTextEdit
+    from apps.workbench_qt.expert_window import ExpertWindow
+
+    app = QApplication.instance() or QApplication([])
+    wb = Workbench()
+    monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
+    win = ExpertWindow(path, workbench=wb, view_settings=QSettings(str(tmp_path / "v.ini"), QSettings.IniFormat))
+    views = []
+
+    def inspect(dialog):
+        views.append((dialog.findChild(QLabel, "trace_verification_badge").text(),
+                      dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText()))
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    try:
+        win.wait_for_asset_verification()
+        win.show_trace_drawer()
+        detail = views[-1][1]
+        assert material["text"].strip() in detail and material["citation_id"] in detail
+        assert material["edition"] in detail and f"{material['line_end']}행" in detail
+        assert "insufficient" in detail
+        chunk_path.write_bytes(chunk_path.read_bytes().replace(b"penalty stiffness", b"altered stiffness"))
+        assert discussions.discussion_issues(path)
+        win.show_trace_drawer()
+        badge, detail = views[-1]
+        assert "무결성 확인 실패" in badge
+        assert "penalty stiffness" not in detail and "altered stiffness" not in detail
+        assert calls == [True, False]
+    finally:
+        _dispose_expert_window(app, win)
+        wb.close()
 
 
 def test_d20_unapproved_alias_cannot_borrow_a_review_by_hash(tmp_path, monkeypatch):
