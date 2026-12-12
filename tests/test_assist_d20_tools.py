@@ -1290,6 +1290,21 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         assert tool["round"] == 1 and tool["stage"] == "tool_dispatch"
         assert tool["status"] == "completed" and tool["call"]["call_id"] == "recovered"
         assert tool["evidence_refs"] and tool["provenance"]["source_hashes"]
+        hit, = tool["evidence_refs"]
+        material, = turn["provided_materials"]
+        assert material["citation_id"] == hit["citation"]
+        assert material["document_sha256"] == hit["document_sha256"]
+        assert material["text_sha256"] == hit["text_sha256"] == hashlib.sha256(material["text"].encode()).hexdigest()
+        assert "penalty stiffness" in material["text"]
+        assert material["edition"] == "2.22" and material["line_start"] <= material["line_end"]
+        assert turn["evidence_sources"] == ["knowledge"]
+        assert turn["citations"] == {"shown_ids": [hit["citation"]], "verified": [], "unverified": []}
+        assert not turn["claims"] and not turn["capability_limits"]["semantic_relevance_assessed"]
+        assert turn["retrieval_decisions"][-1]["status"] == "insufficient"
+        chunk_ref, = trace["chunks"]
+        chunk_path = assets / chunk_ref["path"]
+        assert json.loads(chunk_path.read_bytes())["chunks"] == [material]
+        assert hashlib.sha256(chunk_path.read_bytes()).hexdigest() == chunk_ref["sha256"]
         assert assessment["round"] == 2 and assessment["stage"] == "retrieval_assessment"
         assert assessment["status"] == stop and "assessment_trace_ref" not in assessment
         assert "RETRIEVAL_ASSESSMENT_INTERRUPTED" in turn["retrieval_decisions"][-1]["missing_evidence"]
@@ -1298,7 +1313,11 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         release.set()
     assert exited.wait(1) and calls == [True, False]
     assert not list(assets.rglob("retrieval_trace_*.json"))
+    monkeypatch.delenv("CAELAB_CORPUS_INDEX_DIR")
     assert discussions.load_discussion(path)["turns"][-1] == turn
+    assert not discussions.discussion_issues(path)
+    chunk_path.write_bytes(chunk_path.read_bytes().replace(b"penalty stiffness", b"altered stiffness"))
+    assert discussions.discussion_issues(path)
 
 
 def test_d20_unapproved_alias_cannot_borrow_a_review_by_hash(tmp_path, monkeypatch):

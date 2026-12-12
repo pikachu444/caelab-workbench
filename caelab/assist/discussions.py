@@ -1306,11 +1306,18 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 raise DiscussionConflict("질문을 시작한 대화가 바뀌어 늦은 응답을 저장하지 않았습니다.")
             return current
 
-        def preserve_tool_event(event):
-            # A subsequent provider step may outlive the caller. Never expose a
-            # dispatcher's live collections to finalization on cancellation.
+        def preserve_tool_event(event, dispatcher):
+            # Publish each completed dispatch with just the passages it returned.
+            # A later step may still be changing the dispatcher when we stop.
+            materials = []
+            tool_name = query_tools.normalize_tool_name(event["call"]["tool_name"])
+            if event["status"] == "completed" and tool_name == "knowledge.search":
+                for ref in event["evidence_refs"]:
+                    entry = dispatcher.collected_knowledge_entries.get(ref.get("citation"))
+                    if entry is not None:
+                        materials.append(_knowledge_entry_material(entry, origin))
             if not stopped.is_set():
-                completed_tools.append(copy.deepcopy(event))
+                completed_tools.append((copy.deepcopy(event), materials))
 
         def request():
             nonlocal assessment
@@ -1460,7 +1467,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         overall_deadline=provider_deadline_box[0],
                         check_cancelled=lambda: checkpoint("provider"),
                         assessment=assessment,
-                        on_tool_event=preserve_tool_event,
+                        on_tool_event=lambda event: preserve_tool_event(event, dispatcher),
                     )
                     tool_results_box[0] = (grounded, dispatcher)
                     checkpoint("provider")
@@ -1550,7 +1557,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             except queue.Empty:
                 pass
         stopped.set()
-        interrupted_tools = tuple(completed_tools)
+        tool_snapshot = tuple(completed_tools)
         tool_run_info = tool_results_box[0]
         if status in {"cancelled", "timed_out"}:
             try:
@@ -1566,7 +1573,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         else:
             prep_elapsed = total_elapsed
             provider_elapsed = 0.0
-        tool_call_count = tool_run_info[0].tool_call_count if tool_run_info is not None else len(interrupted_tools)
+        tool_call_count = tool_run_info[0].tool_call_count if tool_run_info is not None else len(tool_snapshot)
         budget_used = {
             "preparation_seconds": round(prep_elapsed, 6),
             "provider_seconds": round(provider_elapsed, 6),
@@ -1600,7 +1607,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 finished_at = utc_now()
                 final_turn.update(status=status, reply=reply, error=error_text, finished_at=finished_at, stage=final_stage)
                 asset_root = path.parent / "assets"
-                grounded_events = list(interrupted_tools)
+                grounded_events = [event for event, _ in tool_snapshot]
                 if tool_run_info is not None:
                     grounded_res, dispatcher = tool_run_info
                     grounded_events = list(grounded_res.events)
@@ -1628,17 +1635,18 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     final_turn["capability_limits"]["semantic_relevance_assessed"] = any(
                         event["status"] == "completed" for event in assessment.events
                     )
+                # Retrieval is separate from answer verification. Preserve the same
+                # frozen evidence pack even when no answer or assessment arrived.
+                shown = final_turn["citations"]["shown_ids"]
+                materials_list = final_turn["provided_materials"]
+                for _, materials in tool_snapshot:
+                    for material in materials:
+                        if material["citation_id"] not in shown:
+                            shown.append(material["citation_id"])
+                            materials_list.append(material)
                 if status == "completed":
-                    shown = list(final_turn["citations"]["shown_ids"])
-                    materials_list = list(final_turn["provided_materials"])
                     if tool_run_info is not None:
                         _, dispatcher = tool_run_info
-                        existing_cites = set(shown)
-                        for cite_id, entry in dispatcher.collected_knowledge_entries.items():
-                            if cite_id not in existing_cites:
-                                existing_cites.add(cite_id)
-                                shown.append(cite_id)
-                                materials_list.append(_knowledge_entry_material(entry, origin))
                         if dispatcher.collected_knowledge_entries and final_turn.get("knowledge_status") in {
                             "not_requested", "no_material",
                         }:
