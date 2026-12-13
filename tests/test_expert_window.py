@@ -13,9 +13,9 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import pytest
 
 pytest.importorskip('PySide6')
-from PySide6.QtCore import Qt, QSettings, QPoint
+from PySide6.QtCore import Qt, QSettings, QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QAbstractSlider, QMessageBox
 
 from apps.workbench_qt.expert_window import ExpertWindow
 from apps.workbench_qt.project_window import ProjectWindow
@@ -657,6 +657,22 @@ def test_log_only_attachments_and_ui_validation_messages_are_specific(window, ap
     assert provider.prompts == []
 
 
+def _first_visible_line(browser):
+    """Measure actual text geometry independently of the browser's hit tests."""
+    block = browser.document().begin()
+    while block.isValid():
+        if block.text().strip():
+            layout = block.layout()
+            for i in range(layout.lineCount()):
+                cursor = QTextCursor(block)
+                cursor.setPosition(block.position() + layout.lineAt(i).textStart())
+                rect = browser.cursorRect(cursor)
+                if rect.bottom() >= 0 and rect.top() < browser.viewport().height():
+                    return cursor.position(), rect.top(), block.text()
+        block = block.next()
+    pytest.fail('No visible conversation line')
+
+
 def test_reopen_restores_document_specific_reading_anchor_and_tail(window, app, tmp_path):
     from PySide6.QtCore import QSettings
     ui, provider = window
@@ -671,14 +687,21 @@ def test_reopen_restores_document_specific_reading_anchor_and_tail(window, app, 
     app.processEvents()
     ui.question.setPlainText('읽으면서 작성하던 후속 질문')
     assert ui.save_document()
-    anchor = ui.transcript.cursorForPosition(QPoint(0,0)).position()
+    # The left edge is outside the reply table and can hit the document end.
+    anchor = _first_visible_line(ui.transcript)
+    assert '길게 읽는 답변입니다.' in anchor[2]
+    assert ui.transcript.verticalScrollBar().value() == 350
     settings_path = ui.view_settings.fileName()
     original_turns = copy.deepcopy(ui.document['turns'])
     ui.close()
     saved_bytes = ui.path.read_bytes()
     reopened = ExpertWindow(ui.path, view_settings=QSettings(settings_path, QSettings.IniFormat))
     reopened.resize(850,700); reopened.show(); app.processEvents(); app.processEvents()
-    assert reopened.transcript.cursorForPosition(QPoint(0,0)).position() == anchor
+    assert _first_visible_line(reopened.transcript) == anchor
+    assert reopened.transcript.verticalScrollBar().value() == 350
+    finish(reopened, app)
+    assert _first_visible_line(reopened.transcript) == anchor
+    assert reopened.transcript.verticalScrollBar().value() == 350
     assert reopened.transcript.verticalScrollBar().value() < reopened.transcript.verticalScrollBar().maximum()
     assert reopened.question.toPlainText() == '읽으면서 작성하던 후속 질문'
     assert reopened.document['turns'] == original_turns
@@ -699,6 +722,68 @@ def test_reopen_restores_document_specific_reading_anchor_and_tail(window, app, 
     assert following.transcript.verticalScrollBar().value() == following.transcript.verticalScrollBar().maximum()
     following.close()
     ui.reload_document()
+
+
+def test_first_show_and_switch_restore_before_close_or_reader_input(window, app, tmp_path, monkeypatch):
+    from apps.workbench_qt import expert_window
+
+    ui, provider = window
+    attach(ui, tmp_path, '** input')
+    provider.discuss = lambda prompt: '설계 검토를 위해 길게 이어지는 문장의 중간입니다. ' * 160
+    ui.resize(850, 700); ui.show(); app.processEvents()
+    ui.question.setPlainText('줄바꿈되는 문단'); ui.ask(); finish(ui, app)
+    ui.transcript.follow_tail = False
+    ui.transcript.verticalScrollBar().setValue(350)
+    app.processEvents()
+    original = _first_visible_line(ui.transcript)
+    assert original[0] > ui.transcript.document().findBlock(original[0]).position()
+    assert ui.save_document()
+    key = ui._view_key()
+    assert (ui.view_settings.value(key + '/anchor', type=int),
+            ui.view_settings.value(key + '/offset', type=int)) == original[:2]
+    ui.close()
+
+    # Delay only zero-time restoration. A busy event loop may not run it before
+    # the first close, a background verification result or a scroll action.
+    held = []
+
+    class DeferredTimer(QTimer):
+        @staticmethod
+        def singleShot(delay, callback):
+            if delay == 0 and getattr(callback, '__name__', '') == '_restore_view_state':
+                held.append(callback)
+            else:
+                QTimer.singleShot(delay, callback)
+
+    monkeypatch.setattr(expert_window, 'QTimer', DeferredTimer)
+    immediate = ExpertWindow(ui.path)
+    immediate.resize(850, 700); immediate.show(); immediate.close()
+    assert (ui.view_settings.value(key + '/anchor', type=int),
+            ui.view_settings.value(key + '/offset', type=int)) == original[:2]
+    reopened = ExpertWindow(ui.path)
+    try:
+        reopened.resize(850, 700); reopened.show()
+        finish(reopened, app); reopened.render(); app.processEvents()
+        assert _first_visible_line(reopened.transcript) == original
+        assert reopened.transcript.verticalScrollBar().value() == 350
+        # Switch on an already visible window, then let the reader move before
+        # queued callbacks are released.
+        other = tmp_path / 'new-document.json'
+        reopened._load(other, create=True)
+        assert reopened.transcript.restored_anchor is None and reopened.transcript.follow_tail
+        reopened._load(ui.path)
+        assert _first_visible_line(reopened.transcript) == original
+        bar = reopened.transcript.verticalScrollBar()
+        bar.triggerAction(QAbstractSlider.SliderPageStepAdd)
+        after_scroll = bar.value()
+        assert after_scroll > 350
+        for callback in held:
+            callback()
+        finish(reopened, app); app.processEvents()
+        assert bar.value() == after_scroll and reopened.transcript.restored_anchor is None
+    finally:
+        reopened.close()
+        ui.reload_document()
 
 
 def test_restored_reading_position_survives_later_status_render(window, app, tmp_path, monkeypatch):
@@ -793,8 +878,7 @@ def test_reading_position_saved_with_a_warning_reopens_before_the_warning(window
     ui.render(); app.processEvents()
     ui.transcript.follow_tail = False
     ui.transcript.verticalScrollBar().setValue(800); app.processEvents()
-    middle = QPoint(ui.transcript.viewport().width() // 2, 0)
-    paragraph = ui.transcript.cursorForPosition(middle).block().text()
+    paragraph = _first_visible_line(ui.transcript)[2]
     assert '번째 문단' in paragraph
     assert ui.save_document()
     settings_path = ui.view_settings.fileName()
