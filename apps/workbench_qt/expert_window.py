@@ -1205,13 +1205,29 @@ class ExpertWindow(QMainWindow):
                     f"미충족: {dec.get('missing_evidence', [])} | 한계: {dec.get('limitations', [])}"
                 )
             lines.append('')
-            for chunk in trace.get('chunks', ()):
+            def append_chunk(chunk, *, measured=False):
                 source = [chunk['citation_id'], chunk.get('topic'), chunk.get('edition')]
                 for field, unit in (('page', '쪽'), ('line', '행'), ('char', '자')):
                     start, end = chunk.get(field + '_start'), chunk.get(field + '_end')
                     if start is not None:
                         source.append(f'{start}–{end}{unit}' if end is not None and end != start else f'{start}{unit}')
+                if measured:
+                    source.append(f"SHA-256 {chunk['text_sha256']}")
                 lines.extend((' · '.join(str(value) for value in source if value), chunk['text'], ''))
+
+            if 'literature_delivery' in trace:
+                sent = {chunk['citation_id']: chunk for chunk in trace['chunks']}
+                for chunk in trace['collected_literature']:
+                    excerpt = sent.get(chunk['citation_id'])
+                    if excerpt != chunk:
+                        lines.append('[검색 원문]')
+                        append_chunk(chunk, measured=True)
+                    if excerpt:
+                        lines.append('[답변 요청에 제공된 문헌]')
+                        append_chunk(excerpt, measured=True)
+            else:
+                for chunk in trace.get('chunks', ()):
+                    append_chunk(chunk)
             lines.append('[추적 이벤트 체인 (trace.json)]')
             for ev in trace.get('events', ()):
                 lines.append(

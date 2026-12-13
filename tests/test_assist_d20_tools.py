@@ -1934,21 +1934,26 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         tool, assessment = events[1:-1]
         assert tool["round"] == 1 and tool["stage"] == "tool_dispatch"
         assert tool["status"] == "completed" and tool["call"]["call_id"] == "recovered"
-        assert tool["evidence_refs"] and tool["provenance"]["source_hashes"]
-        hit, = tool["evidence_refs"]
-        material, = turn["provided_materials"]
+        assert tool["provenance"]["source_hashes"]
+        assert tool["evidence_refs"] == [] and tool["answer_rounds"] == []
+        hit, = tool["collected_refs"]
+        verified = discussions.verified_turn_trace(discussions.load_discussion(path), turn, assets)
+        material, = verified["collected_literature"]
         assert material["citation_id"] == hit["citation"]
         assert material["document_sha256"] == hit["document_sha256"]
         assert material["text_sha256"] == hit["text_sha256"] == hashlib.sha256(material["text"].encode()).hexdigest()
         assert "penalty stiffness" in material["text"]
         assert material["edition"] == "2.22" and material["line_start"] <= material["line_end"]
-        assert turn["evidence_sources"] == ["knowledge"]
-        assert turn["citations"] == {"shown_ids": [hit["citation"]], "verified": [], "unverified": []}
+        assert turn["evidence_sources"] == [] and turn["provided_materials"] == []
+        assert turn["citations"] == {"shown_ids": [], "verified": [], "unverified": []}
         assert not turn["claims"] and not turn["capability_limits"]["semantic_relevance_assessed"]
         assert turn["retrieval_decisions"][-1]["status"] == "insufficient"
-        chunk_ref, = trace["chunks"]
+        assert trace["chunks"] == verified["chunks"] == []
+        assert verified["literature_delivery"]["deliveries"] == []
+        chunk_ref = turn["literature_delivery_ref"]
+        assert trace["literature_delivery_ref"] == chunk_ref
         chunk_path = assets / chunk_ref["path"]
-        assert json.loads(chunk_path.read_bytes())["chunks"] == [material]
+        assert json.loads(chunk_path.read_bytes())["collection"] == [material]
         assert hashlib.sha256(chunk_path.read_bytes()).hexdigest() == chunk_ref["sha256"]
         assert assessment["round"] == 2 and assessment["stage"] == "retrieval_assessment"
         assert assessment["status"] == stop and "assessment_trace_ref" not in assessment
@@ -1982,6 +1987,7 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         win.show_trace_drawer()
         detail = views[-1][1]
         assert material["text"].strip() in detail and material["citation_id"] in detail
+        assert material["text_sha256"] in detail and "제공된 ID: []" in detail
         assert material["edition"] in detail and f"{material['line_end']}행" in detail
         assert "insufficient" in detail
         chunk_path.write_bytes(chunk_path.read_bytes().replace(b"penalty stiffness", b"altered stiffness"))
