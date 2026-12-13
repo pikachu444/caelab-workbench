@@ -20,7 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
-from . import dat_delivery, experts, literature_delivery, relevance
+from . import dat_delivery, experts, literature_citations, literature_delivery, relevance
 from .contracts import (
     QUESTION_SCOPES,
     ROLE_POLICY_V1_ID,
@@ -214,13 +214,20 @@ def _interrupt(document):
     pending = document.get("pending_request")
     if pending is None:
         return
+    if pending.get("kind") == "answer_review":
+        from . import discussion_reviews
+
+        discussion_reviews.interrupt(document, pending["id"])
+        document["pending_request"] = None
+        return
     reason = "이전 요청이 중단되었습니다. 자동으로 다시 호출하지 않습니다."
     for turn in document["turns"]:
         if turn.get("id") == pending["id"]:
             # A restored request has no observed completion time. Keep this
             # deterministic across read-only recovery views and their later save.
             turn.update(status="interrupted", error=reason, finished_at=turn.get("finished_at"))
-    document["draft_question"] = pending["question"]
+    if not pending.get("responds_to_review_ids"):
+        document["draft_question"] = pending["question"]
     if not any(isinstance(f, dict) and f.get("request_id") == pending["id"] for f in document["failures"]):
         document["failures"].append({"request_id": pending["id"], "reason": reason,
                                       "evidence_sources": []})
@@ -575,7 +582,8 @@ def review_proposal(path, proposal_id, *, expected_revision: int, decision="chec
 
 
 _REQUEST_ARTIFACT_KEYS = ("request_context_ref", "request_artifact_ref", "request_artifact_sha256",
-                          "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref", "dat_delivery_ref")
+                          "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref", "dat_delivery_ref",
+                          "literature_citations_ref")
 
 
 def _read_request_json(asset_root, ref, turn_id, role):
@@ -648,7 +656,10 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
             # Cancellation or an unavailable provider can leave fewer exposures.
             initial = {key: context[key] for key in pack}
             if "dat_totals" in context:
-                digest = canonical_sha256({**pack, "dat_delivery_ref": turn["dat_delivery_ref"]})
+                pack["dat_delivery_ref"] = turn["dat_delivery_ref"]
+            if context.get("literature_citations_version") == 1:
+                pack["literature_citations_ref"] = turn["literature_citations_ref"]
+            digest = canonical_sha256(pack)
             if (canonical_sha256(initial) != context["evidence_pack_hash"]
                     or any(value != digest for value in (turn["evidence_pack_hash"], turn["evidence_pack_sha256"]))
                     or turn.get("evidence_materials", materials) != materials
@@ -688,6 +699,8 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
             "provided_materials": materials, "shown_ids": shown}
     if context.get("literature_delivery_version") == 1:
         pack["literature_delivery_ref"] = turn["literature_delivery_ref"]
+    if context.get("literature_citations_version") == 1:
+        pack["literature_citations_ref"] = turn["literature_citations_ref"]
     if "dat_totals" in context:
         pack["dat_delivery_ref"] = turn["dat_delivery_ref"]
     if canonical_sha256(pack) != stored or turn.get("evidence_materials", materials) != materials:
@@ -762,6 +775,8 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
         if modern or any(key in turn for key in ("request_artifact_ref", "request_artifact_sha256")):
             if turn.get("request_artifact_ref") != context_ref or turn.get("request_artifact_sha256") != context_ref["sha256"]:
                 report("request_artifact_ref", ValueError("요청 자료 별칭 또는 SHA256 불일치"))
+        if context.get("responds_to_review_ids", []) != turn.get("responds_to_review_ids", []):
+            raise ValueError("이견과 답변의 연결이 다릅니다.")
         _verify_evidence_pack(asset_root, turn, context, context_ref)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         report("request_context_ref", error)
@@ -854,6 +869,19 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
                 raise ValueError("문헌 표시 또는 답변 인용 해시 불일치")
             delivery = _read_request_json(asset_root, delivery_ref, turn_id, "literature_delivery")
             collected = literature_delivery.verify(asset_root, turn, delivery, verified_events)
+            if ("literature_citations_version" in context or "literature_citations_ref" in turn
+                    or "literature_citations_ref" in trace):
+                ref = turn["literature_citations_ref"]
+                if context.get("literature_citations_version") != 1 or trace["literature_citations_ref"] != ref:
+                    raise ValueError("문헌 인용과 원답변 추적 기록이 다릅니다.")
+                manifest = _read_request_json(asset_root, ref, turn_id, "literature_citations")
+                resolved = literature_citations.verify(
+                    asset_root, turn_id, manifest, shown=stored_chunks, role_policy=context["role_policy"],
+                    context_hash=(context.get("initial_request_context_ref") or context_ref)["sha256"],
+                    index_sha256=context["index_sha256"], corpus_revision=context["corpus_revision"],
+                )
+                if contents is not None:
+                    contents["literature_citations"] = resolved
             shown = turn["citations"]["shown_ids"]
             cited = extract_citations(turn["reply"]) if completed else []
             if (turn["citations"]["verified"] != [cid for cid in cited if cid in shown]
@@ -886,10 +914,29 @@ def verified_turn_trace(document, turn, asset_root):
 
 def request_artifact_issues(document, asset_root):
     """Check immutable request and trace references against their owning turns."""
-    return [
+    issues = [
         issue for turn in document.get("turns", ())
         for issue in _turn_artifact_issues(document, turn, asset_root)
     ]
+    if (document.get("review_requests") or document.get("review_resolution_events")
+            or any(turn.get("answer_review_ids") for turn in document.get("turns", ()))):
+        from . import discussion_reviews
+
+        try:
+            discussion_reviews.verify_reviews(document, asset_root)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            issues.append(f"답변 검토 기록 무결성 확인 실패: {error}")
+    return issues
+
+
+def request_answer_review(path, source_turn_id, *, expected_revision, provider_id=None, check_cancelled=None,
+                          reassessment_of=()):
+    from . import discussion_reviews
+
+    return discussion_reviews.request_answer_review(
+        path, source_turn_id, expected_revision=expected_revision,
+        provider_id=provider_id, check_cancelled=check_cancelled, reassessment_of=reassessment_of,
+    )
 
 
 def discussion_issues(path, document=None) -> list[str]:
@@ -1052,7 +1099,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
     if isinstance(responds_to_review_ids, (str, bytes)) or not hasattr(responds_to_review_ids, "__iter__"):
         raise ValueError("responds_to_review_ids는 문자열 목록이어야 합니다.")
     responds_list = [str(rid) for rid in responds_to_review_ids]
-    if any(not rid.strip() for rid in responds_list):
+    if len(set(responds_list)) != len(responds_list) or any(not rid.strip() for rid in responds_list):
         raise ValueError("responds_to_review_ids 항목은 비어 있을 수 없습니다.")
     if retrieval_assessment_profile_ref is not _PROFILE_UNSET:
         _validate_profile_ref(retrieval_assessment_profile_ref)
@@ -1068,6 +1115,14 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             with _lock(path):
                 document, raw_v1_bytes = _current_raw(path, expected_revision, idle=False)
                 _interrupt(document)
+                if responds_list:
+                    from . import discussion_reviews
+
+                    discussion_reviews.verify_reviews(document, path.parent / "assets")
+                    eligible = {r["review_id"] for r in document["review_requests"]
+                                if r["status"] == "completed" and r["disagreements"]}
+                    if effective_scope != "theory" or not set(responds_list) <= eligible:
+                        raise ValueError("이 대화에서 이견을 남긴 이론 답변 검토를 선택하세요.")
                 prep_budget = PREPARATION_TIMEOUT_SECONDS
                 provider_budget = PROVIDER_TIMEOUT_SECONDS
                 overall_budget = OVERALL_TIMEOUT_SECONDS
@@ -1137,6 +1192,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
 
         asset_root = path.parent / "assets"
         initial_ctx_box = [None]
+        source_index = None
         tool_results_box = [None]
         completed_tools = []
         initial_literature = []
@@ -1172,12 +1228,15 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "question_scope": effective_scope,
                         "template_id": template.id,
                         "role_policy": role_policy.to_dict(),
+                        "answer_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None)},
                         "constraints": copy.deepcopy(document["constraints"]),
                         **identity,
                         "evidence_sha256": canonical_sha256(evidence) if evidence is not None else None,
                         "query_plan": query_plan.to_dict(),
                         "retrieval_assessment_profile_ref": profile_ref,
                         **({"literature_delivery_version": 1} if records_delivery else {}),
+                        **({"literature_citations_version": 1}
+                           if "knowledge" in role_policy.allowed_evidence_sources else {}),
                         **({"dat_totals": dat_totals} if dat_totals else {}),
                         **({"assessment_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None),
                                                    "transport_mode": transport_mode}} if semantic else {}),
@@ -1293,7 +1352,14 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "request_id": request_id, "reason": terminal["error"],
                         "evidence_sources": list(template.allowed_tools), **origin,
                     })
-                document_to_save["draft_question"] = question
+                if responds_list:
+                    # The separate reply editor never owns the main question draft.
+                    for field in ("draft_question", "draft_context", "question_scope", "selected_evidence_id"):
+                        document_to_save[field] = copy.deepcopy(document.get(field))
+                    if document_to_save["pending_request"]:
+                        document_to_save["pending_request"]["responds_to_review_ids"] = responds_list
+                else:
+                    document_to_save["draft_question"] = question
                 return _write(path, document_to_save, raw_v1_bytes=raw_v1_bytes), request_context_ref
 
         overall_deadline = request_start + overall_budget
@@ -1404,7 +1470,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 completed_tools.append((copy.deepcopy(event), materials))
 
         def request():
-            nonlocal assessment, records_delivery, dat_totals
+            nonlocal assessment, records_delivery, dat_totals, source_index
             prefix_chars = 0
 
             def preserve_answer(round_number, user, tool_returns):
@@ -1427,6 +1493,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                           if "knowledge" in template.allowed_tools else None)
                 checkpoint("prep")
                 index = pinned.index if pinned is not None else None
+                source_index = index
                 dispatcher = query_tools.QueryToolDispatcher(
                     question_scope=effective_scope, role_policy=role_policy, request_context_hash="",
                     evidence=evidence, asset_root=asset_root, corpus_root=getattr(index, "root_dir", None),
@@ -1765,6 +1832,44 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     delivery_pack["literature_delivery_ref"] = _write_immutable_request_json(
                         asset_root, f"requests/{request_id}/literature.json", f"literature-delivery:{request_id}",
                         "literature_delivery", "cae-literature-delivery-v1", {"request_id": request_id, **receipt})
+                    if "knowledge" in role_policy.allowed_evidence_sources:
+                        arguments = dict(index=source_index, shown=visible,
+                                         context_hash=request_context_ref["sha256"], role_policy=role_policy)
+
+                        def check_archive():
+                            if time.monotonic() >= overall_deadline:
+                                raise TimeoutError
+                            try:
+                                if check_cancelled is not None and check_cancelled() is True:
+                                    raise Cancelled
+                            except Exception as exc:
+                                raise Cancelled from exc
+
+                        # Stopping a request must not trigger new source-file reads.
+                        # Preserve what was sent even if the original changed while
+                        # waiting for the provider. Never leave this request pending.
+                        manifest = None
+                        if status == "completed":
+                            try:
+                                check_archive()
+                                manifest = literature_citations.freeze(
+                                    asset_root, request_id, **arguments, check_cancelled=check_archive)
+                                check_archive()
+                            except Cancelled:
+                                status, error_text = "cancelled", "문헌 원본 보존을 중단했습니다."
+                            except TimeoutError:
+                                status, error_text = "timed_out", "문헌 원본 보존 중 요청 시간이 만료됐습니다."
+                            except (ValueError, OSError, KeyError, TypeError):
+                                status, error_text = "failed", "문헌 원본 무결성 확인 실패"
+                                final_turn["error_code"] = "integrity_error"
+                            if status != "completed":
+                                reply = ""
+                                final_turn.update(status=status, error=error_text, reply=reply)
+                        if manifest is None:
+                            manifest = literature_citations.freeze_unavailable(asset_root, request_id, **arguments)
+                        delivery_pack["literature_citations_ref"] = _write_immutable_request_json(
+                            asset_root, f"requests/{request_id}/citations.json", f"citations:{request_id}",
+                            "literature_citations", "cae-literature-citations-v1", manifest)
                     if dat_totals:
                         dat_receipt = dat_delivery.freeze(dat_totals, dat_snapshot)
                         delivery_pack["dat_delivery_ref"] = _write_immutable_request_json(
@@ -1774,6 +1879,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     if initial_ctx_box[0] is None:
                         sources = list(dict.fromkeys(m["source"] for m in materials_list))
                         prompt_pack = {"evidence_sources": sources, "evidence_materials": materials_list, "shown_ids": shown}
+                        if "literature_citations_ref" in delivery_pack:
+                            prompt_pack["literature_citations_ref"] = delivery_pack["literature_citations_ref"]
                         if dat_totals:
                             prompt_pack["dat_delivery_ref"] = delivery_pack["dat_delivery_ref"]
                         digest = canonical_sha256(prompt_pack)
@@ -1886,8 +1993,9 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     final_turn["claims"] = _segment_reply_claims(reply, request_id, verified)
                     if evidence is not None and "model_summary" in final_turn["evidence_sources"]:
                         current["proposals"].extend(_native_proposals(reply, evidence, request_id))
-                    current["draft_question"] = ""
-                    current["draft_context"].pop("native_analysis_framing", None)
+                    if not responds_list:
+                        current["draft_question"] = ""
+                        current["draft_context"].pop("native_analysis_framing", None)
                 else:
                     if initial_ctx_box[0] is not None:
                         init_payload, init_ref = initial_ctx_box[0]

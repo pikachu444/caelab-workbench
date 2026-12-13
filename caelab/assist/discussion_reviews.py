@@ -1,0 +1,248 @@
+"""Explicit theory answer reviews. Freeze, send once, and verify on reopening."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import time
+import uuid
+
+from filelock import Timeout
+
+from ..artifact_refs import canonical_sha256
+from ..native.run_store import utc_now
+from . import answer_review, discussions as store, experts, review_events, review_transport
+from .contracts import RoleReadPolicyV1
+
+
+def _turn(document, source_id):
+    turns = [item for item in document["turns"] if item["id"] == source_id]
+    if len(turns) != 1 or turns[0].get("status") != "completed" or not turns[0].get("reply", "").strip():
+        raise ValueError("검토할 완료 답변을 확인할 수 없습니다.")
+    if turns[0].get("question_scope") != "theory":
+        raise ValueError("이론·문헌 질문의 답변만 검토할 수 있습니다.")
+    return turns[0]
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _original(document, turn, root):
+    trace = store.verified_turn_trace(document, turn, root)
+    context = store._read_request_json(root, turn["request_context_ref"], turn["id"], "request_context")
+    proposer = {"provider_id": turn["provider_id"], "model_id": turn.get("provider_model")}
+    if context.get("answer_provider", proposer) != proposer:
+        raise ValueError("원답변 작성자와 요청 기록이 일치하지 않습니다.")
+    if turn.get("responds_to_review_ids", []) != context.get("responds_to_review_ids", []):
+        raise ValueError("답변이 연결된 검토 기록이 다릅니다.")
+    # A collected source, or a pre-delivery legacy snapshot, does not establish
+    # that the writer saw any of its text. Never look it up in today's corpus.
+    chunks = trace["chunks"] if "literature_delivery" in trace else []
+    policy = RoleReadPolicyV1.from_dict(context["role_policy"])
+    if (policy.template_id != turn["template_id"]
+            or policy.policy_sha256 != turn["capability_limits"]["role_policy_sha256"]
+            or (chunks and "knowledge" not in policy.allowed_evidence_sources)):
+        raise ValueError("원답변에 허용된 자료 범위를 확인할 수 없습니다.")
+    shown = {item["citation_id"]: item["text"] for item in chunks}
+    if len(shown) != len(chunks) or any(_sha(item["text"]) != item["text_sha256"] for item in chunks):
+        raise ValueError("원답변에 전달한 문헌의 식별자 또는 내용이 다릅니다.")
+    segments = store._segment_reply_claims(turn["reply"], turn["id"], turn["citations"]["verified"])
+    source = {
+        "discussion_id": document["id"], "source_turn_id": turn["id"], "proposer": proposer,
+        "request_context_hash": (context.get("initial_request_context_ref") or turn["request_context_ref"])["sha256"],
+        "final_context_sha256": turn["request_context_ref"]["sha256"],
+        "question_sha256": _sha(turn["question"]), "answer_sha256": _sha(turn["reply"]),
+        "evidence_pack_sha256": turn.get("evidence_pack_sha256"),
+        "trace_sha256": turn["tool_trace_ref"]["sha256"],
+        "role_policy_sha256": policy.policy_sha256,
+        "delivery_sha256": (turn.get("literature_delivery_ref") or {}).get("sha256"),
+        "literature": [{k: v for k, v in item.items() if k != "text"} for item in chunks],
+        "citations": trace.get("literature_citations", {}),
+    }
+    return source, {"answer": turn["reply"], "segments": segments, "shown_chunks": shown}
+
+
+def _independence(proposer, reviewer):
+    if not proposer.get("model_id") or not reviewer.get("model_id"):
+        return "unknown"
+    if proposer["model_id"] == reviewer["model_id"]:
+        return "separate_request_same_model"
+    return "separate_model"
+
+
+def _targets(document, turn, links):
+    selected = review_events.validate_reassessment(document, turn, links)
+    targets = []
+    for link in selected:
+        prior = next(r for r in document["review_requests"] if r["review_id"] == link["review_id"])
+        item = next(d for d in prior["disagreements"] if d["item_id"] == link["item_id"])
+        targets.append({key: item[key] for key in ("category", "reason", "required_action")})
+    return selected, targets
+
+
+def _outcome(raw, review_id, inputs, source):
+    result = answer_review.evaluate(raw, review_id=review_id, **inputs)
+    missing = {alias for alias in inputs["shown_chunks"]
+               if source["citations"].get(alias, {}).get("status") != "verified"}
+    if missing or not inputs["shown_chunks"]:
+        result["limitations"].append("REVIEW_SOURCE_UNAVAILABLE")
+    if not inputs["shown_chunks"] or any(missing.intersection(row["evidence_refs"])
+                                         for row in result["disagreements"]):
+        result["verdict"] = "insufficient"
+    for claim in result["claim_checks"]:
+        if missing.intersection(claim["citation_ids"]):
+            claim["support"] = "not_assessed"
+            result["verdict"] = "insufficient"
+    return result
+
+
+def _save_artifact(root, rid, role, payload):
+    return store._write_immutable_request_json(
+        root, f"requests/{rid}/{role}.json", f"{role}:{rid}", role, f"cae-{role}-v1", payload,
+    )
+
+
+def _review_one(document, review, root):
+    rid = review["review_id"]
+    if not isinstance(rid, str) or str(uuid.UUID(rid)) != rid or review["request_id"] != rid:
+        raise ValueError("검토 요청 식별자가 올바르지 않습니다.")
+    turn = _turn(document, review["source_turn_id"])
+    source, inputs = _original(document, turn, root)
+    frozen = store._read_request_json(root, review["context_ref"], rid, "review_context")
+    _, targets = _targets(document, turn, review["reassessment_of"])
+    if (frozen["source"] != source or frozen["reviewer"] != review["reviewer"]
+            or frozen["prior_issues"] != targets):
+        raise ValueError("원답변·근거 또는 검토 담당자가 바뀌었습니다.")
+    if (any(review[key] != source[key] for key in ("source_turn_id", "proposer", "request_context_hash"))
+            or review["independence"] != _independence(source["proposer"], review["reviewer"])
+            or review["reassessment_of"] != frozen["reassessment_of"]):
+        raise ValueError("원답변과 검토의 연결이 다릅니다.")
+    if review["status"] in {"pending", "interrupted"}:
+        if (review["verdict"] != "insufficient" or review["disagreements"] or review.get("result_ref")
+                or (review["status"] == "pending" and (document.get("pending_request") or {}).get("id") != rid)):
+            raise ValueError("미완료 검토의 결과 기록이 잘못되었습니다.")
+        return
+    artifact = store._read_request_json(root, review["result_ref"], rid, "review_result")
+    if artifact["review"] != {k: v for k, v in review.items() if k != "result_ref"}:
+        raise ValueError("저장된 검토 결과가 대화 기록과 일치하지 않습니다.")
+    if review["status"] == "completed":
+        expected = _outcome(artifact["raw"], rid, inputs, source)
+        if review["request_count"] != 1 or any(review[key] != value for key, value in expected.items()):
+            raise ValueError("검토 응답과 근거가 일치하지 않습니다.")
+    elif review["status"] not in {"failed", "timed_out", "cancelled"} or review["verdict"] != "insufficient":
+        raise ValueError("검토 종료 상태가 잘못되었습니다.")
+
+
+def verify_reviews(document, root):
+    """Check every review and both directions of each turn link, without a provider."""
+    links = {}
+    ids = set()
+    for review in document["review_requests"]:
+        rid = review["review_id"]
+        if rid in ids:
+            raise ValueError("겹치는 검토 식별자가 있습니다.")
+        ids.add(rid)
+        _review_one(document, review, root)
+        links.setdefault(review["source_turn_id"], []).append(rid)
+    for turn in document["turns"]:
+        if turn.get("answer_review_ids", []) != links.get(turn["id"], []):
+            raise ValueError("원답변에 연결된 검토 목록이 다릅니다.")
+        if turn.get("status") == "completed" and turn.get("responds_to_review_ids"):
+            _original(document, turn, root)
+            review_events.links_for_turn(document, turn)
+    review_events.validate_resolutions(document, root)
+
+
+def interrupt(document, rid):
+    for record in document["review_requests"]:
+        if record["review_id"] == rid and record["status"] in {"pending", "interrupted"}:
+            record.update(status="interrupted", error_code="interrupted")
+            return
+    raise store.DiscussionFormatError("중단된 검토 요청을 찾을 수 없습니다.")
+
+
+def request_answer_review(path, source_turn_id, *, expected_revision, provider_id=None, check_cancelled=None,
+                          reassessment_of=()):
+    """One separately authorized provider call. Never edits an answer or its citations."""
+    path = Path(path).resolve()
+    root = path.parent / "assets"
+    started = time.monotonic()
+    deadline = started + store.OVERALL_TIMEOUT_SECONDS
+    rid = str(uuid.uuid4())
+    try:
+        with store._lock(path, request=True):
+            with store._lock(path):
+                document, _ = store._current_raw(path, expected_revision, idle=False)
+                store._interrupt(document)
+                if document.get("review_requests"):
+                    verify_reviews(document, root)
+                turn = _turn(document, source_turn_id)
+                source, inputs = _original(document, turn, root)
+                provider = experts.get_provider(provider_id or document.get("provider_id"))
+                if provider.id == "none":
+                    raise ValueError("답변 검토에 사용할 공급자를 먼저 설정하세요.")
+                reviewer = {"provider_id": provider.id, "model_id": getattr(provider, "model", None)}
+                links, targets = _targets(document, turn, reassessment_of)
+                try:
+                    messages = answer_review.messages(question=turn["question"], reassess=targets, **inputs)
+                except answer_review.ReviewTooLarge:
+                    messages = None
+                frozen = {
+                    "schema_version": 1, "request_id": rid, "source": source, "reviewer": reviewer,
+                    "reassessment_of": links, "prior_issues": targets,
+                    "prompt_sha256": canonical_sha256(messages) if messages else None,
+                }
+                ref = _save_artifact(root, rid, "review_context", frozen)
+                record = {
+                    "schema_version": 1, "review_id": rid, "request_id": rid, "source_turn_id": source_turn_id,
+                    "request_context_hash": source["request_context_hash"], "proposer": source["proposer"],
+                    "reviewer": reviewer, "independence": _independence(source["proposer"], reviewer),
+                    "context_ref": ref, "reassessment_of": links, "created_at": utc_now(), "finished_at": None,
+                    "status": "pending", "error_code": None, "request_count": 0, "usage": {},
+                    **answer_review.insufficient(turn["reply"], inputs["segments"]),
+                }
+                document["review_requests"].append(record)
+                turn.setdefault("answer_review_ids", []).append(rid)
+                document["pending_request"] = {
+                    "kind": "answer_review", "id": rid, "source_turn_id": source_turn_id,
+                    "question": turn["question"], "created_at": record["created_at"],
+                }
+                pending = store._write(path, document)
+            prepared = time.monotonic()
+            if messages is None:
+                response = review_transport.ReviewResponse("failed", error_code="budget_exhausted")
+            elif prepared - started >= store.PREPARATION_TIMEOUT_SECONDS:
+                response = review_transport.ReviewResponse("timed_out", error_code="timed_out")
+            else:
+                response = review_transport.request_review(
+                    provider, messages, deadline=deadline, check_cancelled=check_cancelled,
+                )
+            record.update(status=response.status, error_code=response.error_code,
+                          request_count=response.request_count, usage=response.usage,
+                          launch_unconfirmed=response.launch_unconfirmed)
+            raw = None
+            if response.status == "completed":
+                if check_cancelled and check_cancelled():
+                    record.update(status="cancelled", error_code="cancelled")
+                elif time.monotonic() >= deadline:
+                    record.update(status="timed_out", error_code="timed_out")
+                else:
+                    try:
+                        record.update(_outcome(response.raw, rid, inputs, source))
+                        raw = response.raw
+                    except answer_review.InvalidReview:
+                        record.update(status="failed", error_code="invalid_provider_action")
+            with store._lock(path):
+                current = store._current(path, pending["revision"], idle=False)
+                if current != pending:
+                    raise store.DiscussionConflict("요청 중 대화가 바뀌었습니다.")
+                _review_one(current, current["review_requests"][-1], root)
+                record.update(finished_at=utc_now(), elapsed_seconds=time.monotonic() - started)
+                record["result_ref"] = _save_artifact(root, rid, "review_result", {
+                    "schema_version": 1, "request_id": rid, "review": record, "raw": raw,
+                })
+                current["review_requests"][-1] = record
+                current["pending_request"] = None
+                return store._write(path, current)
+    except Timeout as exc:
+        raise store.DiscussionBusy("이 대화에 진행 중인 요청이 있습니다.") from exc

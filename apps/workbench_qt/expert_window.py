@@ -26,6 +26,7 @@ from caelab.assist import discussions, experts, provider_steps
 from caelab.workbench import Workbench
 from .theme import (UI_FONT_STACK, MONO_FONT_STACK, build_stylesheet, current_theme_mode, get_palette,
                     register_theme_listener, status_badge_style, theme_toggle_label, toggle_theme_mode)
+from . import expert_reviews
 from .expert_chat import ChatBrowser, QuestionEdit, evidence_name, human_text, markdown_body, proposal_text, source_name, evidence_cautions, proposal_brief, user_error
 
 
@@ -420,7 +421,8 @@ class ExpertWindow(QMainWindow):
             or (turn.get('status') == 'completed'
                 and (turn.get('question_scope') == 'theory' or turn.get('schema_version') == 2))
         ]
-        return self.document.get('evidences'), self.document.get('proposals'), request_refs
+        return (self.document.get('evidences'), self.document.get('proposals'), request_refs,
+                self.document.get('review_requests'), self.document.get('review_resolution_events'))
 
     def wait_for_asset_verification(self, timeout=5.0):
         start = time.monotonic()
@@ -800,6 +802,12 @@ class ExpertWindow(QMainWindow):
             reply, malformed = markdown_body(turn.get('reply') or '', accepted_proposals=proposals, mode=mode)
             if reply:
                 fragments.append(f"<table width='100%' cellspacing='0' cellpadding='12' style='background-color:{p['chat_assistant_bg']}; border:1px solid {p['border_subtle']};'><tr><td style='color:{p['text_primary']};'>{reply}</td></tr></table>")
+            if turn.get('answer_review_ids') and not (
+                    self._asset_verifying or self._asset_verify_failed or self._asset_issues):
+                for review in self.document.get('review_requests', []):
+                    if review.get('source_turn_id') == turn.get('id'):
+                        text = expert_reviews.summary(review)
+                        fragments.append(f"<p><b>{html.escape(text)}</b> · 도구·근거 추적에서 확인</p>")
             status = labels.get(turn.get('status'), '응답 상태를 확인할 수 없습니다.')
             if status:
                 fragments.append(f"<p style='color:{p['status_warning_fg']}'>{status}</p>")
@@ -996,7 +1004,7 @@ class ExpertWindow(QMainWindow):
                 else '무결성 확인 실패' if verify_failed
                 else ''
             )
-        self.stop.setEnabled(self._operation == 'ask' and not self._cancel.is_set())
+        self.stop.setEnabled(self._operation in ('ask', 'review') and not self._cancel.is_set())
         self._sync_composer_layout()
 
     def refresh_provider(self):
@@ -1141,8 +1149,10 @@ class ExpertWindow(QMainWindow):
             turn_combo.addItem('기록된 질문이 없습니다', None)
         else:
             for idx, turn in enumerate(turns, 1):
-                q_preview = str(turn.get('question', '')).splitlines()[0][:55]
-                turn_combo.addItem(f"#{idx} [{turn.get('status', '')}] {q_preview}", turn)
+                q_preview = ' '.join(str(turn.get('question', '')).split())[:55]
+                model = turn.get('provider_model') or turn.get('provider_name') or ''
+                stamp = _run_time_text(turn.get('created_at'))
+                turn_combo.addItem(f"#{idx} [{turn.get('status', '')}] {stamp} {model} · {q_preview}", turn)
             turn_combo.setCurrentIndex(len(turns) - 1)
         selector_row.addWidget(turn_combo, 1)
         layout.addLayout(selector_row)
@@ -1157,7 +1167,22 @@ class ExpertWindow(QMainWindow):
         detail_view.setReadOnly(True)
         layout.addWidget(detail_view, 1)
 
+        review_button = QPushButton('이 답변 검토 요청')
+        review_button.setObjectName('request_answer_review')
+        review_button.setToolTip('현재 공급자에 질문과 원답변, 당시 전달된 문헌만 한 번 더 보냅니다.')
+        review_button.setVisible(False)
+        respond = QPushButton('이견에 답하기')
+        respond.setObjectName('respond_to_review')
+        decide = QPushButton('이견 처리')
+        decide.setObjectName('record_review_decision')
+        actions = QHBoxLayout()
+        for button in (review_button, respond, decide):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+
         def _render_turn(_idx=None):
+            for button in (review_button, respond, decide):
+                button.setVisible(False)
             index = turn_combo.currentIndex()
             turn = turns[index] if 0 <= index < len(turns) else None
             if not isinstance(turn, dict):
@@ -1194,6 +1219,24 @@ class ExpertWindow(QMainWindow):
                     detail_view.setPlainText(str(exc))
                     return
             lines = []
+            if turn.get('question_scope') == 'theory' and turn.get('status') == 'completed':
+                try:
+                    lines.extend(expert_reviews.details(self.document, self.assets, turn, trace))
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    summary_label.setText('검토 기록 무결성 확인 실패')
+                    detail_view.setPlainText(str(exc))
+                    return
+                idle = not self._operation and not (self.document.get('pending_request') or {}).get('live')
+                respond.setVisible(bool(list(expert_reviews.review_choices(self.document, turn))))
+                respond.setEnabled(bool(idle and self._provider_available))
+                decide.setVisible(bool(turn.get('responds_to_review_ids')))
+                decide.setEnabled(bool(idle))
+                review_button.setText('이 답변 재검토 요청' if turn.get('responds_to_review_ids') else '이 답변 검토 요청')
+                review_button.setVisible(True)
+                review_button.setEnabled(bool(self._provider_available and not self._operation
+                                              and not (self.document.get('pending_request') or {}).get('live')))
+                if not self._provider_available:
+                    review_button.setToolTip('연결 설정에서 검토 공급자를 선택하세요.')
             cites = turn.get('citations') or {}
             lines.append('[인용 검증]')
             lines.append(f"  제공된 ID: {cites.get('shown_ids', [])}")
@@ -1239,6 +1282,15 @@ class ExpertWindow(QMainWindow):
                         source.append(f'{start}–{end}{unit}' if end is not None and end != start else f'{start}{unit}')
                 if measured:
                     source.append(f"SHA-256 {chunk['text_sha256']}")
+                    citation = trace.get('literature_citations', {}).get(chunk['citation_id'], {})
+                    if citation.get('status') == 'verified':
+                        source.append('보존 원문 확인')
+                    elif citation.get('status') == 'unreviewed':
+                        source.append('원문 검토 전')
+                    else:
+                        source.append('전달 구간만 확인')
+                    if citation.get('url'):
+                        source.append(citation['url'])
                 lines.append(' · '.join(' '.join(str(value).splitlines()) for value in source if value))
                 lines.extend('│ ' + line for line in chunk['text'].splitlines())
                 lines.append('')
@@ -1266,6 +1318,55 @@ class ExpertWindow(QMainWindow):
                 lines.append('  기록된 추적 참조가 없습니다.')
             detail_view.setPlainText('\n'.join(lines))
 
+        def _request():
+            turn = turns[turn_combo.currentIndex()]
+            targets = ()
+            if turn.get('responds_to_review_ids'):
+                from caelab.assist import review_events
+
+                target = _choose('재검토할 이견', expert_reviews.decision_choices(self.document, turn))
+                if not target:
+                    return
+                targets = tuple(link for link in review_events.links_for_turn(self.document, turn)
+                                if (link.review_id, link.item_id) == target)
+            dialog.accept()
+            self.request_answer_review(turn['id'], targets)
+
+        def _choose(title, choices):
+            rows = {f"{i}. {label}": value for i, (label, value) in enumerate(choices, 1)}
+            if not rows:
+                return None
+            label, ok = QInputDialog.getItem(dialog, title, '검토 항목', list(rows), 0, False)
+            return rows[label] if ok else None
+
+        def _respond():
+            turn = turns[turn_combo.currentIndex()]
+            rid = _choose('이견에 답하기', expert_reviews.review_choices(self.document, turn))
+            if not rid:
+                return
+            text, ok = QInputDialog.getMultiLineText(
+                dialog, '이견에 답하기', '보낼 내용을 확인하세요. 새 이론 질문으로 전송합니다.',
+                expert_reviews.response_text(self.document, rid))
+            if ok and text.strip():
+                dialog.accept()
+                self.respond_to_review(rid, text.strip())
+
+        def _decide():
+            turn = turns[turn_combo.currentIndex()]
+            selected = _choose('이견 처리', expert_reviews.decision_choices(self.document, turn))
+            if not selected:
+                return
+            decision = _choose('처리 결과', [('미해결 유지', 'keep'), ('해결', 'resolve'), ('철회', 'withdraw')])
+            if not decision:
+                return
+            reason, ok = QInputDialog.getMultiLineText(dialog, '이견 처리', '판단 근거')
+            if ok and reason.strip():
+                dialog.accept()
+                self.record_review_decision(turn['id'], *selected, decision, reason.strip())
+
+        respond.clicked.connect(_respond)
+        decide.clicked.connect(_decide)
+        review_button.clicked.connect(_request)
         turn_combo.currentIndexChanged.connect(_render_turn)
         _render_turn()
 
@@ -1274,6 +1375,45 @@ class ExpertWindow(QMainWindow):
         close_box.accepted.connect(dialog.accept)
         layout.addWidget(close_box)
         dialog.exec()
+
+    def respond_to_review(self, review_id, text):
+        if self._operation or not self.path or not self._provider_available or not self.save_document():
+            return
+        path, revision = self.path, self.document['revision']
+        provider = self.document.get('provider_id')
+        event, ask = self._cancel, self.workbench.ask_expert_discussion
+        def check_cancelled():
+            if event.is_set():
+                raise RuntimeError('사용자가 응답 대기를 중단했습니다.')
+        self._pending_message = dict(question=text, role='이론·문헌 자문', evidence_id=None,
+                                     question_scope='theory', status='pending')
+        self._start('ask', lambda: ask(path, text, template_id='theory', question_scope='theory',
+                                       provider_id=provider, responds_to_review_ids=(review_id,),
+                                       check_cancelled=check_cancelled, expected_revision=revision))
+
+    def record_review_decision(self, turn_id, review_id, item_id, decision, reason):
+        if self._operation or not self.path or not self.save_document():
+            return
+        try:
+            self.document = self.workbench.record_expert_review_decision(
+                self.path, review_id, item_id, responding_turn_id=turn_id, decision=decision,
+                reason=reason, expected_revision=self.document['revision'])
+            self._start_asset_verification()
+            self._notice('검토 기록에 판단 근거를 추가했습니다.')
+            self.render()
+        except Exception as error:
+            self._error(error)
+
+    def request_answer_review(self, turn_id, targets=()):
+        if self._operation or not self.path or not self._provider_available or not self.save_document():
+            return
+        path, revision = self.path, self.document['revision']
+        provider = self.document.get('provider_id')
+        cancelled = self._cancel.is_set
+        review = self.workbench.review_expert_answer
+        self._start('review', lambda: review(path, turn_id, expected_revision=revision,
+                                             provider_id=provider, check_cancelled=cancelled,
+                                             reassessment_of=targets))
 
     def edit_context(self):
         if not self._ensure_document():
@@ -1555,7 +1695,8 @@ class ExpertWindow(QMainWindow):
         self._stage_token = stage_token
         self._cancel.clear()
         self._set_busy(True)
-        self._set_wait_text('자료 준비 중…' if operation == 'ask' else '첨부 자료를 보존하는 중')
+        self._set_wait_text({'ask': '자료 준비 중…', 'review': '답변과 문헌을 검토하는 중…'}.get(
+            operation, '첨부 자료를 보존하는 중'))
         self.render()
         if operation == 'ask':
             self.transcript.restored_anchor = None
@@ -1607,7 +1748,7 @@ class ExpertWindow(QMainWindow):
                     request_issues = [
                         issue for issue in problems
                         if any(key in issue for key in ('request_context_ref', 'request_artifact_ref',
-                                                       'tool_trace_ref', 'retrieval_trace_ref'))
+                                                       'tool_trace_ref', 'retrieval_trace_ref', '답변 검토 기록'))
                     ] if ok else []
                     self.asset_warning.setToolTip('\n'.join(request_issues))
                     if not ok:
@@ -1664,6 +1805,10 @@ class ExpertWindow(QMainWindow):
                     self.document = self.workbench.attach_expert_evidence(
                         self.path, value, expected_revision=self.document['revision'])
                     self._notice('자료를 첨부했습니다.')
+                    self._start_asset_verification()
+                elif operation == 'review':
+                    self.document = value
+                    self._notice(expert_reviews.summary(value['review_requests'][-1]) + ' · 도구·근거 추적에서 확인')
                     self._start_asset_verification()
                 else:
                     self.document = value

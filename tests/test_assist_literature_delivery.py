@@ -556,7 +556,7 @@ def test_older_prompt_only_pack_remains_verifiable_without_inventing_a_delivery(
         return dict(ref, size=len(raw), sha256=_sha(raw))
 
     def legacy_trace(trace):
-        for key in ("literature_delivery_ref", "answer_sha256", "evidence_pack_sha256"):
+        for key in ("literature_delivery_ref", "literature_citations_ref", "answer_sha256", "evidence_pack_sha256"):
             del trace[key]
         trace["request_context_ref"] = context
         previous = None
@@ -565,8 +565,15 @@ def test_older_prompt_only_pack_remains_verifiable_without_inventing_a_delivery(
             trace["events"][i] = rewrite(ref, lambda event: event.update(fields))
             previous = trace["events"][i]["sha256"]
 
+    def legacy_context(data):
+        for name in ("literature_delivery_version", "literature_citations_version", "answer_provider"):
+            del data[name]
+        # Older prompt-only turns held only the original snapshot's digest.
+        turn["evidence_pack_hash"] = turn["evidence_pack_sha256"] = data["evidence_pack_hash"]
+
     turn.pop("literature_delivery_ref")
-    context = rewrite(turn["request_context_ref"], lambda data: data.pop("literature_delivery_version"))
+    turn.pop("literature_citations_ref")
+    context = rewrite(turn["request_context_ref"], legacy_context)
     old_trace = rewrite(turn["tool_trace_ref"], legacy_trace)
     turn.update(request_context_ref=context, request_artifact_ref=context, request_artifact_sha256=context["sha256"],
                 tool_trace_ref=old_trace, retrieval_trace_ref=old_trace)
