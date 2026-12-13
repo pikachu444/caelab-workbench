@@ -79,6 +79,7 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     from apps.workbench_qt.expert_window import ExpertWindow
     from caelab.assist import discussions, experts
     from test_native_discussions import Provider
+    from trace_wait import dispose_closed_window
 
     monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
     monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
@@ -96,6 +97,8 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     views = []
 
     def inspect(dialog):
+        from trace_wait import wait_for_trace
+        wait_for_trace(dialog)
         views.append(dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText())
         return QDialog.Accepted
 
@@ -105,6 +108,7 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     monkeypatch.setattr(QDialog, "exec", inspect)
     win = reopen()
     assert win.close() and path.read_bytes() == original
+    dispose_closed_window(win)
     win = reopen()
     try:
         win.wait_for_asset_verification()
@@ -117,11 +121,13 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
         assert all(label in body for label in ("DAT 최종 프레임", "단계 2", "LEFT", "Z=508.9764",
                                                "RIGHT", "Z=491.0236", "SUPPORT", "Z=1000.0", case.saved["sha256"]))
     finally:
-        win.close()
+        assert win.close()
+        dispose_closed_window(win)
     assert app and path.read_bytes() == original and len(provider.prompts) == 1
     win = reopen()
     win.question.setPlainText("다시 검산해 주세요")
     assert win.close()
+    dispose_closed_window(win)
     assert discussions.load_discussion(path)["draft_question"] == "다시 검산해 주세요"
 
 
