@@ -24,6 +24,7 @@ from caelab.project import FileReference, file_revision
 from caelab.native.run_store import RunStore
 from caelab.workbench import Workbench
 from caelab.mdo.responses import ResponseSpec, extract_all_responses
+from timeout_helpers import scaled_timeout
 
 
 @pytest.fixture
@@ -85,7 +86,7 @@ def test_applied_design_rejects_edits_after_submission_before_launch(tmp_path, d
                 (tmp_path / changed).write_bytes(b"external edit")
         manager.submit_batch(store, [item], batch_id="batch", on_progress=edit_while_queued,
                              on_batch_finished=lambda batch: done.set())
-        assert done.wait(10)
+        assert done.wait(scaled_timeout(10)), manager.batch_snapshot("batch")
         run, = store.runs("analysis")
         assert run.state == "failed" and run.pid is None and "execution" not in run.snapshot
         assert run.snapshot["applied_design"] == pinned.receipt()

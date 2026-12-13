@@ -13,6 +13,7 @@ import io
 import json
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from caelab.solvers.installer.engine import (
     STATUS_INSTALLED,
     STATUS_SKIPPED_MANUAL,
     STATUS_NOT_IMPLEMENTED,
+    InstallError,
     Installer,
     load_manifest,
 )
@@ -136,6 +138,29 @@ def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
     assert registry["env"]["CAELAB_TINY"] == str(tool)
     second = Installer(tmp_path / "root", manifest=_tiny_manifest(tarball, tarball.stat().st_size)).install()
     assert second[0].status == STATUS_ALREADY
+
+
+def test_windows_unpack_uses_unicode_paths_and_filters_entries(tmp_path, monkeypatch):
+    from caelab.solvers.installer import engine
+
+    monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(engine.shutil, "which", lambda name: pytest.fail("system tar on Windows"))
+    archive = tmp_path / "해석 프로그램.tar"
+    destination = tmp_path / "설치 경로"
+    installer = Installer(tmp_path)
+    with tarfile.open(archive, "w") as tf:
+        tf.addfile(tarfile.TarInfo("도구/예제.inp"))
+    installer._unpack(archive, destination)
+    assert (destination / "도구/예제.inp").is_file()
+
+    with tarfile.open(archive, "w") as tf:
+        tf.addfile(tarfile.TarInfo("../outside"))
+    with pytest.raises(tarfile.FilterError):
+        installer._unpack(archive, destination)
+    assert not (tmp_path / "outside").exists()
+    monkeypatch.delattr(tarfile, "data_filter")
+    with pytest.raises(InstallError, match="data_filter"):
+        installer._unpack(archive, destination)
 
 
 def test_windows_request_is_not_install_success(tmp_path, monkeypatch, capsys):

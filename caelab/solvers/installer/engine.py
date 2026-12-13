@@ -200,6 +200,14 @@ class Installer:
             with zipfile.ZipFile(archive) as zf:
                 zf.extractall(target_dir)
         elif tarfile.is_tarfile(archive):
+            # Windows tar.exe can lose non-ASCII paths in its argument
+            # conversion, even with UTF-8 enabled in the calling process.
+            if sys.platform == "win32":
+                if not hasattr(tarfile, "data_filter"):
+                    raise InstallError("Windows tar extraction requires Python with tarfile.data_filter")
+                with tarfile.open(archive) as tf:
+                    tf.extractall(target_dir, filter="data")
+                return
             # Prefer the system tar: vendor tarballs (Salome) carry
             # symlinks that Python's safe tar filters reject, while the
             # manual install used GNU tar as well. Archive size (and
