@@ -629,6 +629,15 @@ class PinnedVTU(_PinnedRun):
                 and ("components" not in units or isinstance(units["components"], (list, tuple))
                      and tuple(units["components"]) == (units["symbol"],) * 3))
 
+    @property
+    def consistent_displacement_unit(self):
+        """Check the original declaration before _unit normalizes the dimension."""
+        raw = self.job["units"].get("length")
+        symbol = _unit(self.job, "length")["symbol"]
+        return (self.supports_norm and bool(re.fullmatch(r"[^\W\d_][\w./*^-]{0,31}", symbol))
+                and (not isinstance(raw, Mapping) or (raw.get("dimension", "length") == "length"
+                                                      and raw.get("unit", symbol) == symbol)))
+
     def verify(self, check):
         for ref in (self.frd, self.vtu):
             verify_artifact(self.source, ref, check=check)
@@ -857,6 +866,16 @@ def matching_vtu_frame(pinned, receipt, dataset, *, check=no_checkpoint):
 def read_pinned_field(store, pinned, field, *, component, operator, selection, projections,
                       operation_id=None, check=no_checkpoint) -> NumericResultV1:
     """Read only verified native nodal values, retaining IDs and missing rows."""
+    numeric, _, _ = read_pinned_projection(
+        store, pinned, field, component=component, operator=operator, selection=selection,
+        projections=projections, operation_id=operation_id, check=check,
+    )
+    return numeric
+
+
+def read_pinned_projection(store, pinned, field, *, component, operator, selection, projections,
+                           operation_id=None, check=no_checkpoint) -> tuple[NumericResultV1, ResultRefV1, str]:
+    """Keep the base reference and registered projection of this exact field read."""
     check()
     profile = pinned.fields.get(field)
     if not profile or operator not in _OPERATORS:
@@ -924,7 +943,8 @@ def read_pinned_field(store, pinned, field, *, component, operator, selection, p
              "vtu_sha256": pinned.vtu.sha256, "job_sha256": pinned.job_ref.sha256,
              **pinned.coordinates}
     counts = {"total": len(ids), "valid": len(valid), "expected": len(ids), "missing": len(ids) - len(valid)}
-    return NumericResultV1(ref, values, None, (), counts, status, reason_codes=tuple(reasons), operator_provenance=audit)
+    numeric = NumericResultV1(ref, values, None, (), counts, status, reason_codes=tuple(reasons), operator_provenance=audit)
+    return numeric, base, profile["projection"]
 
 
 _DAT_SIZE_LIMIT = 32 * 1024 * 1024

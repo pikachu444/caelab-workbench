@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any
 
-from ..artifact_refs import NumericResultV1, canonical_json_bytes, canonical_sha256
+from ..artifact_refs import NumericResultV1, ResultRefV1, canonical_json_bytes, canonical_sha256
 from ..native import operations, result_adapters
 from ..native.operations import ResultError
 from ..native.run_store import RunStore
@@ -493,6 +493,27 @@ class QueryToolDispatcher:
         self.collected_search_batches: list[tuple[QueryPlan, list[CorpusChunkSpec]]] = []
         self.collected_material_labels: list[str] = []
         self.collected_tool_chunks: list[dict[str, Any]] = []
+        self._numeric_projection = None
+
+    def take_numeric_projection(self, result: ToolResultV1) -> tuple[NumericResultV1, ResultRefV1, str] | None:
+        """Consume a host-only candidate for this result before the next dispatch.
+
+        A later answer request must independently establish what was delivered.
+        Tool IDs come from the model and cannot identify the host's result object.
+        """
+        pending = self._numeric_projection
+        if pending is None:
+            return None
+        owner, wire, projection = pending
+        if owner is not result:
+            return None
+        self._numeric_projection = None
+        try:
+            if result.to_bounded_json() == (wire, False):
+                return projection
+        except (TypeError, ValueError):
+            pass
+        return None
 
     def available_tool_declarations(self) -> list[dict[str, Any]]:
         """Return OpenAI tool schema entries allowed before calling provider."""
@@ -588,6 +609,7 @@ class QueryToolDispatcher:
         check_cancelled: Callable[[], Any] | None = None,
     ) -> ToolResultV1:
         """Validate permissions, args, and budgets before reading any source."""
+        self._numeric_projection = None
         started = time.monotonic()
         canonical = call.canonical_name
         if canonical is None:
@@ -1120,10 +1142,11 @@ class QueryToolDispatcher:
             if len(matches) != 1 or not matches[0]["query_field_supported"]:
                 return self._error(call.call_id, "MISSING_DATASET", "선택 프레임과 일치하는 단일 데이터셋이 필요합니다.", started)
             op_id = matches[0]["operation_id"]
-        numeric: NumericResultV1 = result_adapters.read_pinned_field(
+        projection = result_adapters.read_pinned_projection(
             store, pinned, field_id.strip(), component=component, operator=operator, selection=dict(selection),
             projections=self.role_policy.allowed_result_projections, operation_id=op_id, check=check,
         )
+        numeric, base, projection_id = projection
         audit = numeric.operator_provenance
         values = list((numeric.values or ())[:cap])
         truncated = len(numeric.values or ()) > cap
@@ -1134,6 +1157,7 @@ class QueryToolDispatcher:
 
         trace = {
             "dataset_id": numeric.ref.dataset_id,
+            "projection_id": projection_id,
             "operation_id": op_id,
             "frame_id": numeric.ref.frame_id,
             "field_id": numeric.ref.field_id,
@@ -1160,7 +1184,7 @@ class QueryToolDispatcher:
             "validity": [value is not None for value in values],
             "sample_coordinates": [],
         }
-        return ToolResultV1(
+        result = ToolResultV1(
             call_id=call.call_id,
             status="partial" if truncated else "ok",
             data=data,
@@ -1174,6 +1198,18 @@ class QueryToolDispatcher:
             },
             elapsed_ms=(time.monotonic() - started) * 1000.0,
         )
+        # A single returned value can also be an aggregate, a masked sample
+        # or the first row of a longer selection. Keep only explicit node reads.
+        ids = selection.get("ids", [])
+        if (op_id is None and projection_id == "selected-node-vector-v1" and base.field_id == "DISP"
+                and operator in ("values", "identity") and len(ids) == 1 and data["entity_ids"] == ids
+                and not truncated and data["validity"] == [True] and numeric.status == "available"
+                and not numeric.reason_codes and pinned.consistent_displacement_unit
+                and base == numeric.ref and audit["base_ref_sha256"] == audit["requested_ref_sha256"]):
+            wire, shrunk = result.to_bounded_json()
+            if not shrunk:
+                self._numeric_projection = (result, wire, projection)
+        return result
 
     def _resolve_corpus_dir(self) -> Path | None:
         if self.corpus_root is not None:
