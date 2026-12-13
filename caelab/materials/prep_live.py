@@ -289,7 +289,9 @@ class PrepLiveClient:
             remote_code = str(err.get("code") or "INTEGRATION_FAILED")
             remote_msg = str(err.get("message") or remote_code)
             remote_details = dict(err.get("details")) if isinstance(err.get("details"), Mapping) else {}
-            remote_details.setdefault("remote_code", remote_code)
+            # The response envelope decides whether the command was refused;
+            # untyped diagnostic details must not override that decision.
+            remote_details["remote_code"] = remote_code
             remote_details.setdefault("reason", remote_msg)
             mapped_code = (
                 "UNSUPPORTED_ATOMIC_APPLY"

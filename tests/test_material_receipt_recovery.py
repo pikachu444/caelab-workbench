@@ -34,6 +34,7 @@ class _Prep:
         self.describes = 0
         self.drop = True
         self.deliver = True
+        self.refusal = None
         self.noop = False
 
     def connect(self, address, timeout):
@@ -65,7 +66,9 @@ class _Prep:
             if not self.deliver:
                 raise TimeoutError()
             if key not in self.cache:
-                if params["handle"] != self.handle:
+                if self.refusal is not None:
+                    self.cache[key] = {"error": self.refusal}
+                elif params["handle"] != self.handle:
                     self.cache[key] = {"error": {"code": "revision_conflict"}}
                 else:
                     if not self.noop:
@@ -272,6 +275,26 @@ def test_wrong_response_id_cannot_acknowledge_a_commit(live, monkeypatch):
         _unknown(svc, plan)
     assert svc.recover_apply_receipt(plan, expected_revision=svc.snapshot().document_revision).command_id == "epoch:1"
     assert prep.commands == 1 and prep.commits[0] == prep.commits[1]
+
+
+def test_prep_draft_refusal_is_definite_only_on_the_initial_request(live):
+    prep, svc, prepare = live
+    prep.drop = False
+    plan = prepare()
+    prep.refusal = {"code": "draft_pending"}
+    with pytest.raises(MaterialStudyError) as exc:
+        svc.commit_apply(plan, expected_revision=svc.snapshot().document_revision)
+    assert exc.value.details["remote_code"] == "draft_pending"
+    assert svc.pending_apply_status(plan.evaluation_id) is None and prep.commands == 0
+
+    # Neither free-form error details nor a later cache miss prove a refusal.
+    prep.refusal = {"code": "internal_error", "details": {"remote_code": "draft_pending"}}
+    fresh = prepare()
+    row = _unknown(svc, fresh)
+    prep.handle["revision"] += 1
+    prep.cache.clear()
+    prep.refusal = {"code": "draft_pending"}
+    assert _unknown(svc, fresh) == row and prep.commands == 0
 
 
 def test_opaque_revision_is_valid_for_prepare_but_cannot_prove_replay_safe(live):
