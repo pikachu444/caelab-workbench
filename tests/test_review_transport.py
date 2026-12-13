@@ -354,3 +354,70 @@ def test_subscription_cancel_during_wait_signals_only_the_owned_child(configured
     result = _call(provider, check_cancelled=child.entered.is_set)
     assert result == transport.ReviewResponse("cancelled", request_count=1, error_code="cancelled")
     assert provider.transport.cancelled.is_set() and cleaned.wait(2) and stopped == [child]
+
+
+@pytest.mark.parametrize("separator", ["\t", "\n", "\r\n"])
+@pytest.mark.parametrize("as_key", [False, True])
+def test_reject_decoded_authentication_in_nested_keys_and_values(local, monkeypatch, separator, as_key):
+    token = "Bearer" + separator + "inert-demo"
+    detail = {token: "ignored"} if as_key else {"reason": token}
+    raw = json.dumps({"items": [detail]})
+    calls = _intercept(monkeypatch, _chat(raw))
+    messages = _messages()
+    messages[1]["content"] = raw
+    assert _call(local, messages) == transport.ReviewResponse("failed", error_code="invalid_provider_action")
+    assert not calls
+    result = _call(local)
+    assert result.status == "failed" and not result.raw and result.error_code == "invalid_provider_action"
+    assert result.request_count == len(calls) == 1
+
+
+@pytest.mark.parametrize("status", ["cancelled", "timed_out"])
+def test_wait_during_process_creation_returns_unconfirmed_then_cleans_late_child(configured, monkeypatch, status):
+    profile, binary = configured
+    provider = experts.OpenScienceProvider()
+    entered, release, finished = (threading.Event() for _ in range(3))
+    popen = subprocess.Popen
+    original = provider.transport.discuss
+    children = []
+
+    def delayed_start(command, **kwargs):
+        assert command[0] == str(binary)
+        entered.set()
+        release.wait(4)
+        child = popen([sys.executable, "-I", "-c", "import time; time.sleep(15)"], **kwargs)
+        children.append(child)
+        return child
+
+    def stop_owned(command, **kwargs):
+        # Exercise the actual cleanup path with a portable stand-in for taskkill.
+        child, = children
+        assert command == ["taskkill", "/PID", str(child.pid), "/T", "/F"]
+        child.kill()
+
+    def discuss(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(openscience.subprocess, "Popen", delayed_start)
+    monkeypatch.setattr(openscience.subprocess, "run", stop_owned)
+    monkeypatch.setattr(provider.transport, "discuss", discuss)
+    try:
+        result = _call(provider, seconds=.3 if status == "timed_out" else 2,
+                       check_cancelled=entered.is_set if status == "cancelled" else None)
+        assert entered.is_set() and not children and not finished.is_set()
+        assert provider.transport.cancelled.is_set()
+        assert result == transport.ReviewResponse(status, error_code=status, launch_unconfirmed=True)
+    finally:
+        release.set()
+        finished.wait(4)
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+                pytest.fail("A child created after cancellation was not stopped")
+    assert finished.is_set() and len(children) == 1 and children[0].poll() is not None
+    assert not list((profile / "temp").iterdir())
+    assert result.launch_unconfirmed and result.request_count == 0 and not result.raw
