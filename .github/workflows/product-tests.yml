@@ -21,7 +21,8 @@ jobs:
   product:
     name: Product / Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Include package installation and teardown after the full regression.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
