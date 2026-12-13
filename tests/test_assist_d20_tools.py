@@ -978,6 +978,137 @@ def _ask_theory(path, question="penalty contact", **kwargs):
     )["turns"][-1]
 
 
+@pytest.mark.parametrize("filters", [
+    None,
+    {"solver": "caelab-scipy"},
+    {"edition": "CAELab SciPy 2D PDE API"},
+    {"solver": "scipy", "edition": "04ab9be8126c"},
+])
+def test_d20_initial_citation_survives_a_supplemental_search(tmp_path, monkeypatch, filters):
+    sample = Path(__file__).resolve().parents[1] / "docs/tutorials/assets/poisson"
+    built = tmp_path / "corpus"
+    corpus.build_corpus(sample / "manifest.json", output_root=built)
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    path = tmp_path / "discussion.json"
+    discussions.create_discussion(path)
+    cid = "poisson:caelab-scipy-2d-pde-api-0000"
+    answer = f"-div(k grad(u)) = f [근거: {cid}]"
+    steps = []
+    if filters is not None:
+        call = query_tools.ToolCallV1("search", "knowledge_search", {"query": "Poisson", **filters})
+        steps.append(provider_steps.ProviderStep(assistant_message={"role": "assistant"}, tool_calls=(call,)))
+    steps.append(provider_steps.ProviderStep(assistant_message={}, final_text=answer))
+    provider = _ScriptedToolProvider(steps)
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path, "What is the Poisson equation?")
+    assert turn["status"] == "completed" and turn["reply"] == answer
+    prompt = provider.seen_messages[0][1]["content"]
+    source, = [json.loads(line) for line in prompt.splitlines() if line.startswith('{"citation":')]
+    assert source["citation"] == cid and source["citation_tag"] == f"[근거: {cid}]"
+    assert source["solver_scope"] == ["scipy"] and source["edition"] == "04ab9be8126c"
+    assert "-div(k grad(u)) = f" in source["text"]
+    search, = provider.seen_tools[0]
+    params = search["function"]["parameters"]
+    assert params["required"] == ["query"]
+    assert "solver_scope" in params["properties"]["solver"]["description"]
+    assert "title" in params["properties"]["edition"]["description"]
+    if filters is not None:
+        data = json.loads(provider.seen_messages[1][-1]["content"])["data"]
+        assert data["solver"] == filters.get("solver") and data["edition"] == filters.get("edition")
+        if filters.get("solver") == "scipy":
+            hit, = data["hits"]
+            for key in ("citation", "citation_tag", "solver_scope", "edition", "text"):
+                assert hit[key] == source[key]
+        else:
+            assert data["hits"] == [] and data["hit_count"] == 0
+            assert "initial" in data["citation_instruction"]
+            assert "filters" in data["citation_instruction"]
+    assert turn["budget_used"]["tool_calls"] == int(filters is not None)
+    assert turn["budget_used"]["rounds"] == len(provider.seen_messages) == 1 + int(filters is not None)
+    assert turn["citations"] == {"shown_ids": [cid], "verified": [cid], "unverified": []}
+    assert not turn["capability_limits"]["semantic_relevance_assessed"]
+    assert turn["claims"][0]["support"] == "not_assessed"
+    material, = turn["provided_materials"]
+    assert material["text_sha256"] == hashlib.sha256(source["text"].encode()).hexdigest()
+    assert discussions.load_discussion(path)["turns"][-1] == turn
+    assert not discussions.discussion_issues(path)
+
+
+def test_d20_legacy_entries_cannot_satisfy_an_unknown_edition(monkeypatch):
+    from caelab.assist import knowledge, rag
+
+    monkeypatch.setattr(rag, "get_embedder", rag.HashingEmbedder)
+    monkeypatch.setattr(rag, "get_reranker", rag.LexicalReranker)
+    index = rag.HybridIndex.build([
+        rag.Chunk("one", "notes", ("Contact",), "penalty contact", solver="calculix"),
+        rag.Chunk("two", "notes", ("Contact",), "penalty contact"),
+    ], rag.HashingEmbedder())
+    dispatcher = query_tools.QueryToolDispatcher(
+        question_scope="theory", request_context_hash="a" * 64,
+        role_policy=build_role_read_policy("theory", ("knowledge",), policy_id=ROLE_POLICY_V2_ID),
+        pinned_index=knowledge.PinnedKnowledgeIndex(index),
+    )
+    for filters in ({"edition": "2.22"}, {"solver": "radioss"}):
+        result = dispatcher.dispatch(query_tools.ToolCallV1(
+            "miss", "knowledge.search", {"query": "contact", **filters}))
+        assert result.status == "ok" and result.data["hits"] == []
+        assert not result.evidence_refs and not dispatcher.collected_knowledge_entries
+    found = dispatcher.dispatch(query_tools.ToolCallV1(
+        "match", "knowledge.search", {"query": "contact", "solver": "calculix"}))
+    hit, = found.data["hits"]
+    assert hit["solver_scope"] == ["calculix"] and hit["edition"] is None
+
+
+@pytest.mark.parametrize("facet,other_solver,question,values", [
+    ("solver", "radioss", "How does contact chatter differ between CalculiX and Radioss?",
+     ("calculix", "radioss")),
+    ("edition", "calculix", "How does contact chatter differ between CalculiX 2.22 and CalculiX 2.23?",
+     ("2.22", "2.23")),
+])
+def test_d20_comparison_preserves_both_sources_but_honours_each_tool_filter(
+        tmp_path, monkeypatch, facet, other_solver, question, values):
+    built, manifest = _make_sample_corpus(tmp_path, approved=True)
+    data = json.loads(manifest.read_bytes())
+    alternate = b"# Contact chatter\nContact chatter is absent in this test even with high penalty stiffness.\n"
+    (manifest.parent / "alternate.md").write_bytes(alternate)
+    data["sources"].append({
+        **data["sources"][0], "source_id": "other-contact", "title": "Alternate test",
+        "edition": "2.23", "solver_scope": [other_solver], "local_relative_path": "alternate.md",
+        "sha256": hashlib.sha256(alternate).hexdigest(), "byte_length": len(alternate),
+    })
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    corpus.build_corpus(manifest, output_root=built)
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    path = tmp_path / "discussion.json"
+    discussions.create_discussion(path)
+    calls = tuple(query_tools.ToolCallV1(f"c{i}", "knowledge_search",
+                                        {"query": question, facet: value, "limit": 1})
+                  for i, value in enumerate(values))
+    reply = "These reports differ [근거: unknown:invented]"
+    provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(assistant_message={"role": "assistant"}, tool_calls=calls),
+        provider_steps.ProviderStep(assistant_message={}, final_text=reply),
+    ])
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path, question)
+    assert turn["status"] == "completed" and turn["reply"] == reply
+    assert turn["budget_used"]["tool_calls"] == 2 and turn["budget_used"]["rounds"] == 2
+    records = [json.loads(line) for line in provider.seen_messages[0][1]["content"].splitlines()
+               if line.startswith('{"citation":')]
+    assert {entry["edition"] for entry in records} == {"2.22", "2.23"}
+    results = [json.loads(m["content"]) for m in provider.seen_messages[1] if m["role"] == "tool"]
+    assert len(results) == 2
+    for call, result, source in zip(calls, results, ("calculix-contact", "other-contact"), strict=True):
+        assert result["call_id"] == call.call_id and result["data"]["query"] == question
+        hit, = result["data"]["hits"]
+        assert hit["source_id"] == source
+        assert hit["citation_tag"] in {entry["citation_tag"] for entry in records}
+        assert [hit["citation"]] == [ref["citation"] for ref in result["evidence_refs"]]
+    assert not turn["citations"]["verified"] and turn["citations"]["unverified"] == ["unknown:invented"]
+    assert not turn["capability_limits"]["semantic_relevance_assessed"]
+    assert not discussions.discussion_issues(path)
+
+
 @pytest.mark.parametrize("approved", [True, False])
 def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeypatch, approved):
     path, ref = _assessment_setup(tmp_path, monkeypatch, approved=approved)

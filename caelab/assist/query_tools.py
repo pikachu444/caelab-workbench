@@ -72,8 +72,9 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
         "function": {
             "name": "knowledge_search",
             "description": (
-                "Search the verified offline CAE manual and theory corpus. "
-                "Returns grounded chunks with exact citation IDs and source hashes."
+                "Search offline CAE literature when the initial passages need supplementing. "
+                "Use query alone unless the question specifies a solver or edition. "
+                "Keep all user constraints. Never guess filter values."
             ),
             "parameters": {
                 "type": "object",
@@ -84,11 +85,11 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
                     },
                     "solver": {
                         "type": "string",
-                        "description": "Optional solver filter (calculix, code_aster, opencourant, fenicsx).",
+                        "description": "Optional exact solver ID from solver_scope, never a source ID or title.",
                     },
                     "edition": {
                         "type": "string",
-                        "description": "Optional manual edition filter.",
+                        "description": "Optional exact edition value, never a manual title or section.",
                     },
                     "limit": {
                         "type": "integer",
@@ -710,6 +711,7 @@ class QueryToolDispatcher:
                 limit=limit,
                 solver=solver,
                 edition=edition,
+                strict_filters=True,
                 check_cancelled=check_cancelled,
                 deadline=deadline,
             )
@@ -734,16 +736,14 @@ class QueryToolDispatcher:
                     source_kind=spec.source_kind or "solver_manual",
                     review_status=spec.review_status or "unreviewed",
                 )
-                cite_id = f"{entry.source_id}:{entry.id}"
+                cite_id = knowledge.citation_id(entry)
                 self.collected_knowledge_entries[cite_id] = entry
                 text_excerpt, text_cut = _truncate_text(spec.text, 2500)
                 truncated = truncated or text_cut
                 hits_payload.append({
-                    "citation": cite_id,
-                    "citation_tag": f"[근거: {cite_id}]",
+                    **knowledge.citation_fields(entry),
                     "source_id": spec.source_id,
                     "chunk_id": spec.chunk_id,
-                    "edition": spec.edition,
                     "section_path": list(spec.section_path),
                     "line_start": spec.line_start,
                     "line_end": spec.line_end,
@@ -783,6 +783,8 @@ class QueryToolDispatcher:
             res = knowledge.search_knowledge_result(
                 query.strip(),
                 solver=solver or "",
+                edition=edition,
+                strict_filters=bool(solver or edition),
                 limit=limit,
                 pinned_index=self.pinned_index,
                 cancel_event=_CancelEventProxy() if check_cancelled is not None else None,
@@ -801,7 +803,7 @@ class QueryToolDispatcher:
                     started,
                 )
             for entry in res.entries:
-                cite_id = f"{entry.source_id}:{entry.id}"
+                cite_id = knowledge.citation_id(entry)
                 chunk = entry.corpus_chunk
                 self.collected_knowledge_entries[cite_id] = entry
                 doc_sha = chunk.document_sha256 if chunk is not None else None
@@ -811,8 +813,7 @@ class QueryToolDispatcher:
                 text_excerpt, text_cut = _truncate_text(entry.text, 2500)
                 truncated = truncated or text_cut
                 hits_payload.append({
-                    "citation": cite_id,
-                    "citation_tag": f"[근거: {cite_id}]",
+                    **knowledge.citation_fields(entry),
                     "source_id": entry.source_id,
                     "chunk_id": entry.id,
                     "title": entry.topic,
@@ -847,10 +848,16 @@ class QueryToolDispatcher:
             data={
                 "query": query.strip(),
                 "solver": solver,
+                "edition": edition,
                 "hit_count": len(hits_payload),
                 "hits": hits_payload,
                 "citation_instruction": (
-                    "Only cite chunks listed in hits using [근거: <source_id>:<chunk_id>]."
+                    "For each supported claim, copy the matching citation_tag from these hits "
+                    "or other passages shown for this question. Respect the original solver and edition."
+                    if hits_payload else
+                    "No hits for this search only. Check the query and filters without dropping user constraints. "
+                    "Any initial passages and earlier hits for this question remain available. "
+                    "Copy their citation_tag only if they support the claim. Otherwise report missing evidence."
                 ),
             },
             error=None,

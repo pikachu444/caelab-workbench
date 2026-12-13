@@ -23,8 +23,9 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .knowledge import (
-    PinnedKnowledgeIndex,KnowledgeSearchResult, citation_id, infer_solver,
-                        search_knowledge_result, verify_citations)
+    KnowledgeSearchResult, PinnedKnowledgeIndex, citation_fields, citation_id, infer_solver,
+    search_knowledge_result, verify_citations,
+)
 
 
 # ---------------------------------------------------------------- templates
@@ -710,10 +711,10 @@ class Discussion:
                     "legacy_unknown": "출처 유형 미확인", "reviewed_note": "검토 노트", "paper": "논문", "user_document": "사용자 문서",
                 }
                 for entry in entries:
-                    cid = citation_id(entry)
-                    self.knowledge_ids.append(cid)
+                    fields = citation_fields(entry)
+                    self.knowledge_ids.append(fields["citation"])
                     parts.append(json.dumps({
-                        "citation": cid, "source_kind": entry.source_kind,
+                        **fields, "source_kind": entry.source_kind,
                         "source_type": source_labels.get(entry.source_kind, entry.source_kind),
                         "review_status": entry.review_status, "topic": entry.topic, "text": entry.text,
                     }, ensure_ascii=False))
@@ -760,9 +761,10 @@ class Discussion:
             "",
             *(
                 [
-                    "매뉴얼 내용을 인용할 때는 위에 실제로 나온 "
-                    "[근거: <자료>:<조각 id>] 형식으로만 인용하세요. "
-                    "읽지 않은 자료는 인용하지 마세요."
+                    "이번 질문에 제공된 문헌으로 답할 수 있으면 그 원문을 우선 사용하세요. "
+                    "수식과 조건을 보존하고 근거가 되는 문장 끝에 해당 자료의 citation_tag 값을 그대로 복사하세요. "
+                    "서로 다른 판본이나 솔버의 설명을 구분하고, 자료가 부족하거나 상충하면 그 한계를 밝히세요. "
+                    "이전 대화의 인용이나 현재 주장을 뒷받침하지 않는 자료는 인용하지 마세요."
                 ]
                 if knowledge_shown
                 else []

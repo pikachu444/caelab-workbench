@@ -36,8 +36,8 @@ from .contracts import (
     RetrievalDecisionV1,
 )
 from .query_language import (
-    build_retrieval_decision, classify_non_cae_intent, extract_query_scope, match_query_scope, normalize_solver,
-    prepare_query,
+    build_retrieval_decision, classify_non_cae_intent, editions_match, extract_query_scope,
+    match_query_scope, normalize_solver, prepare_query,
 )
 
 __all__ = [
@@ -1103,6 +1103,7 @@ def search_hybrid_with_plan(
     candidate_count: int = rag.RERANK_CANDIDATES,
     solver: str | None = None,
     edition: str | None = None,
+    strict_filters: bool = False,
     cancel_event=None,
     deadline: float | None = None,
 ) -> list[rag.Chunk]:
@@ -1124,9 +1125,13 @@ def search_hybrid_with_plan(
             raise ValueError("Hashing fallback index requires float32 512-dim vectors")
 
     requirements = _search_scope(plan, solver, edition)
+    # Comparison terms in the text may match either side. Explicit tool filters
+    # narrow that pool before ranking, including when the text names both sides.
+    exact_solver = normalize_solver(solver) if strict_filters else None
+    exact_edition = edition if strict_filters else None
     pool = [
         i for i, chunk in enumerate(index.chunks)
-        if _matches_scope(chunk, requirements)
+        if _matches_scope(chunk, requirements, exact_solver, exact_edition)
     ]
     if not pool:
         return []
@@ -1177,6 +1182,7 @@ def search_corpus(
     limit: int = 5,
     solver: str | None = None,
     edition: str | None = None,
+    strict_filters: bool = False,
     query_language: str = "auto",
     explicit_facets: Mapping[str, Any] | None = None,
     source_review_refs: Sequence[ArtifactRefV1 | Mapping[str, Any]] = (),
@@ -1205,7 +1211,7 @@ def search_corpus(
     target_edition = facets.get("edition")
     hits = search_hybrid_with_plan(
         index, plan, embedder=rag.HashingEmbedder(), reranker=rag.LexicalReranker(),
-        limit=limit, solver=target_solver, edition=target_edition,
+        limit=limit, solver=target_solver, edition=target_edition, strict_filters=strict_filters,
         cancel_event=cancel_proxy, deadline=deadline,
     )
     matched_specs = [chunk.corpus_chunk for chunk in hits]
@@ -1221,12 +1227,16 @@ def _search_scope(plan, solver, edition):
     return extract_query_scope(plan, {"solver": solver, "edition": edition})
 
 
-def _matches_scope(chunk: rag.Chunk, query_scope) -> bool:
+def _matches_scope(chunk: rag.Chunk, query_scope, exact_solver=None, exact_edition=None) -> bool:
     requirements, edition_owners = query_scope
     scope = {normalize_solver(value) for value in (chunk.solver_scope or ((chunk.solver,) if chunk.solver else ()))}
+    edition = chunk.corpus_chunk.edition if chunk.corpus_chunk is not None else None
+    if exact_solver and exact_solver not in scope:
+        return False
+    if exact_edition and not editions_match(exact_edition, edition):
+        return False
     if not scope and chunk.corpus_chunk is None:
         scope = {normalize_solver(req.expected) for req in requirements if req.facet == "solver"}
-    edition = chunk.corpus_chunk.edition if chunk.corpus_chunk is not None else None
     solver_ok, edition_ok, _, _ = match_query_scope(requirements, edition_owners, scope, edition)
     return solver_ok and edition_ok
 
