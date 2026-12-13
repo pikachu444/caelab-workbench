@@ -724,12 +724,15 @@ def test_reopen_restores_document_specific_reading_anchor_and_tail(window, app, 
     ui.reload_document()
 
 
-def test_first_show_and_switch_restore_before_close_or_reader_input(window, app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("at_end", [False, True], ids=["page-down", "end"])
+def test_first_show_and_switch_restore_before_close_or_reader_input(window, app, tmp_path, monkeypatch, at_end):
     from apps.workbench_qt import expert_window
 
     ui, provider = window
     attach(ui, tmp_path, '** input')
-    provider.discuss = lambda prompt: '설계 검토를 위해 길게 이어지는 문장의 중간입니다. ' * 160
+    # Keep a full page below the saved position even when the fallback font
+    # renders Hangul as narrow missing-glyph boxes on a headless host.
+    provider.discuss = lambda prompt: '설계 검토를 위해 길게 이어지는 문장의 중간입니다. ' * 360
     ui.resize(850, 700); ui.show(); app.processEvents()
     ui.question.setPlainText('줄바꿈되는 문단'); ui.ask(); finish(ui, app)
     ui.transcript.follow_tail = False
@@ -774,13 +777,26 @@ def test_first_show_and_switch_restore_before_close_or_reader_input(window, app,
         reopened._load(ui.path)
         assert _first_visible_line(reopened.transcript) == original
         bar = reopened.transcript.verticalScrollBar()
-        bar.triggerAction(QAbstractSlider.SliderPageStepAdd)
+        bar.triggerAction(QAbstractSlider.SliderToMaximum if at_end else QAbstractSlider.SliderPageStepAdd)
         after_scroll = bar.value()
         assert after_scroll > 350
+        if at_end:
+            assert after_scroll == bar.maximum()
+        else:
+            assert after_scroll == 350 + bar.pageStep()
+            assert bar.maximum() - after_scroll > 32
+            line_after_scroll = _first_visible_line(reopened.transcript)
         for callback in held:
             callback()
         finish(reopened, app); app.processEvents()
-        assert bar.value() == after_scroll and reopened.transcript.restored_anchor is None
+        assert reopened.transcript.restored_anchor is None
+        if at_end:
+            # Finishing verification hides its banner, enlarges the viewport
+            # and reduces the last reachable scrollbar position.
+            assert bar.value() == bar.maximum() > 350
+        else:
+            assert bar.value() == after_scroll
+            assert _first_visible_line(reopened.transcript) == line_after_scroll
     finally:
         reopened.close()
         ui.reload_document()
