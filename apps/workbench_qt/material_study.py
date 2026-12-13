@@ -1855,7 +1855,7 @@ class MaterialStudyWindow(QMainWindow):
             child.setData(0, Qt.ItemDataRole.UserRole, ("experiment", exp.experiment_id))
             e_root.addChild(child)
 
-        p_root = _root(f"매개변수 ({len(params)})", "section", "parameters")
+        p_root = _root(f"매개변수 초기값 ({len(params)})", "section", "parameters")
         for p in params:
             value = " ".join(s for s in (f"{p.default:g}" if p.default is not None else "—", p.unit) if s)
             label = f"{p.id} = {value} ({_ROLE_KO[p.role]})"

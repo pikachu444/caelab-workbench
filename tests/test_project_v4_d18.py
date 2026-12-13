@@ -973,6 +973,8 @@ def test_elastic_csv_scales_follow_the_selected_channels_and_units(tmp_path, mon
 
 
 def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
+    from PySide6.QtCore import Qt
+
     _qt_app()
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -992,6 +994,12 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
 
     win = MaterialStudyWindow(study_path=study_path)
     try:
+        roots = [win.study_tree.topLevelItem(i) for i in range(win.study_tree.topLevelItemCount())]
+        initial = next(item for item in roots if item.text(0).startswith("매개변수 초기값"))
+        e_row = next(i for i in range(win.param_table.rowCount())
+                     if win.param_table.item(i, 0).data(Qt.ItemDataRole.UserRole) == "E")
+        assert initial.child(e_row).text(0).startswith("E = ")
+        assert float(win.param_table.item(e_row, 7).text()) == 210_000.0
         plotted = {}
         for index in range(win.plot_selector.count()):
             win.plot_selector.setCurrentIndex(index)
