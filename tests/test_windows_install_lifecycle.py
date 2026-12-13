@@ -153,6 +153,29 @@ def test_unicode_shell_link_observation_round_trips_without_installing_or_touchi
     assert lifecycle._active(record, install, workspace, package) == (target, uninstall.resolve(strict=True))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Hosted Windows PowerShell process query")
+def test_running_image_round_trips_outside_the_console_code_page(tmp_path, monkeypatch):
+    exe = Path("D:/runner/CAELab 검증 v1.0/CAELabWorkbench.exe")
+    run = subprocess.run
+
+    def simulated_process_list(args, **kwargs):
+        # Replace the process source only. Preserve the real JSON pipeline
+        # and response parser, without issuing a machine-wide WMI query.
+        script = args[-1].replace("Get-CimInstance", "Get-FixtureProcess")
+        assert "Get-CimInstance" not in script and "Get-FixtureProcess" in script
+        fixture = r"""
+        [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(1252)
+        function Get-FixtureProcess {
+            [PSCustomObject]@{ProcessId=1234; ExecutablePath=$env:MOCK_IMAGE}
+        }
+        """
+        env = {**lifecycle._isolated_env(), "MOCK_IMAGE": str(exe)}
+        return run([*args[:-1], fixture + script], env=env, cwd=tmp_path, **kwargs)
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", simulated_process_list)
+    assert lifecycle._running() == {1234: exe}
+
+
 def test_registration_checks_each_private_field_and_rejects_ambiguous_values(tmp_path, monkeypatch):
     install, workspace, package, target = _registration_fixture(tmp_path)
     record = _record(install, workspace, target)
