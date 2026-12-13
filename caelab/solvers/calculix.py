@@ -582,6 +582,7 @@ class DatResults:
     frame: tuple | None = None
     errors: list[str] = field(default_factory=list)
     unsupported_blocks: list[dict] = field(default_factory=list)
+    total_force_rows: dict = field(default_factory=dict)  # final set -> one-based lines and original axis tokens
 
 
 _DAT_HEADER = re.compile(
@@ -601,6 +602,8 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
     # cannot read. Otherwise a later EL PRINT/thermal block leaves old U/RF final.
     # Keep the last contiguous frame occurrence, not a dictionary insertion order.
     blocks = {}
+    total_force_rows = {}
+    header_line = 0
     unsupported_blocks = []
     errors = []
     step, increment = None, None
@@ -647,13 +650,17 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
             observed_frame = (step, increment, time)
             if observed_frame != frame:
                 blocks = {}
+                total_force_rows = {}
                 unsupported_blocks = []
             frame = observed_frame
             rows = {}
             header = _DAT_HEADER.match(line)
             if header:
+                header_line = line_number
                 current = header.group(1).lower()
                 current_set = header.group(2).upper()
+                if current == "total force":
+                    total_force_rows.pop(current_set, None)
             else:
                 unsupported_blocks.append({"header": line.strip(), "set": observed.group(2).upper(),
                                            "frame": frame, "line": line_number})
@@ -674,10 +681,16 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
             if node in rows or not all(math.isfinite(value) for value in values):
                 raise ValueError
             rows[node] = values
+            if current == "total force":
+                total_force_rows[current_set] = {
+                    "header_line": header_line, "value_line": line_number,
+                    "tokens": dict(zip(("x", "y", "z"), parts, strict=True)),
+                }
         except ValueError:
             errors.append(f"{path.name}:{line_number}: 손상되었거나 전역 좌표가 아닌 {current} 레코드입니다.")
     finish()
-    out = DatResults(errors=errors, frame=frame, unsupported_blocks=unsupported_blocks)
+    out = DatResults(errors=errors, frame=frame, unsupported_blocks=unsupported_blocks,
+                     total_force_rows=total_force_rows)
     if frame is not None:
         for (kind, name), block in blocks.items():
             if kind == "displacements":

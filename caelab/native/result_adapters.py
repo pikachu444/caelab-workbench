@@ -577,6 +577,12 @@ def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live
                            resolved["availability"], reason_codes=reason_codes, operator_provenance=audit)
 
 
+def _declared_unit(units, unit_source):
+    symbol = units.get("symbol")
+    return (isinstance(symbol, str) and symbol.strip().casefold() not in ("", "unknown")
+            and isinstance(unit_source, str) and unit_source.strip().casefold() not in ("", "unknown"))
+
+
 @dataclass(frozen=True)
 class _PinnedRun:
     source: Path
@@ -584,10 +590,7 @@ class _PinnedRun:
     job_ref: ArtifactRefV1
 
     def declared_unit(self, units):
-        symbol = units.get("symbol")
-        return (isinstance(symbol, str) and symbol.strip().casefold() not in ("", "unknown")
-                and isinstance(self.job.get("unit_source"), str)
-                and self.job["unit_source"].strip().casefold() not in ("", "unknown"))
+        return _declared_unit(units, self.job.get("unit_source"))
 
     def verify(self, check):
         verify_artifact(self.source, self.job_ref, check=check)
@@ -947,6 +950,8 @@ def _check_dat_records(path, check):
                 raise ResultError("INVALID_DAT", "oversized DAT record")
             if not raw.endswith("\n"):
                 raise ResultError("INCOMPLETE_DAT", "unterminated DAT record")
+            if len(raw.splitlines()) != 1:
+                raise ResultError("INVALID_DAT", "ambiguous DAT line separator")
             line = raw.strip()
             if not line:
                 continue
@@ -964,17 +969,46 @@ def _check_dat_records(path, check):
         raise ResultError("INCOMPLETE_DAT", "final DAT frame has no data")
 
 
-def _bounded_dat_totals(pinned, evidence, dat, ref, units, check):
+def _dat_force_unit(record):
+    units = _unit(record, "force")
+    raw = record["units"].get("force")
+    if (not _declared_unit(units, record.get("unit_source"))
+            or isinstance(raw, Mapping) and (raw.get("dimension", "force") != "force"
+                                             or raw.get("unit", units["symbol"]) != units["symbol"])
+            or not re.fullmatch(r"[^\W\d_][\w./*^-]{0,31}", units["symbol"])
+            or "components" in units and units["components"] != [units["symbol"]] * 3):
+        raise ResultError("UNIT_UNKNOWN", "a consistent force unit is required")
+    return units
+
+
+def _checked_dat(path, evidence, check, *, rows=None):
+    _check_dat_records(path, check)
+    dat = (results._collect_dat(path, check) if rows is None
+           else results._collect_dat(path, check, total_force_rows=rows))
+    if (dat["status"] != "readable" or dat["warnings"] or dat["unsupported_blocks"]
+            or not dat["frame"] or dat["frame"]["value"] is None):
+        raise ResultError("INVALID_DAT", "last DAT frame not fully readable")
+    expected = format_native_evidence(evidence, {"dat": dat}).splitlines()
+    saved = evidence["summary_text"].splitlines()
+    # A relocated copy has no live job. Match the stored owner, run and
+    # solver input revision in the evidence header as well as the DAT section.
+    if ([line for line in expected if line.startswith("DAT ")] != [line for line in saved if line.startswith("DAT ")]
+            or rows is not None and saved[:3] != expected[:3]):
+        raise ResultError("SOURCE_CHANGED", "DAT differs from the attached summary")
+    return dat
+
+
+def _bounded_dat_totals(evidence, dat, ref, units, job_sha256, check):
     sets = {name: values["total_force"] for name, values in dat["sets"].items() if "total_force" in values}
     if not sets:
         raise ResultError("MISSING_TOTAL_FORCE", "no final DAT force totals")
     count = len(sets)
     output = {
         "status": "verified", "source": "model.dat", "quantity": "total_force", "selection": "final_frame",
-        "evidence_id": evidence["id"], "run_id": pinned.job["id"], "frame": dat["frame"],
-        "units": {"symbol": units["symbol"], "dimension": "force"}, "unit_source": pinned.job["unit_source"],
+        "evidence_id": evidence["id"], "run_id": evidence["run_id"], "frame": dat["frame"],
+        "units": {"symbol": units["symbol"], "dimension": "force"}, "unit_source": evidence["unit_source"],
         "sets": {}, "counts": {"total": count, "valid": count, "returned": 0}, "truncated": True,
-        "dat_sha256": ref.sha256, "job_sha256": pinned.job_ref.sha256, "size_bytes": ref.size, "fit": False,
+        "dat_sha256": ref.sha256, "job_sha256": job_sha256, "size_bytes": ref.size, "fit": False,
     }
     for name, values in sets.items():
         check()
@@ -1005,28 +1039,13 @@ def pin_evidence_dat_totals(store, evidence, asset_root, *, check=no_checkpoint)
         if artifact_path(pinned.source, "model.dat").stat().st_size >= _DAT_SIZE_LIMIT:
             raise ResultError("DAT_SIZE_LIMIT_32_MIB", "DAT exceeds the verified reader budget")
         ref, copy = _pinned_file(pinned.source, pinned.job, evidence, asset_root, "model.dat", "dat", check)
-        units = _unit(pinned.job, "force")
-        raw = pinned.job["units"].get("force")
-        if (not pinned.declared_unit(units)
-                or isinstance(raw, Mapping) and (raw.get("dimension", "force") != "force"
-                                                 or raw.get("unit", units["symbol"]) != units["symbol"])
-                or not re.fullmatch(r"[^\W\d_][\w./*^-]{0,31}", units["symbol"])
-                or "components" in units and units["components"] != [units["symbol"]] * 3):
-            raise ResultError("UNIT_UNKNOWN", "a consistent force unit is required")
+        units = _dat_force_unit(pinned.job)
         path = artifact_path(asset_root, copy.path)
-        _check_dat_records(path, check)
-        dat = results._collect_dat(path, check)
-        if (dat["status"] != "readable" or dat["warnings"] or dat["unsupported_blocks"]
-                or not dat["frame"] or dat["frame"]["value"] is None):
-            raise ResultError("INVALID_DAT", "last DAT frame not fully readable")
+        dat = _checked_dat(path, evidence, check)
         if canonical_sha256(finite_summary(dat), exclude_keys=()) != canonical_sha256(
                 pinned.job["result"]["dat"], exclude_keys=()):
             raise ResultError("SOURCE_CHANGED", "DAT differs from the solver receipt")
-        expected = format_native_evidence(evidence, {"dat": dat})
-        if ([line for line in expected.splitlines() if line.startswith("DAT ")] !=
-                [line for line in evidence["summary_text"].splitlines() if line.startswith("DAT ")]):
-            raise ResultError("SOURCE_CHANGED", "DAT differs from the attached summary")
-        output = _bounded_dat_totals(pinned, evidence, dat, ref, units, check)
+        output = _bounded_dat_totals(evidence, dat, ref, units, pinned.job_ref.sha256, check)
         verify_artifact(asset_root, copy, check=check)
         verify_artifact(pinned.source, ref, check=check)
         pinned.verify(check)
@@ -1037,3 +1056,66 @@ def pin_evidence_dat_totals(store, evidence, asset_root, *, check=no_checkpoint)
         return {"status": "unverified", "reason": exc.code}
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError):
         return {"status": "unverified", "reason": "INVALID_DAT"}
+
+
+def _archived_dat_ref(evidence):
+    if (evidence["source_kind"] not in {"native_run", "run"} or evidence["solver_id"] != "calculix"
+            or evidence["process_state"] != "completed" or not re.fullmatch("[0-9a-f]{32}", evidence["id"])
+            or not re.fullmatch("[0-9a-f]{32}", evidence["run_id"])
+            or not re.fullmatch("[0-9a-f]{64}", evidence["input_revision"])):
+        raise ResultError("SOURCE_CHANGED", "missing native CalculiX origin")
+    stored = f"{evidence['id']}/data/model.dat"
+    files = [item for item in evidence["files"] if item.get("role") == "dat" or item.get("stored_path") == stored]
+    if len(files) != 1 or files[0]["role"] != "dat" or files[0]["stored_path"] != stored:
+        raise ResultError("MISSING_DATASET", "no unique attached DAT")
+    item, manifest = files[0], evidence["input_manifest"]
+    if type(item["size"]) is not int or item["size"] <= 0:
+        raise ResultError("INVALID_DAT", "invalid attached DAT size")
+    if item["size"] >= _DAT_SIZE_LIMIT:
+        raise ResultError("DAT_SIZE_LIMIT_32_MIB", "DAT exceeds the verified reader budget")
+    if (item["verification"] != "recorded_match" or item["expected_sha256"] != item["sha256"]
+            or manifest.get("input_revision", evidence["input_revision"]) != evidence["input_revision"]
+            or manifest["artifacts"]["model.dat"] != item["sha256"]
+            or manifest.get("outputs", {}).get("model.dat", item["sha256"]) != item["sha256"]):
+        raise ResultError("HASH_MISMATCH", "attached DAT and recorded run disagree", availability="corrupt")
+    return ArtifactRefV1("dat:model.dat", "dat", stored, item["sha256"], item["size"], "dat", _NATIVE_PRODUCER)
+
+
+def verified_dat_rows(evidence, asset_root, totals, *, check=no_checkpoint) -> dict:
+    """Locate the final force rows from a verified delivery in the retained DAT.
+
+    The caller verifies delivery and its job hash against the original request.
+    No live job or FRD is consulted. Row numbers are one-based and component
+    tokens retain the solver's original precision, signs and exponents.
+    """
+    def checkpoint():
+        # Keep callback failures distinct from malformed data, including in
+        # _collect_dat's own OSError/ValueError recovery.
+        try:
+            check()
+        except Exception as error:
+            raise results._Abort(error) from error
+
+    try:
+        checkpoint()
+        root = Path(asset_root)
+        ref = _archived_dat_ref(evidence)
+        units = _dat_force_unit(evidence)
+        if (totals["evidence_id"] != evidence["id"] or totals["run_id"] != evidence["run_id"]
+                or totals["dat_sha256"] != ref.sha256 or totals["size_bytes"] != ref.size
+                or not re.fullmatch("[0-9a-f]{64}", totals["job_sha256"])):
+            raise ResultError("SOURCE_CHANGED", "delivery and attachment disagree")
+        path = verify_artifact(root, ref, check=checkpoint)
+        rows = {}
+        dat = _checked_dat(path, evidence, checkpoint, rows=rows)
+        expected = _bounded_dat_totals(evidence, dat, ref, units, totals["job_sha256"], checkpoint)
+        if canonical_sha256(expected, exclude_keys=()) != canonical_sha256(totals, exclude_keys=()):
+            raise ResultError("SOURCE_CHANGED", "delivered totals do not match the attached final DAT frame")
+        verify_artifact(root, ref, check=checkpoint)
+        return {name: rows[name] for name in expected["sets"]}
+    except results._Abort as abort:
+        raise abort.error
+    except (ResultError, TimeoutError, RuntimeError):
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ResultError("INVALID_DAT", "unreadable DAT attachment or delivery") from exc
