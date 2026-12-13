@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 from types import SimpleNamespace
@@ -485,6 +487,14 @@ def _check_shell_free_motion(run):
               f"K={channels['KINETIC ENERGY'][i]:.8g}, W={channels['EXTERNAL WORK'][i]:.8g} N mm")
 
 
+def _shell_load_impulse(t):
+    """Time integral of CLOAD over the four moving plate nodes, in N s."""
+    if t <= .0005:
+        return -30 * t**2
+    h = t - .0005
+    return -7.5e-6 - .03 * h - (10 / 3) * h**2
+
+
 def _shell_contact_balance(run, *, dense):
     """Check the free intervals on either side of impact, using actual T01 times."""
     history, = [h for h in run.result["history"]["sources"] if h["source_file"] == "conditionsT01"]
@@ -500,13 +510,6 @@ def _shell_contact_balance(run, *, dense):
     for key in ("ADDED MASS", "INTERNAL ENERGY", "ROTATION ENERGY", "HOURGLASS ENERGY"):
         assert series[key] == pytest.approx([0.] * len(times), abs=1e-10)
 
-    # Integrated CLOAD on four nodes. The ramp slope changes at 0.5 ms.
-    def applied_impulse(t):
-        if t <= .0005:
-            return -30 * t**2
-        h = t - .0005
-        return -7.5e-6 - .03 * h - (10 / 3) * h**2
-
     before = [i for i, t in enumerate(times) if t <= .00081]
     after = [i for i, t in enumerate(times) if t >= .00090]
     assert len(before) >= 7 and len(after) >= 8
@@ -516,7 +519,7 @@ def _shell_contact_balance(run, *, dense):
     # The contact impulse and K-W-K0 offset are observations, not a prescribed
     # restitution law. Each must stay constant once the plates have separated.
     def balance(i):
-        return (momentum[i] + 1000 * mass - applied_impulse(times[i]),
+        return (momentum[i] + 1000 * mass - _shell_load_impulse(times[i]),
                 kinetic[i] - work[i] - .5 * mass * 1000**2)
 
     impulse, offset = balance(after[0])
@@ -564,6 +567,101 @@ def test_actual_radioss_shell_contact_history_sampling(tmp_path):
             assert wb.close()
     assert balances[0][0] == pytest.approx(balances[1][0], abs=1e-10)
     assert balances[0][1] == pytest.approx(balances[1][1], abs=1e-7)
+
+
+def _shell_interface_cycles(path):
+    """Only the two-plate /TFILE/4 layout from the pinned OpenCourant build."""
+    # The CSV rounds cycle times. Read the binary records independently of the
+    # Workbench global history reader and check the field IDs before indexing.
+    raw = path.read_bytes()
+    records = []
+    pos = 0
+    while pos < len(raw):
+        size, = struct.unpack_from(">I", raw, pos)
+        end = pos + 4 + size
+        assert struct.unpack_from(">I", raw, end) == (size,)
+        records.append(raw[pos + 4:end])
+        pos = end + 4
+    assert pos == len(raw) and (len(records) - 14) % 3 == 0
+    assert struct.unpack(">23i", records[3]) == tuple(range(1, 24))
+    assert struct.unpack_from(">5i", records[11]) == (98, 101, 0, 1, 9)
+    assert struct.unpack_from(">i", records[12]) == (97,)
+    assert struct.unpack(">9i", records[13]) == (1, 2, 3, 4, 5, 6, 26, 27, 28)
+    t = [struct.unpack(">f", r)[0] for r in records[14::3]]
+    global_rows = [struct.unpack(">23f", r) for r in records[15::3]]
+    interface_rows = [struct.unpack(">9f", r) for r in records[16::3]]
+    assert all(math.isclose(row[5], 1.56e-7, rel_tol=1e-6) and row[16] == 0 for row in global_rows)
+    assert all(abs(row[5]) < 1e-12 for row in interface_rows)  # negligible tangential Z impulse
+    return t, [r[6] for r in global_rows], [r[4] for r in global_rows], [r[2] for r in interface_rows]
+
+
+def _check_type7_impulse(run):
+    t, h, pz, q = _shell_interface_cycles(run.workdir / "conditionsT01")
+    assert t[0] == 0 and t[-1] >= .0018
+
+    def ulp32(value):
+        return 2.0 ** max(-149, math.frexp(value)[1] - 24) if value else 2.0 ** -149
+
+    for i in range(len(t) - 1):
+        # A missing cycle invalidates the reconstruction, even for dense samples.
+        assert t[i+1] > t[i] and h[i] > 0
+        assert abs(t[i+1] - t[i] - h[i]) <= 2 * max(ulp32(t[i]), ulp32(t[i+1])) + ulp32(h[i])
+    a = max(i for i, value in enumerate(t) if value <= .00081)
+    b = min(i for i, value in enumerate(t) if value >= .00090)
+    assert a > 2 and b + 2 < len(t) and pz[a] < 0 < pz[b]
+    assert all(v == 0 for v in q[:a+1]) and all(v == q[b] for v in q[b:])
+
+    # OpenCourant cb760c2: i7for3.F accumulates main-side FNZ before
+    # resol.F updates DT12. Use the *previous* weight to recover the
+    # signed upper-plate force, then compare with centered global Pz.
+    def contact(start, end):
+        return pz[end] - pz[start] - (_shell_load_impulse(t[end]) - _shell_load_impulse(t[start]))
+
+    def recover(i, shift):
+        k = i + shift
+        return -2 * (q[i] - q[i-1]) / (h[k-2] + h[k-1])
+
+    def compare_cycles(shift):
+        return [.5 * h[i-1] * (recover(i-1, shift) + recover(i, shift)) for i in range(a+1, b+1)]
+
+    def worst_error(contributions):
+        return max(abs(step - contact(i-1, i)) for i, step in enumerate(contributions, a+1))
+
+    contributions = compare_cycles(0)
+    assert max(contributions) > 0 and worst_error(contributions) < 1e-10
+    for wrong_shift in (-1, 1):
+        assert worst_error(compare_cycles(wrong_shift)) > 1e-10
+    expected, aligned, raw = contact(a, b), math.fsum(contributions), q[a] - q[b]
+    assert expected > 0 and abs(aligned - expected) < 1e-10
+    # A naive use of cumulative FNZ would fail for both variable-step cases.
+    assert abs(raw - expected) > 1e-10
+    print(f"TYPE7 cycles={len(t)}, Pz-CLOAD={expected:.10g}, raw={raw:.10g}, aligned={aligned:.10g} N s")
+
+
+@pytest.mark.skipif(not os.environ.get("CAELAB_OPENCOURANT"),
+                    reason="Set CAELAB_OPENCOURANT for the pinned TYPE7 impulse control.")
+@pytest.mark.parametrize("fine", [False, True], ids=["default-step", "reduced-step"])
+def test_actual_radioss_type7_interface_impulse(tmp_path, fine):
+    source = FIXTURES / "shell_include"
+    starter = (source / "conditions_0000.rad").read_text(encoding="ascii")
+    engine = (source / "conditions_0001.rad").read_text(encoding="ascii")
+    assert starter.count("/END") == engine.count("/END") == 1
+    inter = "/TH/INTER/98\nPlate contact\nDEF       CE_ELAST  CE_FRIC   CE_DAMP\n        97\n"
+    deck = tmp_path / "conditions_0000.rad"
+    deck.write_text(starter.replace("/END", inter + "/END"), encoding="ascii")
+    (tmp_path / "mesh.inc").write_bytes((source / "mesh.inc").read_bytes())
+    engine = engine.replace("/TFILE/4\n.0001\n", "/TFILE/4\n1e-8\n")
+    if fine:
+        engine = engine.replace("/END", "/DT/NODA\n                .025                   0\n/END")
+    (tmp_path / "conditions_0001.rad").write_text(engine, encoding="ascii")
+    wb, project, node = _project(tmp_path, deck)
+    try:
+        submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(90))
+        run = _wait(wb, project, submitted.id, timeout=150)
+        assert run.state == "completed" and run.returncode == 0, run.error
+        _check_type7_impulse(run)
+    finally:
+        assert wb.close()
 
 
 def _actual_bundles():

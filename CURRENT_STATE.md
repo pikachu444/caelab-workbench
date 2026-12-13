@@ -87,7 +87,17 @@ Windows Python 3.11에서 재현한 부동소수점 오차와 잔여 시간이 0
 
 - [비교 시험](tests/test_radioss_runs.py)은 실제 T01 시각을 사용한다. 0.5 ms부터 h = t − 0.0005 s라 두면 누적 하중 충격량은 −7.5×10⁻⁶ − 0.03h − (10/3)h² N·s다. 접촉 전(≤0.81 ms)과 반동 후(≥0.90 ms) 각각에서 운동량 변화와 하중 충격량 차이를 10⁻¹⁰ N·s 이내로, 운동에너지 변화와 외력 일의 차이를 10⁻⁷ N·mm 이내로 대조했다. 두 출력 간격에서 추정한 접촉 충격량은 모두 +1.73713×10⁻⁴ N·s였다.
 - 반동 후 K − W − K₀는 약 −0.019986 N·mm로 유지됐다. 반동 방향과 반대로 작용하는 하중 때문에 [Engine 오차율](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/output/ecrit.F#L498-L509)의 분모 K₀ + W가 작아져 1.894 ms에 −66.2%가 됐다. 1.5 ms 부근에서 법선 감쇠 계수만 0.05에서 10⁻¹⁰으로 낮추면 잔차는 −0.007049 N·mm, 시간 증분 배율만 0.025로 낮추면 −0.012067 N·mm, 두 조건을 함께 바꾸면 −0.000430 N·mm였다. [TYPE7 이력 변수](https://help.altair.com/hwsolvers/rad/topics/solvers/rad/th_inter_starter_r.htm)의 CE_DAMP가 0이어도 법선 감쇠 손실이 없다고 판단할 수 없다.
-- 별도로 추가한 `/TH/INTER`의 누적 충격량 크기와 전역 운동량에서 추정한 값 사이에 9.73% 차이가 있었다. [생산 코드의 시간 증분](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/interfaces/int07/i7for3.F#L1430-L1450)을 더 확인해야 한다. 이름 없는 열을 순간 힘으로 간주해 다시 적분하지 않았다. 원본의 접촉 응답 정확도와 조립체 UC2의 인수는 별도 과제다.
+
+**TYPE7 접촉 이력과 전역 운동량의 시간 간격 대조.** [OpenCourant 20261011](https://github.com/OpenCourant/OpenCourant/releases/tag/latest-20261011)의 두 판 입력에 `/TH/INTER/98`을 추가했다. [접촉 처리](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/engine/resol.F#L3855)는 [DT12 갱신](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/engine/resol.F#L6497-L6505)보다 먼저 실행된다. [주면의 FNZ 누적](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/interfaces/int07/i7for3.F#L1453-L1471)과 [전역 운동량 계산](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/output/ecrit.F#L190-L225)에 쓰인 시간 간격이 다르다.
+
+두 입력의 T01 기록 요청은 10⁻⁸ s로 같고 `/DT/NODA`만 다르다. 매 사이클을 기록했는지 이진 시각과 TIME STEP으로 대조한 뒤 0.81 ms 이하 마지막 표본에서 0.90 ms 이상 첫 표본까지 상판의 +Z 방향을 비교했다. 전역 값은 운동량 변화에서 CLOAD 충격량을 뺀 값이다. 원시 값은 주면 누적량 변화의 부호를 바꿨다.
+
+| 시간 증분 | T01 표본 | 전역 값 (N·s) | 원시 값 (N·s) | 원시 값과 전역 값 차이 | 간격 정렬 후 절대 잔차 (N·s) |
+|---|---:|---:|---:|---:|---:|
+| 기본 | 1,373 | 0.000173712979 | 0.000190620267 | +9.73289% | 5.43×10⁻¹² |
+| 배율 0.025 | 49,534 | 0.000181312832 | 0.000181442418 | +0.07147% | 6.00×10⁻¹² |
+
+[검산 코드](tests/test_radioss_runs.py)는 현재 사이클 i에서 직전 두 시간 증분의 평균으로 FNZ 누적량 차분을 나눠 상판에 작용하는 힘을 부호까지 복원한다. 이어 이웃 두 힘의 평균에 해당 구간의 실제 증분을 곱한다. 구간 전체와 각 사이클의 오차가 모두 10⁻¹⁰ N·s 미만이다. 한 사이클 앞이나 뒤의 증분을 대입하면 이 조건을 만족하지 않는다. 이 판정은 이 버전의 두 판 입력과 식별한 이력 변수에만 적용한다. 원본 이력과 제품 판독기는 그대로다. **시간 증분을 바꾸자 전역 접촉 충격량 자체는 4.375% 증가했다.** 시간 수렴과 충돌 후 에너지 손실은 추가 검증이 필요하다.
 
 별도 [5부품 충돌 조립체(UC2)](tests/test_multipart_assembly_usecases.py)는 3,456요소 모델을 실제 OpenCourant로 계산했다. 저장 프레임 수를 2, 6, 11개로 달리해도 최종 최대 변위는 24.4863 mm, 에너지 오차는 −0.7%였다. 서로 다른 입력이므로 두 판 예제의 충돌 후 오차는 여전히 조사 대상이다.
 
