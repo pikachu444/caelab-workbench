@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
 
 import numpy as np
@@ -588,15 +589,17 @@ class _PinnedRun:
     source: Path
     job: dict
     job_ref: ArtifactRefV1
+    receipt_root: Path | None = field(default=None, kw_only=True)
 
     def declared_unit(self, units):
         return _declared_unit(units, self.job.get("unit_source"))
 
     def verify(self, check):
-        verify_artifact(self.source, self.job_ref, check=check)
+        receipts = self.receipt_root or self.source
+        verify_artifact(receipts, self.job_ref, check=check)
         sidecar = self.job["snapshot"].get("input_snapshot", {})
         if sidecar and (sidecar.get("path") != operations.INPUT_SNAPSHOT
-                        or sha256_file(artifact_path(self.source, operations.INPUT_SNAPSHOT), check) != sidecar.get("sha256")):
+                        or sha256_file(artifact_path(receipts, operations.INPUT_SNAPSHOT), check) != sidecar.get("sha256")):
             raise ResultError("HASH_MISMATCH", "input snapshot changed")
         operations.verify_original_decks(self.source, self.job, check)
         check()
@@ -676,7 +679,8 @@ def _pinned_file(source, job, evidence, asset_root, relative, role, check):
                    for snapshot in (job["snapshot"], evidence["input_manifest"]))):
         raise ResultError("HASH_MISMATCH", "attached file and native run disagree")
     copy = replace(ref, path=stored)
-    verify_artifact(asset_root, copy, check=check)
+    if path != artifact_path(asset_root, stored):
+        verify_artifact(asset_root, copy, check=check)
     return ref, copy
 
 
@@ -766,7 +770,13 @@ def _pinned_run(store, evidence, asset_root, check):
         raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX run")
     source, path, job = operations.source_record(store, evidence.get("run_id"), merge_snapshot=False)
     job_ref = operations.artifact(source, path, "source_receipt", "json", _NATIVE_PRODUCER, check=check)
-    if (read_object(path) != job or job.get("state") != "completed" or evidence.get("process_state") != "completed"
+    if read_object(path) != job:
+        raise ResultError("SOURCE_CHANGED", "run receipt changed during pinning")
+    return _bind_run(source, job, job_ref, evidence, check)
+
+
+def _bind_run(source, job, job_ref, evidence, check, *, receipt_root=None):
+    if (job.get("id") != evidence["run_id"] or job.get("state") != "completed" or evidence.get("process_state") != "completed"
             or type(job.get("returncode")) is not int or job["returncode"] != 0
             or any(job.get(key) != evidence.get(key)
                    for key in ("solver_id", "node_id", "input_revision", "units", "unit_source"))
@@ -775,24 +785,36 @@ def _pinned_run(store, evidence, asset_root, check):
             or operations.source_fingerprint(job) != operations.source_fingerprint(
                 {**job, "snapshot": evidence["input_manifest"]})):
         raise ResultError("SOURCE_CHANGED", "attached evidence and native run disagree")
-    job = with_input_snapshot(job, artifact_path(source, operations.INPUT_SNAPSHOT))
+    if receipt_root is None or job["snapshot"].get("input_snapshot"):
+        job = with_input_snapshot(job, artifact_path(receipt_root or source, operations.INPUT_SNAPSHOT))
     operations.verify_original_decks(source, job, check)
     decks = list(operations._deck_entries(job["snapshot"]))
     if (not decks or not job.get("input_revision") or decks[0]["source_sha256"] != job["input_revision"]
             or any(snapshot.get("input_revision", job["input_revision"]) != job["input_revision"]
                    for snapshot in (job["snapshot"], evidence["input_manifest"]))):
         raise ResultError("SOURCE_CHANGED", "unverified solver input revision")
-    return _PinnedRun(source, job, job_ref)
+    return _PinnedRun(source, job, job_ref, receipt_root=receipt_root)
 
 
 def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> PinnedVTU:
     """Verify the exact attached CCX frame without re-exporting FRD or scheduling a conversion."""
+    _require_attached_frame(evidence)
+    run = _pinned_run(store, evidence, asset_root, check)
+    pinned = _read_attached_vtu(run, evidence, asset_root, check)
+    pinned.verify(check)
+    return pinned
+
+
+def _require_attached_frame(evidence):
     idx = evidence.get("frame_index")
     requested = evidence.get("requested_frame_index")
     if (type(idx) is not int or idx < 0 or evidence.get("parse_state") not in ("readable", "partial")
             or requested is not None and (type(requested) is not int or requested != idx)):
         raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX frame")
-    pinned_run = _pinned_run(store, evidence, asset_root, check)
+
+
+def _read_attached_vtu(pinned_run, evidence, asset_root, check):
+    idx = evidence["frame_index"]
     source, job, job_ref = pinned_run.source, pinned_run.job, pinned_run.job_ref
     if job.get("parse_state") not in ("readable", "partial"):
         raise ResultError("SOURCE_CHANGED", "unreadable native frame")
@@ -835,9 +857,9 @@ def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> Pin
             **vtk_fields.sample_metadata(grid), "time": grid.time, "geometry_state": "reference",
             "fields": sorted(fields), "element_fields": []}
     manifest = DatasetManifestV1(NATIVE_VTU_ID, "field", frames=(item,))
-    pinned = PinnedVTU(source, job, job_ref, frd, vtu, asset_root, (frd_copy, vtu_copy), grid, manifest, fields)
-    pinned.verify(check)
-    return pinned
+    copies = (frd_copy, vtu_copy) if pinned_run.receipt_root is None else ()
+    return PinnedVTU(source, job, job_ref, frd, vtu, asset_root, copies, grid, manifest, fields,
+                     receipt_root=pinned_run.receipt_root)
 
 
 def matching_vtu_frame(pinned, receipt, dataset, *, check=no_checkpoint):
@@ -945,6 +967,162 @@ def read_pinned_projection(store, pinned, field, *, component, operator, selecti
     counts = {"total": len(ids), "valid": len(valid), "expected": len(ids), "missing": len(ids) - len(valid)}
     numeric = NumericResultV1(ref, values, None, (), counts, status, reason_codes=tuple(reasons), operator_provenance=audit)
     return numeric, base, profile["projection"]
+
+
+def _displacement_root(root):
+    # Check the caller's root and its parents too. Resolving a junction first
+    # would hide a redirect outside the saved discussion.
+    root = Path(root).absolute()
+    return artifact_path(Path(root.anchor), root.relative_to(root.anchor).as_posix())
+
+
+def _displacement_receipts(root, ref, check):
+    """Read the exact job and only its declared input snapshot, never a path from the job."""
+    receipt = ref.source_receipt_ref
+    if receipt != ArtifactRefV1("source_receipt:job.json", "source_receipt", "job.json",
+                                ref.source_receipt_sha256, receipt.size, "json", _NATIVE_PRODUCER):
+        raise ResultError("SOURCE_CHANGED", "unexpected native receipt reference")
+    path = artifact_path(root, "job.json")
+    if path.stat().st_size != receipt.size:
+        raise ResultError("HASH_MISMATCH", "job receipt size changed")
+    check()
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt.sha256:
+        raise ResultError("HASH_MISMATCH", "job receipt changed")
+    job = decode_json(raw)
+    payloads = {}
+    sidecar = job["snapshot"].get("input_snapshot")
+    if sidecar is not None:
+        if sidecar["path"] != operations.INPUT_SNAPSHOT:
+            raise ResultError("PATH_ESCAPE", "invalid input snapshot location")
+        check()
+        snapshot = artifact_path(root, operations.INPUT_SNAPSHOT).read_bytes()
+        if (hashlib.sha256(snapshot).hexdigest() != sidecar["sha256"]
+                or sidecar.get("size", len(snapshot)) != len(snapshot)):
+            raise ResultError("HASH_MISMATCH", "input snapshot changed")
+        payloads[operations.INPUT_SNAPSHOT] = snapshot
+    payloads["job.json"] = raw
+    return job, payloads
+
+
+def _attached_decks(run, evidence, check):
+    """Bind the original and executed decks already checked by verify_original_decks."""
+    files = {}
+    for item in evidence["files"]:
+        files.setdefault(item["stored_path"], []).append(item)
+    for index, deck in enumerate(operations._deck_entries(run.job["snapshot"])):
+        check()
+        role = "include" if index else "input"
+        for path, digest, label in (
+            (deck["source_copy"], deck["source_sha256"], role),
+            (deck["execution_path"], deck["execution_sha256"], "execution_" + role),
+        ):
+            items = files.get(f"{evidence['id']}/data/{path}", [])
+            # A legacy execution may use the original deck in place.
+            if path == deck["source_copy"] == deck["execution_path"]:
+                label = role
+            if (len(items) != 1 or items[0]["role"] != label or items[0]["verification"] != "recorded_match"
+                    or items[0]["sha256"] != digest or items[0]["expected_sha256"] != digest
+                    or type(items[0]["size"]) is not int
+                    or items[0]["size"] != artifact_path(run.source, path).stat().st_size):
+                raise ResultError("HASH_MISMATCH", "attached input deck and native receipt disagree")
+
+
+def _retain_displacement_receipts(root, source, payloads, check):
+    for relative, raw in payloads.items():
+        check()
+        target = artifact_path(_displacement_root(root), relative)
+        target.parent.mkdir(exist_ok=True, parents=True)
+        check()
+        target = artifact_path(_displacement_root(root), relative)
+        try:
+            with target.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except FileExistsError:
+            if (target.samefile(artifact_path(source, relative)) or target.stat().st_size != len(raw)
+                    or target.read_bytes() != raw):
+                raise ResultError("HASH_MISMATCH", "stored receipt is not an independent matching copy")
+
+
+def _displacement_source(evidence, asset_root, numeric, check, *, store=None):
+    def checkpoint():
+        try:
+            check()
+        except Exception as error:
+            raise results._Abort(error) from error
+
+    try:
+        checkpoint()
+        _require_attached_frame(evidence)
+        ref = numeric.ref
+        if (not isinstance(numeric, NumericResultV1) or ref.dataset_id != NATIVE_VTU_ID or ref.field_id != "DISP"
+                or not re.fullmatch("[0-9a-f]{32}", evidence["id"])
+                or not re.fullmatch("[0-9a-f]{32}", evidence["run_id"]) or evidence["run_id"] != ref.source_run_id
+                or evidence["source_kind"] not in {"native_run", "run"} or evidence["solver_id"] != "calculix"):
+            raise ResultError("SOURCE_CHANGED", "no attached native displacement")
+        selection = ref.to_dict()["selection"]
+        selection.pop("revision_sha256")
+        if (set(selection) - {"kind", "ids"} or selection.get("kind", "node_ids") != "node_ids"
+                or len(selection["ids"]) != 1):
+            raise ResultError("OBSERVABLE_MISMATCH", "expected one explicitly selected node")
+
+        root = _displacement_root(asset_root)
+        data = artifact_path(root, f"{evidence['id']}/data")
+        archive = artifact_path(root, f"{evidence['id']}/numeric/{ref.source_receipt_sha256}")
+        receipts = archive
+        if store is not None:
+            receipts = artifact_path(_displacement_root(store.root), ref.source_run_id)
+            if archive.is_relative_to(receipts) or receipts.is_relative_to(archive):
+                raise ResultError("PATH_ESCAPE", "source and destination must be independent")
+        job, payloads = _displacement_receipts(receipts, ref, checkpoint)
+        run = _bind_run(data, job, ref.source_receipt_ref, evidence, checkpoint, receipt_root=receipts)
+        if operations.INPUT_SNAPSHOT in payloads:
+            snapshot = run.job["snapshot"]
+            if (snapshot.get("input_snapshot_sha256") != job["snapshot"]["input_snapshot"]["sha256"]
+                    or any(snapshot.get(key) != job["snapshot"].get(key)
+                           for key in ("artifacts", "outputs", "input_snapshot"))):
+                raise ResultError("HASH_MISMATCH", "input snapshot changed the receipt identity")
+        _attached_decks(run, evidence, checkpoint)
+        pinned = _read_attached_vtu(run, evidence, root, checkpoint)
+        actual, _, _ = read_pinned_projection(
+            None, pinned, "DISP", component=ref.component, operator="identity", selection=selection,
+            projections=("selected-node-vector-v1",), check=checkpoint,
+        )
+        if (actual.status != "available" or actual.reason_codes or not pinned.consistent_displacement_unit
+                or canonical_sha256(actual.to_dict(), exclude_keys=()) != canonical_sha256(numeric.to_dict(), exclude_keys=())):
+            raise ResultError("SOURCE_CHANGED", "attached node and recorded displacement disagree")
+        if store is not None:
+            # Close the gap between tool dispatch and archival. Reopening
+            # never touches the solver directory or the original user paths.
+            operations.verify_original_decks(receipts, run.job, checkpoint)
+            for output in (pinned.frd, pinned.vtu):
+                verify_artifact(receipts, output, check=checkpoint)
+            _retain_displacement_receipts(archive, receipts, payloads, checkpoint)
+        checkpoint()
+    except results._Abort as abort:
+        raise abort.error
+    except ResultError as exc:
+        if exc.availability:
+            raise
+        raise ResultError(exc.code, exc.detail, availability="corrupt") from exc
+    except FileNotFoundError as exc:
+        raise ResultError("MISSING_DATASET", "missing archived dependency", availability="source_unavailable") from exc
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ResultError("SOURCE_CHANGED", "invalid displacement source", availability="corrupt") from exc
+
+
+def freeze_displacement_source(store, evidence, asset_root, numeric, *, check=no_checkpoint) -> None:
+    """Retain only the local native receipts missing from an existing attachment."""
+    if store is None:
+        raise ResultError("MISSING_DATASET", "no native run store", availability="source_unavailable")
+    _displacement_source(evidence, asset_root, numeric, check, store=store)
+
+
+def verify_archived_displacement(evidence, asset_root, numeric, *, check=no_checkpoint) -> None:
+    """Replay one selected native displacement from the discussion assets alone."""
+    _displacement_source(evidence, asset_root, numeric, check)
 
 
 _DAT_SIZE_LIMIT = 32 * 1024 * 1024
