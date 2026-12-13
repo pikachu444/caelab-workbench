@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 pytest_plugins = ("pytester",)
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,7 +124,7 @@ def test_modal_guard(pytester, monkeypatch):
         '''
     )
 
-    result = pytester.runpytest_subprocess("-q", "--basetemp", pytester.path / "tmp", timeout=60)
+    result = pytester.runpytest_subprocess("-q", "--basetemp", pytester.path / "tmp", timeout=scaled_timeout(60))
 
     result.assert_outcomes(passed=4, failed=3, errors=4)
     output = result.stdout.str()
