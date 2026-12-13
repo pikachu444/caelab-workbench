@@ -7,6 +7,7 @@ import hashlib
 import re
 import time
 import unicodedata
+from urllib.error import HTTPError
 
 from ..artifact_refs import canonical_json_bytes, canonical_sha256
 from .query_language import build_retrieval_decision
@@ -62,11 +63,46 @@ _QUOTE_INSTRUCTION = (
     "with original_spans of {start,end} in the question. Give short reasons.\n"
     + _QUOTE_SCHEMA
 )
+
+
+def _quote_response_format(requirement_ids, candidate_ids):
+    """Constrain the local assessment's JSON envelope, never its evidence or verdict."""
+    def record(**fields):
+        return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+    def array(items):
+        return {"type": "array", "items": items}
+
+    text = {"type": "string"}
+    offset = {"type": "integer", "minimum": 0}
+    candidate = {"type": "string", "enum": candidate_ids}
+    check = record(
+        requirement_id={"type": "string", "enum": requirement_ids},
+        candidate_ids=array(candidate),
+        relation={"type": "string", "enum": ["satisfied", "missing", "uncertain"]},
+        quoted_spans=array(record(candidate_id=candidate, quote=text)), reason=text,
+    )
+    schema = record(
+        type={"type": "string", "const": "retrieval_assessment"},
+        checks=array(check),
+        out_of_scope=record(is_non_cae={"type": "boolean"},
+                            original_spans=array(record(start=offset, end=offset)), reason=text),
+        limitations=array(text),
+    )
+    return {"type": "json_schema",
+            "json_schema": {"name": "retrieval_assessment", "schema": schema, "strict": True}}
+
+
 _QUOTE_POLICY = {
     **_POLICY, "schema_version": 2, "profile_id": QUOTE_PROFILE_ID,
     "quote_resolution": "unique_literal_in_candidate_v1",
     "reject_heading_only": True, "min_visible_codepoints": 2,
     "equation_topic_evidence": "complete_literal_equation_line_or_code_v1",
+    "structured_output": {
+        "provider": "local_llm", "transport": "native_tools", "stage": "retrieval_assessment",
+        "template_sha256": canonical_sha256(_quote_response_format(["$requirement_id"], ["$candidate_id"])),
+        "enum_source": "current_request_ids", "retry": False,
+    },
     "prompt_sha256": hashlib.sha256(_QUOTE_INSTRUCTION.encode()).hexdigest(),
     "schema_sha256": hashlib.sha256(_QUOTE_SCHEMA.encode()).hexdigest(),
 }
@@ -196,6 +232,7 @@ class RelevanceSession:
 
     def review(self, specs, *, max_rounds=MAX_TOOL_ROUNDS):
         """Return only host-derived guidance to the answer model, never assessor instructions."""
+        from .experts import LocalLLMProvider
         from .provider_steps import _redact_secret_text, _utc_now
 
         self.checkpoint()
@@ -213,10 +250,18 @@ class RelevanceSession:
                             "solver": list(s.coverage_facets.get("solver", ()))} for s in candidates],
         }
         content = canonical_json_bytes(request).decode()
+        options = {}
+        if (self.profile["profile_id"] == QUOTE_PROFILE_ID and self.transport == "native_tools"
+                and isinstance(self.provider, LocalLLMProvider)):
+            options["response_format"] = _quote_response_format(
+                [r["requirement_id"] for r in request["requirements"]],
+                [c["candidate_id"] for c in request["candidates"]],
+            )
+        format_chars = len(canonical_json_bytes(options).decode()) if options else 0
         secrets = [getattr(self.provider, k, "") for k in ("api_key", "endpoint")]
         if self.rounds + 1 >= max_rounds:
             reason = "RETRIEVAL_ASSESSMENT_BUDGET_EXHAUSTED"
-        elif len(content) + len(self.instruction) + 2 > MAX_PROMPT_CHARS:
+        elif len(content) + len(self.instruction) + format_chars + 2 > MAX_PROMPT_CHARS:
             reason = "RETRIEVAL_ASSESSMENT_INPUT_TOO_LARGE"
         elif _redact_secret_text(content, secrets=secrets) != content:
             reason = "RETRIEVAL_ASSESSMENT_SENSITIVE_INPUT"
@@ -232,13 +277,15 @@ class RelevanceSession:
         self.rounds += 1
         event = {"stage": "retrieval_assessment", "round": self.rounds, "status": "started",
                  "request_sha256": canonical_sha256(request), **self.binding}
+        if options:
+            event["response_format_sha256"] = canonical_sha256(options["response_format"])
         self.events.append(event)
         started = time.monotonic()
         try:
             if self.transport == "native_tools":
                 step = self.provider.step(
                     [{"role": "system", "content": self.instruction}, {"role": "user", "content": content}],
-                    tools=(), deadline=self.deadline, cancel=self.checkpoint,
+                    tools=(), deadline=self.deadline, cancel=self.checkpoint, **options,
                 )
                 self.checkpoint()
                 event["usage"] = step.token_usage()
@@ -254,6 +301,10 @@ class RelevanceSession:
             raw = None
             reason = ("RETRIEVAL_ASSESSMENT_TIMEOUT" if isinstance(error, TimeoutError)
                       else "RETRIEVAL_ASSESSMENT_FAILED")
+            cause = error.__cause__
+            if options and isinstance(cause, HTTPError) and cause.code in (400, 422):
+                event["http_status"] = cause.code
+                reason = "RETRIEVAL_ASSESSMENT_SCHEMA_REQUEST_REJECTED"
         self.checkpoint()
         event.update(elapsed_seconds=round(time.monotonic() - started, 6), finished_at=_utc_now())
         result = None
