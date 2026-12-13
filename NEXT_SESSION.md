@@ -12,12 +12,12 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 
 | 분야 | v1.0에 구현됨 | 구현된 항목의 남은 확인 | 남은 구현 |
 |---|---|---|---|
-| 전문가 자문 | D01 프레임 전달, D08 이론·문헌 질문, D09 원문 검색·근거 판정, D20 AI 읽기 도구와 선택형 문헌 관련성 판정·호출 한도 | D09·D20의 실제 문헌·직접 고른 파일과 공급자로 반복 검증, 답변 근거의 적절성 | D21 수치 인용과 답변의 독립 검토 |
+| 전문가 자문 | D01 프레임 전달, D08 이론·문헌 질문, D09 원문 검색·근거 판정, D20 AI 읽기 도구와 선택형 문헌 관련성 판정·호출 한도, 원문 인용 위치 확인(v2) | 로컬 모델이 수식 원문을 찾은 1건과 변위식·물리량을 잘못 해석한 사례를 구별한다. 답변의 출처 표시와 실제 선택 프레임의 수치 조회 검증이 남았다. | D21 수치 인용과 답변의 독립 검토 |
 | 재료 연구 | D02 공통 자료 계약, D04 동정 서비스, D05 Prony 2항 동정, D06 저장·복구, D07 동정 화면, D18 연구창·프로젝트 연결 | D05·D07의 실제 측정 CSV로 동정 → 별도 시험 확인 → 저장 → 새 프로세스 재열기 | D12 Prony 전체 온도·항 수, D13 LAW33 발포체, D14 Ogden, D15 Drucker–Prager, D16 직교이방·XBP, D17 Johnson–Cook·Chaboche |
 | 결과와 RP | D10 결과 변환 작업, D11 OpenCourant 결과 판독, D22 중 RP 수동 파일 준비 | D22의 실제 RP 첫 화면과 시간·필드·층 | D22 중 RP 자동 연결 |
 | 전처리 | D03 표시 일괄 갱신, D19 중 LAW1 탄성 값 적용, D23 메시 편집 6종과 연결된 쉘 절점 모핑, D25 중 삼각형 엣지 분할 | D19 저장한 Workbench 평가 결과로 적용한 뒤 실제 해석 응답, D23의 실제 Starter/Engine 확인과 모핑의 실제 Windows 화면 조작 | D19 LAW1 이외 지원 카드의 동정 계수와 곡선·축 적용, D23 일반 CAD 재메시, D25 나머지 편집 연산, D24 100만 요소 성능, D31 8개 제품 비교, D38 대표 조립 종단 연결 |
 | 메셔와 형상 | Mesher V3.0 | CI에서 제외한 산업·실무 CAD 메시의 품질 실패 | V3.1 자유곡면 자동 분할, D26 선·셸면, D27 중립면, D28 Quad 확대, D29 Sweep Hex 확대, D30 혼합 전이, D39 Auto-Tet·형상 정리 |
-| 연계·배포·인수 | D32 적용 설계의 해석 이력·프로젝트 재열기, D34 Windows 통합 패키지와 고지 수집 | D32 실제 CAD → PrePoMax → CalculiX → ParaView 및 보조 창 사이의 실행 선택, D34 설치본의 저장·재열기·실제 솔버·업데이트·복구, D33 Windows 실화면 | [#141](https://github.com/pikachu444/caelab-workbench/issues/141) 공개 배포 조건과 Prep 단독본, D35 Code_Aster·FEniCSx 연결, D36 전체 인수. D37 검증 환경 준비는 병행 |
+| 연계·배포·인수 | D32 적용 설계의 해석 이력·재열기, 명시한 Windows PrePoMax 설치의 동봉 CalculiX 연결, D34 통합 패키지와 고지 수집 | D32 실제 파일과 실행을 따라간 명령행·offscreen 검사를 Windows 대면 조작으로 확인. D34 설치본에서 실제 솔버·교차 버전 업데이트 검증, D33 Windows 실화면 | [#141](https://github.com/pikachu444/caelab-workbench/issues/141) 공개 배포 조건과 Prep 단독본, D35 Code_Aster·FEniCSx 연결, D36 전체 인수. D37 검증 환경 준비는 병행 |
 
 [#118](https://github.com/pikachu444/caelab-workbench/issues/118)의 개선 과제 24건 중 WB-01~06, WB-08, WB-09, WB-13, WB-17과 PR-03, PR-04를 main에 반영했습니다. 이 가운데 #127(WB-09), #131(WB-13), #135(WB-17)는 이슈가 열려 있으므로 완료 조건을 대조한 뒤 사용자에게 확인하고 닫습니다.
 
@@ -26,7 +26,7 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 ## 남은 작업 순서
 
 1. **[#141](https://github.com/pikachu444/caelab-workbench/issues/141) 배포 보류 유지.** 통합판은 Prep `cab52b4`를 고정하고 Gmsh·Qt·PySide6·VTK 등 원문과 고지를 수집하며 Qt Virtual Keyboard를 제외합니다. Prep 단독 포터블 검증, 공개 배포 페이지에서 실제 바이너리에 대응하는 소스 제공, 설치·복구 검증이 남았습니다. 조건을 확인할 때까지 `windows-release-package.yml`의 업로드는 `if: false`로 유지합니다.
-2. **실제 사용자 경로 검증.** [#130](https://github.com/pikachu444/caelab-workbench/issues/130)의 7부품 조립체에서 적용·재해석·재열기와 별도 폴더의 기준·적용 설계 재계산을 확인했습니다. Linux CI에서 생략 없이 통과하는지 확인하고, 실제 전처리기와 후처리기 및 전문가 자문에서 같은 실행을 따라가며 D32를 검수합니다. [#129](https://github.com/pikachu444/caelab-workbench/issues/129)의 [충돌 전후 검산](CURRENT_STATE.md#solver-controls)에서 기록 간격과 감쇠·시간 증분의 영향을 분리했습니다. TYPE7 접촉 충격량과 전역 운동량의 차이, 충돌 응답 정확도는 추가 검증이 필요합니다. D20은 로컬 모델이 제한 시간 안에 질문의 핵심을 뒷받침하는 문장을 인용하고 답변을 끝내는지 확인합니다.
+2. **실제 사용자 경로 검증.** [#130](https://github.com/pikachu444/caelab-workbench/issues/130)의 7부품 조립체에서 적용·재해석·재열기와 별도 폴더의 기준·적용 설계 재계산을 확인했습니다. [Windows 검산 기록](CURRENT_STATE.md#native-windows-check)에서 서로 다른 메시와 검증 방식을 구별하세요. PrePoMax의 지지 조건 재출력, 같은 실행의 두 후처리기와 전문가 첨부를 Windows 화면에서 확인합니다. D20에서는 답변 공급자가 받은 문헌 구간과 선택 프레임의 필드 조회를 대조하고, 로컬 모델의 반력 질문과 굽힘 예제를 다시 검사합니다. [#129](https://github.com/pikachu444/caelab-workbench/issues/129)의 [충돌 전후 검산](CURRENT_STATE.md#solver-controls)에서는 TYPE7 접촉 충격량과 전역 운동량의 차이, 충돌 응답 정확도 검증이 남았습니다.
 3. **Windows 회귀 확인.** [#125](https://github.com/pikachu444/caelab-workbench/issues/125) 한글 경로, [#133](https://github.com/pikachu444/caelab-workbench/issues/133) 시험 머리말, [#132](https://github.com/pikachu444/caelab-workbench/issues/132) 자가 진단에서 느린 성공과 시간 초과 구분을 수정했습니다. 새 Windows CI와 패키지 진단 기록을 대조합니다.
 4. **Prep 후속:** [prep #98](https://github.com/pikachu444/caelab-prep/issues/98) 큰 기준 해석을 CalculiX 반복 해법으로 바꿔 CI에 되돌리기, [prep #92](https://github.com/pikachu444/caelab-prep/issues/92)~[#94](https://github.com/pikachu444/caelab-prep/issues/94), CI에서 제외한 메셔 품질 실패(실제 결함이며 Prep CURRENT_STATE에 기록).
 5. **구현된 항목의 남은 확인:** 진행표의 "남은 확인" 열. 실제 자료·외부 프로그램·AI 공급자가 필요하므로 준비된 것부터 진행하고, 없는 것은 사용자에게 알립니다.
