@@ -154,9 +154,11 @@ def test_material_study_menu_loads_korean_font_and_readable_provenance(qt_app, m
         ]
         assert not re.search(r"[0-9a-f]{64}|\{|[\\/]", visible)
         assert study.close()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(study, QEvent.DeferredDelete)
         assert project._material_study_windows == []
-    project.close()
+    assert project.close()
+    project.deleteLater()
+    QCoreApplication.sendPostedEvents(project, QEvent.DeferredDelete)
 
 
 def test_program_settings_path_browse_save_and_reload(qt_app, tmp_path, monkeypatch):

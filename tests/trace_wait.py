@@ -12,3 +12,14 @@ def wait_for_trace(dialog):
         QApplication.processEvents()
         time.sleep(0.005)
     assert not dialog.property("trace_loading"), "Trace verification did not complete"
+
+
+def dispose_closed_window(window):
+    """Deliver just this owner's deferred delete, leaving other windows alone."""
+    from PySide6.QtCore import QEvent
+    from shiboken6 import isValid
+
+    assert window._closed and not window.timer.isActive()
+    window.deleteLater()
+    QApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+    assert not isValid(window)

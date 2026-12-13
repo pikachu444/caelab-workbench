@@ -20,6 +20,28 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+def _dispose_analysis(window, wb):
+    from shiboken6 import isValid
+
+    # The independent experts receive WA_DeleteOnClose. Deliver only our own
+    # deferred events, never destroy windows awaiting disposal in other tests.
+    experts = tuple(window._expert_windows.values())
+    try:
+        assert window.close()
+        assert not window.timer.isActive()
+        for expert in experts:
+            if isValid(expert):
+                assert not expert.timer.isActive()
+                QCoreApplication.sendPostedEvents(expert, QEvent.DeferredDelete)
+            assert not isValid(expert)
+        assert not window._expert_windows
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.DeferredDelete)
+        assert not isValid(window)
+    finally:
+        wb.jobs.close()
+
+
 @pytest.fixture
 def analysis(app, tmp_path, monkeypatch):
     monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
@@ -45,9 +67,7 @@ def analysis(app, tmp_path, monkeypatch):
     window = NativeAnalysisWindow(project.path, node.id, wb)
     window.timer.stop()
     yield window, state
-    window.close()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    wb.jobs.close()
+    _dispose_analysis(window, wb)
 
 
 def display_run(window, state, tmp_path, name="run-a", units=None, run_state="completed", **kwargs):
@@ -197,7 +217,7 @@ def test_no_run_and_closed_window_reopens_with_active_timer(analysis, app):
     assert "mm" not in expert.question.toPlainText()
     assert expert.close()
     assert state.closed == []
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QCoreApplication.sendPostedEvents(expert, QEvent.DeferredDelete)
     assert window._expert_window is None and window._expert_windows == {}
     window.request_expert_debate()
     assert window._expert_window is not expert
@@ -368,6 +388,4 @@ def test_bridge_handoff_zero_frame_capture_run_selects_frame_zero_and_matches(
         assert run.id not in expert.basis.text()
         assert expert.question.toPlainText() == draft_text
     finally:
-        window.close()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        wb.jobs.close()
+        _dispose_analysis(window, wb)
