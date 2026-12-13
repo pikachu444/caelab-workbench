@@ -6050,8 +6050,24 @@ def test_d08_pin_index_and_save_request_before_provider_availability(tmp_path, m
     assert (assets / provider.start_ref["path"]).read_bytes() == provider.start_bytes
     frozen = json.loads(provider.start_bytes)
     assert frozen["evidence_materials"] == turn["provided_materials"]
-    assert frozen["evidence_pack_hash"] == turn["evidence_pack_hash"]
+    # The request is immutable before the provider runs. The completion also
+    # binds the original-source receipt, which only exists after delivery.
+    assert frozen["literature_citations_version"] == 1
+    initial = {key: frozen[key] for key in ("evidence_sources", "evidence_materials", "shown_ids")}
+    assert initial["evidence_sources"] == turn["evidence_sources"]
+    assert initial["shown_ids"] == turn["citations"]["shown_ids"]
+    assert canonical_sha256(initial) == frozen["evidence_pack_hash"]
+    receipt = turn["literature_citations_ref"]
+    receipt_bytes = (assets / receipt["path"]).read_bytes()
+    assert hashlib.sha256(receipt_bytes).hexdigest() == receipt["sha256"]
+    manifest = json.loads(receipt_bytes)
+    assert manifest["request_context_hash"] == provider.start_ref["sha256"]
+    assert manifest["index_sha256"] == index_a.index_digest
+    delivered = {**initial, "literature_citations_ref": receipt}
+    assert canonical_sha256(delivered) == turn["evidence_pack_hash"] == turn["evidence_pack_sha256"]
+    assert not discussions.discussion_issues(path, saved)
     trace = json.loads((assets / turn["tool_trace_ref"]["path"]).read_bytes())
+    assert trace["evidence_pack_sha256"] == turn["evidence_pack_sha256"]
     event = json.loads((assets / trace["events"][0]["path"]).read_bytes())
     assert event["request_context_sha256"] == provider.start_ref["sha256"]
     assert knowledge.search_knowledge_result("Drucker-Prager trial pressure").index_digest == index_b.index_digest
