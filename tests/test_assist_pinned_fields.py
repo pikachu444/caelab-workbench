@@ -229,6 +229,44 @@ def test_derived_bundle_requires_the_actual_same_source_even_if_order_differs(ca
     assert _files(case.store.root) == before
 
 
+def test_saved_frd_summary_pins_default_and_explicit_frames_independently_of_dat(case):
+    dat = case.workdir / "model.dat"
+    dat.write_text(" displacements (vx,vy,vz) for set TIP and time 9.0\n\n 40 9.0 12.0 0.0\n\n", encoding="ascii")
+    case.run.snapshot["artifacts"]["model.dat"] = _hash(dat)
+    case.store.write(case.run)
+    first = capture_run_evidence(case.run, case.assets, frame_index=0)
+    default = capture_run_evidence(case.run, case.assets)
+    second = capture_run_evidence(case.run, case.assets, frame_index=1)
+    assert default["requested_frame_index"] is None
+    for evidence, step in ((first, 1), (default, 2), (second, 2)):
+        case.ev = evidence
+        assert 'DAT 변위 요약={"max_displacement": 15.0' in evidence["summary_text"]
+        d = _dispatcher(case)
+        assert _describe(d)["native_dataset"]["step"] == step
+        result = _query(d, selection={"ids": [40]})
+        assert result.data["values"] == [3 * step] and result.data["step"] == step
+
+    text = second["summary_text"]
+    header = next(line for line in text.splitlines() if line.startswith("FRD 선택 프레임="))
+    field = next(line for line in text.splitlines() if line.startswith("필드 DISP "))
+    summary = next(line for line in text.splitlines() if line.startswith("FRD 프레임 요약="))
+    for changed in (
+        {**default, "frame_index": 0},
+        {**first, "requested_frame_index": None},
+        {**second, "frame_index": 0, "requested_frame_index": 0},
+        {**second, "summary_text": text.replace('"step": 2', '"step": 1')},
+        {**second, "summary_text": text.replace('"max_displacement": 10.0', '"max_displacement": 5.0')},
+        {**second, "summary_text": text.replace(field, "")},
+        {**second, "summary_text": text.replace(summary, "")},
+        {**second, "summary_text": text + "\n" + header},
+        {**second, "summary_text": ""},
+    ):
+        case.ev = changed
+        d = _dispatcher(case)
+        assert not _describe(d)["query_field_supported"]
+        assert _query(d).status == "error"
+
+
 def test_policy_unit_and_basis_checks(tmp_path):
     case = _case(tmp_path / "unknown", units={})
     d = _dispatcher(case)

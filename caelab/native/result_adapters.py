@@ -14,6 +14,7 @@ from ..artifact_refs import (ArtifactRefV1, DatasetManifestV1, NumericResultV1, 
                              ResultRefV1, canonical_sha256, read_safe_npy_v2)
 from ..result_readers import ResultError, no_checkpoint
 from ..result_readers import opencourant_history, vtk_fields
+from ..result_summary import format_native_evidence
 from . import converters, operations, results
 from .operations import (_original_reader, artifact_path, decode_json, load_completed_operation, owning_store, read_object, resolve_result_ref,
                          sha256_file, verify_artifact, with_input_snapshot)
@@ -710,6 +711,31 @@ def _native_fields(reader, frame, grid, global_basis, check):
     return profiles
 
 
+def _verify_frd_selection(reader, evidence, frame, check):
+    """Match the saved FRD section, leaving the independent final DAT sample alone."""
+    idx = evidence["frame_index"]
+    if evidence.get("requested_frame_index") is None and idx != len(reader.frames) - 1:
+        raise ResultError("SOURCE_CHANGED", "default attachment does not select the final FRD frame")
+    native = reader.frames[idx]
+    ordinal = any(b.metadata["value"] <= a.metadata["value"] for a, b in zip(reader.frames, reader.frames[1:]))
+    coordinate = idx if ordinal else native.metadata["value"]
+    if frame.get("pvd_timestep") != coordinate:
+        raise ResultError("SOURCE_CHANGED", "native PVD coordinate differs from the FRD frame")
+    selected = {**native.metadata, "index": idx, "pvd_timestep": coordinate,
+                "fields": [results._field_metadata(field, reader.nodes, check) for field in native.fields],
+                "summary": results._summary(native, reader.nodes, check)}
+    expected = format_native_evidence(evidence, {"frames": [selected]})
+
+    def frd_section(text):
+        lines = text.splitlines() if isinstance(text, str) else []
+        markers = [i for i, line in enumerate(lines) if line.startswith("FRD ")]
+        return lines[markers[0]:markers[-1] + 1] if markers else []
+
+    stored = frd_section(evidence.get("summary_text"))
+    if not stored or stored != frd_section(expected):
+        raise ResultError("SOURCE_CHANGED", "saved FRD selection or summary disagrees with the attached frame")
+
+
 def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> PinnedVTU:
     """Verify the exact attached CCX frame without re-exporting FRD or scheduling a conversion."""
     idx = evidence.get("frame_index")
@@ -766,6 +792,7 @@ def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> Pin
         if (actual is None or type(actual) is not type(frame.get(key))
                 or actual != frame[key] or actual != native.metadata[key]):
             raise ResultError("SOURCE_CHANGED", "FRD, job and VTU frame coordinates disagree")
+    _verify_frd_selection(reader, evidence, frame, check)
     fields = _native_fields(reader, native, grid, _global_nodal_basis(source, job, check), check)
     for field in native.fields:
         if field.name in fields:
