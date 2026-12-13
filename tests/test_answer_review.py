@@ -234,10 +234,27 @@ def test_malformed_contents_do_not_leak_into_host_error():
         _evaluate(payload, context)
 
 
-def test_an_original_unknown_tag_cannot_be_replaced_by_another_review_source():
-    context, payload = _example("이론식입니다. [근거: invented:manual]")
+@pytest.mark.parametrize("bad", [
+    "[근거: invented:manual]", "[근거: invented]", "[근거: 999 N]", "[근거: ]", "[근거:]",
+    "[근거: " + _CID + " ]", "[근거: " + _CID, "[근거: 999 N [근거: " + _CID + "]]",
+])
+def test_an_original_unknown_tag_cannot_be_replaced_by_another_review_source(bad):
+    context, payload = _example("Load " + bad, "General guidance")
     result = _evaluate(payload, context)
     assert result["verdict"] == "insufficient" and result["claim_checks"][0]["support"] == "not_assessed"
+    assert "REVIEW_SOURCE_CITATION_UNVERIFIED" in result["limitations"]
+
+
+def test_bad_tag_cannot_be_split_between_parts_or_hidden_among_actual_ids():
+    answer = f"Load [근거: {_CID}] [근거: 999 N]"
+    context, payload = _example(answer)
+    cut = answer.index("999")
+    parts = payload["segments"][0]["parts"]
+    parts.append({**parts[0], "start": cut})
+    parts[0]["end"] = cut
+    result = _evaluate(payload, context)
+    assert result["verdict"] == "insufficient"
+    assert [c["support"] for c in result["claim_checks"]] == ["not_assessed", "not_assessed"]
     assert "REVIEW_SOURCE_CITATION_UNVERIFIED" in result["limitations"]
 
 
@@ -264,6 +281,43 @@ def test_literature_cannot_certify_a_measurement_or_an_unquoted_number(claim, bo
     context, payload = _example(claim, body=body)
     result = _evaluate(payload, context)
     assert result["verdict"] == "insufficient" and result["claim_checks"][0]["support"] == "not_assessed"
+    assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
+
+
+@pytest.mark.parametrize("original,fragment", [
+    ("-10 N", "10 N"), ("− 10 N", "10 N"), ("110 N", "10 N"), ("1.25", "1"),
+    ("1,245", "245"), ("0.1e-3 mm", "3 mm"), ("10 kN", "10"), ("2 N/mm²", "2 N"),
+])
+def test_partial_number_in_quote_cannot_change_the_value_or_unit(original, fragment):
+    body = f"🧮 Load = {original}."
+    context, payload = _example(f"Load = {fragment}.", body)
+    quote = payload["segments"][0]["parts"][0]["quoted_spans"][0]
+    start = body.index(fragment)
+    quote.update(start=start, end=start + len(fragment))
+    result = _evaluate(payload, context)
+    assert result["verdict"] == "insufficient" and result["coverage"]["complete"]
+    assert result["claim_checks"][0]["support"] == "not_assessed"
+    assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
+    context, payload = _example(f"Load = {original}.", body)
+    start = body.index(original)
+    payload["segments"][0]["parts"][0]["quoted_spans"][0].update(start=start, end=start + len(original))
+    assert _evaluate(payload, context)["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("number,split", [("20", 1), ("−20", 1), ("20 N", 2), ("2.0", 1)])
+def test_parts_cannot_split_an_answer_number_across_separate_evidence(number, split):
+    answer = f"Coefficient {number}."
+    context, payload = _example(answer, "A = 2 B = 0 C = 20")
+    parts = payload["segments"][0]["parts"]
+    cut = answer.index(number) + split
+    parts.append({**parts[0], "start": cut})
+    parts[0]["end"] = cut
+    if number == "20":
+        parts[0]["quoted_spans"] = [{"citation_id": _CID, "start": 0, "end": 5}]
+        parts[1]["quoted_spans"] = [{"citation_id": _CID, "start": 6, "end": 11}]
+    result = _evaluate(payload, context)
+    assert result["coverage"]["complete"] and result["verdict"] == "insufficient"
+    assert all(c["support"] == "not_assessed" for c in result["claim_checks"])
     assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
 
 

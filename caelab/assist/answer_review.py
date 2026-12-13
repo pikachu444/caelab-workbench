@@ -143,18 +143,18 @@ def _span(row, low, high):
 def _quotes(part, shown):
     ids = part["citation_ids"]
     _strings(ids, shown)
-    excerpts = []
     cited = set()
+    all_nonblank = True
     for quote in _array(part["quoted_spans"]):
         _fields(quote, "citation_id start end")
         cid = _text(quote["citation_id"])
         _require(cid in ids)
         start, end = _span(quote, 0, len(shown[cid]))
-        excerpt = shown[cid][start:end]
-        if excerpt.strip():
-            excerpts.append(excerpt)
+        if shown[cid][start:end].strip():
             cited.add(cid)
-    return excerpts, bool(ids) and cited == set(ids) and len(excerpts) == len(part["quoted_spans"])
+        else:
+            all_nonblank = False
+    return bool(ids) and all_nonblank and cited == set(ids)
 
 
 # A literature review may check constants and editions from the cited text.
@@ -166,28 +166,61 @@ _RESULT_CONTEXT = re.compile(
     r"|(?:이번|해당|현재|사용자|첨부)\s*(?:실행|모델|해석|결과|계산)|프레임\s*\d|실측|측정값|(?:해석|계산|시험)\s*결과",
     re.IGNORECASE,
 )
+_UNIT = (r"(?:[GMkcmnµμ]?(?:N|Pa|m|s|g|J|W|Hz)|°C|%)(?![A-Za-z])"
+         r"(?:\^?[+−-]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+)?")
 _NUMBER = re.compile(
-    r"[+−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eEdD][+-]?\d+)?"
-    r"(?:[ \t]*(?:[GMkcmnµμ]?(?:N|Pa|m|s|g|J|W|Hz)|°C|%)(?![A-Za-z]))?"
+    r"(?:[+−-][ \t]*)?(?:\d+(?:,\d{3})*(?:\.\d+)*|\.\d+)(?:[eEdD][+−-]?\d+)?"
+    rf"(?:[ \t]*{_UNIT}(?:[ \t]*[/·*][ \t]*{_UNIT})*)?"
 )
 
 
-def _needs_numeric_source(text, paragraph, excerpts):
-    values = _NUMBER.findall(text)
-    if not values:
-        return False
-    quoted = {"".join(number.split()) for excerpt in excerpts for number in _NUMBER.findall(excerpt)}
-    return bool(_RESULT_CONTEXT.search(paragraph)) or any("".join(v.split()) not in quoted for v in values)
+def _numbers_in(tokens, start, end):
+    """Return complete tokens only. Slicing before matching can turn -10 N into 10 N."""
+    values = set()
+    for token in tokens:
+        if token.start() >= end:
+            break
+        if token.end() <= start:
+            continue
+        if token.start() < start or token.end() > end:
+            return None
+        values.add("".join(token.group().split()))
+    return values
+
+
+def _needs_numeric_source(part, paragraph, numbers, source_numbers):
+    values = _numbers_in(numbers, part["start"], part["end"])
+    if values is None:
+        return True
+    quoted = set()
+    for quote in part["quoted_spans"]:
+        tokens = _numbers_in(source_numbers[quote["citation_id"]], quote["start"], quote["end"])
+        if tokens is None:
+            return True
+        quoted.update(tokens)
+    return (part["support"] == "supported" and bool(values)
+            and (bool(_RESULT_CONTEXT.search(paragraph)) or not values <= quoted))
 
 
 def _check_answer(payload, source, answer, shown, namespace, result):
     seen, covered, part_ids = set(), set(), {}
     checks = result["claim_checks"]
     allowed_nonclaims = True
-    # Keep Unicode offsets stable while excluding the digits of citation tags.
-    plain = re.sub(r"\[근거:[^\]\r\n]*\]", lambda m: " " * len(m[0]), answer)
+    invalid_tags = []
+
+    def mask_verified_tag(match):
+        # Only IDs actually delivered to the answer may hide digits. Keep
+        # malformed spans in the original coordinates even across claim cuts.
+        ids = extract_citations(match[0])
+        if len(ids) == 1 and ids[0] in shown:
+            return " " * len(match[0])
+        invalid_tags.append(match.span())
+        return match[0]
+
+    plain = re.sub(r"\[근거:[^\[\]\r\n]*\]?", mask_verified_tag, answer)
     plain = re.sub(r"(?m)^[ \t]*\d+[.)][ \t]+", lambda m: " " * len(m[0]), plain)
-    invalid_tags = set(extract_citations(answer)) - shown.keys()
+    numbers = tuple(_NUMBER.finditer(plain))
+    source_numbers = {key: tuple(_NUMBER.finditer(text)) for key, text in shown.items()}
     if invalid_tags:
         result["limitations"].append("REVIEW_SOURCE_CITATION_UNVERIFIED")
     for row in _array(payload["segments"]):
@@ -204,7 +237,7 @@ def _check_answer(payload, source, answer, shown, namespace, result):
             _text(part["reason"])
             support = part["support"]
             _require(support in ("supported", "contradicted", "not_assessed", "not_applicable"))
-            excerpts, valid = _quotes(part, shown)
+            valid = _quotes(part, shown)
             part_ids[sid, index] = None
             if part["kind"] == "nonclaim":
                 allowed_nonclaims &= (answer[start:end].strip() in _NONCLAIMS and support == "not_applicable"
@@ -216,9 +249,9 @@ def _check_answer(payload, source, answer, shown, namespace, result):
             reason = None
             if not valid or not plain[start:end].strip():
                 reason = "REVIEW_QUOTATION_MISSING"
-            elif invalid_tags.intersection(extract_citations(answer[start:end])):
+            elif any(a < end and b > start for a, b in invalid_tags):
                 reason = "REVIEW_SOURCE_CITATION_UNVERIFIED"
-            elif support == "supported" and _needs_numeric_source(plain[start:end], plain[low:high], excerpts):
+            elif _needs_numeric_source(part, plain[low:high], numbers, source_numbers):
                 reason = "REVIEW_NUMERIC_EVIDENCE_REQUIRED"
             if reason and support != "not_assessed":
                 support = "not_assessed"
