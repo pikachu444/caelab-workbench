@@ -20,6 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
+from ..result_readers import ResultError
 from . import dat_delivery, experts, literature_citations, literature_delivery, numeric_delivery, relevance
 from .contracts import (
     QUESTION_SCOPES,
@@ -738,6 +739,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
     context_ref = turn.get("request_context_ref")
     trace_ref = turn.get("tool_trace_ref")
     context = None
+    check = numeric_delivery.Checkpoint(check_cancelled)
     def report(key, error):
         detail = "파일 누락 또는 접근 실패" if isinstance(error, OSError) else str(error)
         issues.append(f"발언 {turn_id} {key} 무결성 확인 실패: {detail}")
@@ -868,7 +870,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
             numeric = numeric_delivery.verify(
                 asset_root, manifest, verified_events, context=context, policy=policy,
                 evidence=document["evidences"][turn["evidence_id"]], status=turn["status"],
-                rounds=turn["budget_used"]["rounds"], check_cancelled=check_cancelled,
+                rounds=turn["budget_used"]["rounds"], check_cancelled=check,
             )
             if contents is not None:
                 contents.update(numeric_delivery=manifest, numeric_citations=numeric)
@@ -903,7 +905,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
                     asset_root, turn_id, manifest, shown=stored_chunks, role_policy=context["role_policy"],
                     context_hash=(context.get("initial_request_context_ref") or context_ref)["sha256"],
                     index_sha256=context["index_sha256"], corpus_revision=context["corpus_revision"],
-                    check_cancelled=check_cancelled,
+                    check_cancelled=check,
                 )
                 if contents is not None:
                     contents["literature_citations"] = resolved
@@ -921,7 +923,10 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
         if contents is not None and not issues:
             contents.update(events=verified_events, chunks=stored_chunks)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        report("tool_trace_ref", error)
+        if (error is check.interrupted or isinstance(error, TimeoutError)
+                or contents is not None and not issues and isinstance(error, (numeric_delivery.NumericSourceError, ResultError))):
+            raise
+        report("numeric_delivery_ref" if isinstance(error, numeric_delivery.NumericSourceError) else "tool_trace_ref", error)
     return issues
 
 
@@ -1551,8 +1556,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 discussion.history = []
                 for prior_turn in history:
                     checkpoint("prep")
-                    if prior_turn.get("status") == "completed" and not _turn_artifact_issues(
-                        document, prior_turn, asset_root
+                    if discussion.allows_history_turn(prior_turn) and not _turn_artifact_issues(
+                        document, prior_turn, asset_root, check_cancelled=lambda: checkpoint("prep")
                     ):
                         discussion.history.append(prior_turn)
                 prompt = discussion.build_prompt(

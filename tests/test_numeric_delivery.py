@@ -174,15 +174,18 @@ def test_normalized_field_preserves_actual_selection_and_query(tmp_path, monkeyp
     assert next(e["call"] for e in trace["events"] if "numeric_offer" in e) == call.to_dict()
 
 
-def test_oversized_batch_failure_preserves_earlier_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prior_call", [False, True])
+def test_oversized_batch_failure_preserves_earlier_receipt(tmp_path, monkeypatch, prior_call):
     case = _case(tmp_path)
-    calls = [_step(_field()), _step(*[_field(str(index)) for index in range(4)])]
+    calls = [_step(_field())] if prior_call else []
+    calls.append(_step(*[_field(str(index)) for index in range(4)]))
     path, turn = _ask(case, monkeypatch, _ScriptedToolProvider(calls))
     assert turn["status"] == "failed"
     trace = _trace(path)
     assert any(e.get("requested_calls") == 4 and e["status"] == "budget_exhausted" for e in trace["events"])
-    assert len(trace["numeric_delivery"]["dispatches"]) == len(trace["numeric_delivery"]["deliveries"]) == 1
+    assert len(trace["numeric_delivery"]["dispatches"]) == len(trace["numeric_delivery"]["deliveries"]) == int(prior_call)
     assert not trace["numeric_citations"]
+    assert not discussions.discussion_issues(path)
 
 
 @pytest.mark.parametrize("scenario", ["never_requested", "wrong_tool", "duplicate_call", "masked", "aggregate", "v1"])
@@ -271,12 +274,14 @@ def test_tampered_wire_dispatch_round_and_identity_fail_even_with_rehashed_envel
                                        status="completed", rounds=2)
 
     for mutation in ("dispatch", "round", "tool", "position", "mask", "alias", "text", "missing",
-                     "order", "query", "bool_limit", "limit", "kind", "explicit_kind"):
+                     "order", "query", "bool_limit", "limit", "kind", "explicit_kind", "redirect"):
         manifest, events = deepcopy((trace["numeric_delivery"], trace["events"]))
         event, = [e for e in events if e["stage"] == "tool_dispatch"]
         record, = manifest["deliveries"]
         if mutation == "dispatch":
             event["call"]["arguments"]["selection"]["ids"][0] = 90
+        elif mutation == "redirect":
+            manifest["dispatches"][0]["record"]["display_ref"]["sha256"] = "1" * 64
         elif mutation in ("query", "bool_limit", "limit"):
             event["call"]["arguments"]["limit"] = {"query": 1, "bool_limit": True, "limit": 1001}[mutation]
         elif mutation in ("kind", "explicit_kind"):
@@ -303,11 +308,134 @@ def test_tampered_wire_dispatch_round_and_identity_fail_even_with_rehashed_envel
             manifest["wires"] = {digest: altered}
             record["wire_sha256"] = digest
             event["numeric_deliveries"] = [record]
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as failed:
             verify(manifest, events)
+        assert not isinstance(failed.value, numeric_delivery.NumericSourceError)
 
     # The outer artifact is bound into both the frozen pack and the trace.
     artifact = case.assets / turn["numeric_delivery_ref"]["path"]
     artifact.write_bytes(artifact.read_bytes() + b" ")
     with pytest.raises(ValueError):
         _trace(path)
+
+
+@pytest.mark.parametrize("target", ["display", "tool", "numeric", "job", "frd"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_or_altered_numeric_sources_do_not_erase_the_original_dialogue(
+        tmp_path, monkeypatch, target, missing):
+    case = _case(tmp_path)
+    path, turn = _ask(case, monkeypatch, _ScriptedToolProvider([_step(_field()), _final()]))
+    entry, = _trace(path)["numeric_citations"].values()
+    record = entry["record"]
+    source = record["source"]
+    receipt = source["source_result_ref"]["source_receipt_sha256"]
+    original = case.assets / case.ev["id"]
+    dep = {
+        "display": case.assets / record["display_ref"]["path"],
+        "tool": case.assets / source["tool_result_ref"]["path"],
+        "numeric": case.assets / source["numeric_result_ref"]["path"],
+        "job": original / "numeric" / receipt / "job.json",
+        "frd": original / "data/model.frd",
+    }[target]
+    before = path.read_bytes()
+    if missing:
+        dep.unlink()
+    else:
+        dep.write_bytes(dep.read_bytes() + b" ")
+    with pytest.raises(numeric_delivery.NumericSourceError) as failed:
+        _trace(path)
+    assert failed.value.availability == ("source_unavailable" if missing else "corrupt")
+    assert ("파일이 없어" if missing else "원래 기록과 달라") in str(failed.value)
+    assert str(tmp_path) not in str(failed.value)
+    issues = discussions.discussion_issues(path)
+    assert any("numeric_delivery_ref" in issue and str(failed.value) in issue for issue in issues)
+    assert discussions.load_discussion(path)["turns"][-1]["reply"] == turn["reply"]
+    assert path.read_bytes() == before
+
+
+def test_verify_preserves_policy_and_user_interrupts_and_checks_one_source_per_dispatch(tmp_path, monkeypatch):
+    from caelab.native import result_adapters
+    from caelab.result_readers import ResultError
+
+    case = _case(tmp_path)
+    more = ToolCallV1("explain", "evidence.describe", {"section": "summary"})
+    path, turn = _ask(case, monkeypatch, _ScriptedToolProvider([_step(_field()), _step(more), _final()]))
+    doc = discussions.load_discussion(path)
+    original = result_adapters.verify_archived_displacement
+    calls = []
+
+    def verify(*args, **kwargs):
+        calls.append(args[2].ref.component)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(result_adapters, "verify_archived_displacement", verify)
+    trace = _trace(path)
+    assert len(trace["numeric_delivery"]["deliveries"]) == 2 and calls == ["x"]
+    with pytest.raises(RuntimeError, match="취소"):
+        discussions.verified_turn_trace(doc, turn, case.assets, check_cancelled=lambda: True)
+
+    for failure in (RuntimeError("stop"), TimeoutError("timeout"), ValueError("cancel"), FileNotFoundError("stop")):
+        calls.clear()
+
+        def check():
+            if calls:
+                raise failure
+
+        with pytest.raises(type(failure)) as caught:
+            discussions.verified_turn_trace(doc, turn, case.assets, check_cancelled=check)
+        assert caught.value is failure and calls == ["x"]
+
+    def deny(*args, **kwargs):
+        raise ResultError("POLICY_DENIED", "operator not allowed", availability="corrupt")
+
+    monkeypatch.setattr(result_adapters, "verify_archived_displacement", deny)
+    with pytest.raises(ResultError) as denied:
+        _trace(path)
+    assert denied.value.code == "POLICY_DENIED"
+
+
+def test_numeric_receipts_only_apply_to_native_calculix_frames(tmp_path):
+    case = _case(tmp_path)
+    role = build_role_read_policy("interpretation", ("result_summary",))
+    assert numeric_delivery.enabled(case.ev, role)
+    for wrong in ({"solver_id": "opencourant"}, {"solver_id": ""}, {"frame_index": True},
+                  {"frame_index": None}, {"source_kind": "manual"}):
+        assert not numeric_delivery.enabled({**case.ev, **wrong}, role)
+
+
+@pytest.mark.parametrize("previous,current,include", [
+    ("interpretation", "interpretation", True),
+    ("next_test", "interpretation", True),  # this run has no solver log
+    ("convergence", "interpretation", False),  # the earlier turn included the model
+    ("interpretation", "theory", False),
+])
+def test_verify_only_eligible_history_and_keep_current_evidence(
+        tmp_path, monkeypatch, previous, current, include):
+    from caelab.native import result_adapters
+
+    case = _case(tmp_path)
+    provider = _ScriptedToolProvider([_step(_field()), _final(), _final()])
+    monkeypatch.setattr(discussions, "pin_knowledge_index", lambda **kw: None)
+    path, turn = _ask(case, monkeypatch, provider, template=previous)
+    assert turn["status"] == "completed"
+    assert _trace(path)["numeric_citations"]
+    calls = []
+    original = result_adapters.verify_archived_displacement
+
+    def observe(*args, **kwargs):
+        calls.append(args[2].ref.field_id)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(result_adapters, "verify_archived_displacement", observe)
+    doc = discussions.load_discussion(path)
+    new = discussions.ask_discussion(
+        path, "후속 질문", template_id=current, evidence_id=None if current == "theory" else case.ev["id"],
+        expected_revision=doc["revision"],
+    )
+    assert new["turns"][-1]["status"] == "completed", new["turns"][-1]["error"]
+    assert calls == (["DISP"] if include else [])
+    prompt = "\n".join(message["content"] for message in provider.seen_messages[-1])
+    assert ("측정값" in prompt) is include
+    assert "후속 질문" in prompt
+    assert (json.dumps(case.ev["summary_text"], ensure_ascii=False) in prompt) is (current != "theory")
+    assert new["turns"][0]["reply"] == turn["reply"]

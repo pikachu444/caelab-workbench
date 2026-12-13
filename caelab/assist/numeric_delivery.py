@@ -14,10 +14,38 @@ from .contracts import ROLE_POLICY_V2_ID
 from .query_tools import MAX_RESULT_CHARS, MAX_TOOL_ROUNDS, MAX_VALUES_LIMIT, normalize_tool_name
 
 
+class NumericSourceError(ValueError):
+    """A saved numeric dependency is missing or no longer matches its receipt."""
+
+    def __init__(self, availability):
+        self.availability = availability
+        super().__init__("보관된 수치 근거 파일이 없어 원래 값을 확인할 수 없습니다."
+                         if availability == "source_unavailable" else
+                         "보관된 수치 근거가 원래 기록과 달라 값을 확인할 수 없습니다.")
+
+
+class Checkpoint:
+    """Keep caller interrupts distinct from identically typed file/validation errors."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.interrupted = None
+
+    def __call__(self):
+        if self.callback is not None:
+            try:
+                if self.callback() is True:
+                    raise RuntimeError("근거 확인이 취소되었습니다.")
+            except Exception as error:
+                self.interrupted = error
+                raise
+
+
 def enabled(evidence, policy):
     return bool(
         evidence and evidence.get("source_kind") in ("run", "native_run") and evidence.get("run_id")
-        and type(evidence.get("frame_index")) is int and evidence["frame_index"] >= 0
+        and evidence.get("solver_id") == "calculix" and type(evidence.get("frame_index")) is int
+        and evidence["frame_index"] >= 0
         and policy.policy_id == ROLE_POLICY_V2_ID and "result_summary" in policy.allowed_evidence_sources
         and "evidence.query_field" in policy.allowed_query_tools
         and "selected-node-vector-v1" in policy.allowed_result_projections
@@ -59,15 +87,17 @@ def prepare(root, *, request_context_hash, role_policy_sha256, tool_result, proj
             check_cancelled):
     from .numeric_citations import build_record
 
+    check = Checkpoint(check_cancelled)
     try:
         record, display = build_record(
             root, request_context_hash=request_context_hash, role_policy_sha256=role_policy_sha256,
             tool_result=tool_result, projection=projection, evidence=evidence, run_store=run_store,
-            check_cancelled=check_cancelled,
+            check_cancelled=check,
         )
-    except TimeoutError:
-        raise
-    except (ValueError, OSError, ResultError):
+    except (ValueError, OSError) as error:
+        if (error is check.interrupted or isinstance(error, TimeoutError)
+                or isinstance(error, ResultError) and error.code == "POLICY_DENIED"):
+            raise
         # A diagnostic field query may still be useful without a provable citation.
         return None
     payload = _envelope(tool_result.to_dict(), _alias(record), display)
@@ -77,16 +107,16 @@ def prepare(root, *, request_context_hash, role_policy_sha256, tool_result, proj
     return Offer(record, wire, canonical_json_bytes(payload).decode())
 
 
-def _binding(record, envelope, call, index, step, wire_sha256):
+def _binding(record, call, index, step):
     return {"alias": _alias(record), "record_sha256": canonical_sha256(record, exclude_keys=()),
-            "query_sha256": canonical_sha256({"call": call, "dispatch_index": index, "round": step}, exclude_keys=()),
-            "envelope_sha256": canonical_sha256(envelope, exclude_keys=()), "wire_sha256": wire_sha256}
+            "query_sha256": canonical_sha256({"call": call, "dispatch_index": index, "round": step}, exclude_keys=())}
 
 
 def dispatch_binding(offer, call, index, step):
     # The ordinary JSON byte order cannot be reconstructed from canonical
     # artifacts. Pin it before the provider adapter receives the result.
-    return _binding(offer.record, json.loads(offer.wire), call.to_dict(), index, step, _sha(offer.wire))
+    return {**_binding(offer.record, call.to_dict(), index, step), "envelope_sha256": _sha(offer.canonical_wire),
+            "wire_sha256": _sha(offer.wire)}
 
 
 def capture(round_number, tools, dispatches, offers):
@@ -132,7 +162,7 @@ def _match_tool(tool, event, evidence, context_hash, ref):
     prov = tool["provenance"]
     if (event["status"] != "completed" or tool["status"] != "ok" or event["tool_status"] != tool["status"]
             or tool["error"] is not None or event["error"] is not None
-            or tool["limits"]["truncated"] is not False or canonical_json_bytes(data["validity"]) != b"[true]"
+            or tool["limits"]["truncated"] is not False or len(data["validity"]) != 1 or data["validity"][0] is not True
             or normalize_tool_name(call["tool_name"]) != "evidence.query_field"
             or not isinstance(call["call_id"], str) or not call["call_id"].strip() or call["call_id"] != tool["call_id"]
             or set(args) - {"dataset_id", "field_id", "component", "selection", "operator", "limit"}
@@ -174,27 +204,39 @@ def verify(root, manifest, events, *, context, policy, evidence, status, rounds,
             != canonical_json_bytes(positions)):
         raise ValueError("Numeric dispatch list differs from the trace")
     offered = {}
+    check = Checkpoint(check_cancelled)
     for i, entry in zip(positions, manifest["dispatches"]):
         from .numeric_citations import resolve_record
 
-        if check_cancelled is not None:
-            check_cancelled()
+        check()
         record = entry["record"]
         event = tools[i]
+        bound = event["numeric_offer"]
+        # Validate the locator's owner before interpreting a missing target as
+        # lost evidence. A changed record or a different query is not a loss.
+        if (set(entry) != {"dispatch_index", "record"}
+                or not re.fullmatch(r"[0-9a-f]{64}", bound["wire_sha256"])
+                or {k: v for k, v in bound.items() if k not in ("envelope_sha256", "wire_sha256")}
+                != _binding(record, event["call"], i, event["round"])):
+            raise ValueError("Numeric dispatch identity mismatch")
         try:
             display, tool = resolve_record(
                 root, record, request_context_hash=context_hash, role_policy_sha256=policy.policy_sha256,
-                evidence=evidence, check_cancelled=check_cancelled,
+                evidence=evidence, check_cancelled=check,
             )
-        except ResultError as error:
-            raise ValueError("Numeric source could not be verified") from error
+        except (FileNotFoundError, ValueError) as error:
+            if error is check.interrupted:
+                raise
+            if isinstance(error, ResultError):
+                if error.code == "POLICY_DENIED" or error.availability not in ("source_unavailable", "corrupt"):
+                    raise
+                raise NumericSourceError(error.availability) from error
+            raise NumericSourceError("source_unavailable" if isinstance(error, FileNotFoundError) else "corrupt") from error
         _match_tool(tool, event, evidence, context_hash, record["source"]["source_result_ref"])
         alias = _alias(record)
         payload = _envelope(tool, alias, display)
-        digest = event["numeric_offer"]["wire_sha256"]
-        if (set(entry) != {"dispatch_index", "record"} or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                or event["numeric_offer"] != _binding(record, payload, event["call"], i, event["round"], digest)):
-            raise ValueError("Numeric dispatch identity mismatch")
+        if bound["envelope_sha256"] != canonical_sha256(payload, exclude_keys=()):
+            raise ValueError("Numeric envelope identity mismatch")
         offered[i] = (alias, record, display, canonical_json_bytes(payload))
 
     calls = Counter(event["call"]["call_id"] for event in tools)

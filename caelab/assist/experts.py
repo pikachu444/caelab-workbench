@@ -667,6 +667,18 @@ class Discussion:
             raise ValueError("theory role cannot be used with case_analysis request_scope")
         return self.question_scope == "theory"
 
+    def allows_history_turn(self, turn) -> bool:
+        """Use the same role boundary before archived reads and prompt construction."""
+        if not isinstance(turn, dict) or turn.get("status") != "completed":
+            return False
+        sources = turn.get("evidence_sources")
+        if (not isinstance(sources, (list, tuple)) or not sources
+                or any(not isinstance(source, str) or source not in self.template.allowed_tools for source in sources)):
+            return False
+        return not self._is_theory_mode() or (
+            turn.get("question_scope") == "theory" and turn.get("evidence_id") is None
+        )
+
     def build_prompt(self, question: str, *, pinned_index: PinnedKnowledgeIndex | None = None,
                      cancel_event=None, deadline: float | None = None, dat_totals=None) -> str:
         self.knowledge_ids = []  # citations are checked against this request only
@@ -777,17 +789,10 @@ class Discussion:
             parts.extend(json.dumps(failure, ensure_ascii=False) for failure in failures)
         history = []
         for turn in self.history:
-            if not isinstance(turn, dict) or turn.get("status") != "completed":
-                continue
-            sources = turn.get("evidence_sources")
-            if (not isinstance(sources, (list, tuple)) or not sources
-                    or any(not isinstance(source, str) or source not in allowed_tools for source in sources)):
+            if not self.allows_history_turn(turn):
                 continue
             keys = ("question", "reply", "question_scope", "status")
-            if theory_mode:
-                if turn.get("question_scope") != "theory" or turn.get("evidence_id") is not None:
-                    continue
-            else:
+            if not theory_mode:
                 keys += ("evidence_id", "evidence_name", "run_id", "solver_id", "input_revision", "frame_index")
             history.append(json.dumps({key: turn.get(key) for key in keys}, ensure_ascii=False))
         if history:
