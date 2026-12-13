@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -14,7 +15,7 @@ from ..artifact_refs import (ArtifactRefV1, DatasetManifestV1, NumericResultV1, 
                              ResultRefV1, canonical_sha256, read_safe_npy_v2)
 from ..result_readers import ResultError, no_checkpoint
 from ..result_readers import opencourant_history, vtk_fields
-from ..result_summary import format_native_evidence
+from ..result_summary import finite_summary, format_native_evidence
 from . import converters, operations, results
 from .operations import (_original_reader, artifact_path, decode_json, load_completed_operation, owning_store, read_object, resolve_result_ref,
                          sha256_file, verify_artifact, with_input_snapshot)
@@ -577,11 +578,30 @@ def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live
 
 
 @dataclass(frozen=True)
-class PinnedVTU:
-    """One native frame and its immutable sources, held only for the current read."""
+class _PinnedRun:
     source: Path
     job: dict
     job_ref: ArtifactRefV1
+
+    def declared_unit(self, units):
+        symbol = units.get("symbol")
+        return (isinstance(symbol, str) and symbol.strip().casefold() not in ("", "unknown")
+                and isinstance(self.job.get("unit_source"), str)
+                and self.job["unit_source"].strip().casefold() not in ("", "unknown"))
+
+    def verify(self, check):
+        verify_artifact(self.source, self.job_ref, check=check)
+        sidecar = self.job["snapshot"].get("input_snapshot", {})
+        if sidecar and (sidecar.get("path") != operations.INPUT_SNAPSHOT
+                        or sha256_file(artifact_path(self.source, operations.INPUT_SNAPSHOT), check) != sidecar.get("sha256")):
+            raise ResultError("HASH_MISMATCH", "input snapshot changed")
+        operations.verify_original_decks(self.source, self.job, check)
+        check()
+
+
+@dataclass(frozen=True)
+class PinnedVTU(_PinnedRun):
+    """One native frame and its immutable sources, held only for the current read."""
     frd: ArtifactRefV1
     vtu: ArtifactRefV1
     asset_root: Path
@@ -599,11 +619,6 @@ class PinnedVTU:
     def coordinates(self):
         return {"frame_index": self.frame["frame_index"], **vtk_fields.sample_metadata(self.grid)}
 
-    def declared_unit(self, units):
-        symbol = units.get("symbol")
-        return (isinstance(symbol, str) and symbol.strip().casefold() not in ("", "unknown")
-                and str(self.job.get("unit_source") or "").strip().casefold() not in ("", "unknown"))
-
     @property
     def supports_norm(self):
         units = _unit(self.job, "length")
@@ -612,16 +627,11 @@ class PinnedVTU:
                      and tuple(units["components"]) == (units["symbol"],) * 3))
 
     def verify(self, check):
-        for ref in (self.job_ref, self.frd, self.vtu):
+        for ref in (self.frd, self.vtu):
             verify_artifact(self.source, ref, check=check)
         for ref in self.copies:
             verify_artifact(self.asset_root, ref, check=check)
-        sidecar = self.job["snapshot"].get("input_snapshot", {})
-        if sidecar and (sidecar.get("path") != operations.INPUT_SNAPSHOT
-                        or sha256_file(artifact_path(self.source, operations.INPUT_SNAPSHOT), check) != sidecar.get("sha256")):
-            raise ResultError("HASH_MISMATCH", "input snapshot changed")
-        operations.verify_original_decks(self.source, self.job, check)
-        check()
+        super().verify(check)
 
     def native_ref(self, field, component, selection):
         # The operation here is the real solver job. No POST operation or files are created.
@@ -736,21 +746,16 @@ def _verify_frd_selection(reader, evidence, frame, check):
         raise ResultError("SOURCE_CHANGED", "saved FRD selection or summary disagrees with the attached frame")
 
 
-def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> PinnedVTU:
-    """Verify the exact attached CCX frame without re-exporting FRD or scheduling a conversion."""
-    idx = evidence.get("frame_index")
-    requested = evidence.get("requested_frame_index")
-    if (asset_root is None or evidence.get("source_kind") not in {"native_run", "run"}
-            or evidence.get("solver_id") != "calculix" or type(idx) is not int or idx < 0
-            or requested is not None and (type(requested) is not int or requested != idx)
+def _pinned_run(store, evidence, asset_root, check):
+    check()
+    if (store is None or asset_root is None or evidence.get("source_kind") not in {"native_run", "run"}
+            or evidence.get("solver_id") != "calculix"
             or not isinstance(evidence.get("id"), str) or not re.fullmatch(r"[0-9a-f]{32}", evidence["id"])):
-        raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX frame")
+        raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX run")
     source, path, job = operations.source_record(store, evidence.get("run_id"), merge_snapshot=False)
     job_ref = operations.artifact(source, path, "source_receipt", "json", _NATIVE_PRODUCER, check=check)
     if (read_object(path) != job or job.get("state") != "completed" or evidence.get("process_state") != "completed"
             or type(job.get("returncode")) is not int or job["returncode"] != 0
-            or evidence.get("parse_state") not in ("readable", "partial")
-            or job.get("parse_state") not in ("readable", "partial")
             or any(job.get(key) != evidence.get(key)
                    for key in ("solver_id", "node_id", "input_revision", "units", "unit_source"))
             or not isinstance(evidence.get("input_manifest"), Mapping)
@@ -765,6 +770,20 @@ def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> Pin
             or any(snapshot.get("input_revision", job["input_revision"]) != job["input_revision"]
                    for snapshot in (job["snapshot"], evidence["input_manifest"]))):
         raise ResultError("SOURCE_CHANGED", "unverified solver input revision")
+    return _PinnedRun(source, job, job_ref)
+
+
+def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> PinnedVTU:
+    """Verify the exact attached CCX frame without re-exporting FRD or scheduling a conversion."""
+    idx = evidence.get("frame_index")
+    requested = evidence.get("requested_frame_index")
+    if (type(idx) is not int or idx < 0 or evidence.get("parse_state") not in ("readable", "partial")
+            or requested is not None and (type(requested) is not int or requested != idx)):
+        raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX frame")
+    pinned_run = _pinned_run(store, evidence, asset_root, check)
+    source, job, job_ref = pinned_run.source, pinned_run.job, pinned_run.job_ref
+    if job.get("parse_state") not in ("readable", "partial"):
+        raise ResultError("SOURCE_CHANGED", "unreadable native frame")
     result = job.get("result", {})
     frames = result.get("frames", [])
     matches = [item for item in frames if item.get("index") == idx]
@@ -903,3 +922,118 @@ def read_pinned_field(store, pinned, field, *, component, operator, selection, p
              **pinned.coordinates}
     counts = {"total": len(ids), "valid": len(valid), "expected": len(ids), "missing": len(ids) - len(valid)}
     return NumericResultV1(ref, values, None, (), counts, status, reason_codes=tuple(reasons), operator_provenance=audit)
+
+
+_DAT_SIZE_LIMIT = 32 * 1024 * 1024
+_DAT_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_DAT_AXIS_HEADER = re.compile(
+    r"(?:forces|total force)\s*\(\s*fx\s*,\s*fy\s*,\s*fz\s*\)"
+    r"|(?:displacements|total displacement)\s*\(\s*vx\s*,\s*vy\s*,\s*vz\s*\)", re.I)
+_DAT_BLOCK = re.compile(r"(.+?)\s+for set\s+([a-z0-9_][a-z0-9_.-]{0,79})\s+and time\s+"
+                        + _DAT_NUMBER, re.I | re.ASCII)
+_DAT_COORDINATE = re.compile(r"(?:S T E P\s+[0-9]+(?:\s+INCREMENT\s+[0-9]+)?|INCREMENT\s+[0-9]+)")
+_DAT_ROW = re.compile(rf"(?:[0-9]+\s+)?{_DAT_NUMBER}\s+{_DAT_NUMBER}\s+{_DAT_NUMBER}")
+
+
+def _check_dat_records(path, check):
+    """The general DAT reader tolerates ignored text. A verified total cannot."""
+    pending = False
+    in_block = False
+    with path.open(encoding="utf-8") as stream:
+        for number, raw in enumerate(stream):
+            if not number % 1024:
+                check()
+            if len(raw) > 1024:
+                raise ResultError("INVALID_DAT", "oversized DAT record")
+            if not raw.endswith("\n"):
+                raise ResultError("INCOMPLETE_DAT", "unterminated DAT record")
+            line = raw.strip()
+            if not line:
+                continue
+            if _DAT_COORDINATE.fullmatch(line):
+                pending = True
+                in_block = False
+            elif match := _DAT_BLOCK.fullmatch(line):
+                if not _DAT_AXIS_HEADER.fullmatch(match[1]):
+                    raise ResultError("UNSUPPORTED_DAT", "unverified DAT quantity or axes")
+                pending = False
+                in_block = True
+            elif not in_block or not _DAT_ROW.fullmatch(line):
+                raise ResultError("INVALID_DAT", "unrecognized DAT record")
+    if pending:
+        raise ResultError("INCOMPLETE_DAT", "final DAT frame has no data")
+
+
+def _bounded_dat_totals(pinned, evidence, dat, ref, units, check):
+    sets = {name: values["total_force"] for name, values in dat["sets"].items() if "total_force" in values}
+    if not sets:
+        raise ResultError("MISSING_TOTAL_FORCE", "no final DAT force totals")
+    count = len(sets)
+    output = {
+        "status": "verified", "source": "model.dat", "quantity": "total_force", "selection": "final_frame",
+        "evidence_id": evidence["id"], "run_id": pinned.job["id"], "frame": dat["frame"],
+        "units": {"symbol": units["symbol"], "dimension": "force"}, "unit_source": pinned.job["unit_source"],
+        "sets": {}, "counts": {"total": count, "valid": count, "returned": 0}, "truncated": True,
+        "dat_sha256": ref.sha256, "job_sha256": pinned.job_ref.sha256, "size_bytes": ref.size, "fit": False,
+    }
+    for name, values in sets.items():
+        check()
+        if len(output["sets"]) == 16:
+            break
+        output["sets"][name] = dict(zip(("x", "y", "z"), values, strict=True))
+        output["counts"]["returned"] = len(output["sets"])
+        output["truncated"] = len(output["sets"]) < count
+        if len(json.dumps(output, ensure_ascii=False, allow_nan=False)) > 4096:
+            del output["sets"][name]
+            output["counts"]["returned"] -= 1
+            output["truncated"] = True
+            break
+    if not output["sets"]:
+        raise ResultError("DAT_OUTPUT_LIMIT", "no complete set fits the evidence budget")
+    return output
+
+
+def pin_evidence_dat_totals(store, evidence, asset_root, *, check=no_checkpoint) -> dict:
+    """Read only original set totals from the last DAT frame, independently of FRD."""
+    try:
+        files = [item for item in evidence["files"] if item.get("role") == "dat"]
+        if len(files) != 1 or type(files[0].get("size")) is not int:
+            raise ResultError("MISSING_DATASET", "no unique attached DAT")
+        if files[0]["size"] >= _DAT_SIZE_LIMIT:
+            raise ResultError("DAT_SIZE_LIMIT_32_MIB", "DAT exceeds the verified reader budget")
+        pinned = _pinned_run(store, evidence, asset_root, check)
+        if artifact_path(pinned.source, "model.dat").stat().st_size >= _DAT_SIZE_LIMIT:
+            raise ResultError("DAT_SIZE_LIMIT_32_MIB", "DAT exceeds the verified reader budget")
+        ref, copy = _pinned_file(pinned.source, pinned.job, evidence, asset_root, "model.dat", "dat", check)
+        units = _unit(pinned.job, "force")
+        raw = pinned.job["units"].get("force")
+        if (not pinned.declared_unit(units)
+                or isinstance(raw, Mapping) and (raw.get("dimension", "force") != "force"
+                                                 or raw.get("unit", units["symbol"]) != units["symbol"])
+                or not re.fullmatch(r"[^\W\d_][\w./*^-]{0,31}", units["symbol"])
+                or "components" in units and units["components"] != [units["symbol"]] * 3):
+            raise ResultError("UNIT_UNKNOWN", "a consistent force unit is required")
+        path = artifact_path(asset_root, copy.path)
+        _check_dat_records(path, check)
+        dat = results._collect_dat(path, check)
+        if (dat["status"] != "readable" or dat["warnings"] or dat["unsupported_blocks"]
+                or not dat["frame"] or dat["frame"]["value"] is None):
+            raise ResultError("INVALID_DAT", "last DAT frame not fully readable")
+        if canonical_sha256(finite_summary(dat), exclude_keys=()) != canonical_sha256(
+                pinned.job["result"]["dat"], exclude_keys=()):
+            raise ResultError("SOURCE_CHANGED", "DAT differs from the solver receipt")
+        expected = format_native_evidence(evidence, {"dat": dat})
+        if ([line for line in expected.splitlines() if line.startswith("DAT ")] !=
+                [line for line in evidence["summary_text"].splitlines() if line.startswith("DAT ")]):
+            raise ResultError("SOURCE_CHANGED", "DAT differs from the attached summary")
+        output = _bounded_dat_totals(pinned, evidence, dat, ref, units, check)
+        verify_artifact(asset_root, copy, check=check)
+        verify_artifact(pinned.source, ref, check=check)
+        pinned.verify(check)
+        return output
+    except (TimeoutError, RuntimeError):
+        raise
+    except ResultError as exc:
+        return {"status": "unverified", "reason": exc.code}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError):
+        return {"status": "unverified", "reason": "INVALID_DAT"}

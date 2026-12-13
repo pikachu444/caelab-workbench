@@ -44,6 +44,12 @@ MAX_TOOL_CALLS_PER_ROUND = 3
 MAX_PROMPT_CHARS = 60_000
 MAX_RESULT_CHARS = 20_000
 MAX_VALUES_LIMIT = 1000
+_FILE_SOURCES = {
+    "input": "model_summary", "include": "model_summary",
+    "execution_input": "model_summary", "execution_include": "model_summary",
+    "dat": "result_summary", "frd": "result_summary", "exchange": "result_summary",
+    "log": "solver_log",
+}
 MAX_ACTION_MESSAGE_BYTES = 32 * 1024
 
 CANONICAL_TOOL_NAMES = (
@@ -110,7 +116,9 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
             "name": "evidence_describe",
             "description": (
                 "Describe attached analysis evidence metadata, units, files, "
-                "role-allowed excerpts, native_dataset and derived RunStore datasets."
+                "role-allowed excerpts, native_dataset and derived RunStore datasets. "
+                "For CalculiX set total_force use section=summary and read dat_totals.sets by x/y/z. "
+                "These are the last DAT frame's raw global force totals, independent of the selected FRD frame."
             ),
             "parameters": {
                 "type": "object",
@@ -132,7 +140,8 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
             "name": "evidence_query_field",
             "description": (
                 "Read nodal values on the exact attached CalculiX frame. Check evidence_describe "
-                "for native-vtu or a matching VTU-1 operation. Unknown units are diagnostic only."
+                "for native-vtu or a matching VTU-1 operation. Unknown units are diagnostic only. "
+                "This tool cannot read DAT set totals. Use evidence_describe(section=summary) for total_force."
             ),
             "parameters": {
                 "type": "object",
@@ -493,19 +502,41 @@ class QueryToolDispatcher:
             has_evidence=self.evidence is not None,
         )
 
-    def _base_provenance(self) -> dict[str, Any]:
+    def _allowed_files(self):
+        if self.question_scope != "case_analysis" or "evidence.describe" not in self.role_policy.allowed_query_tools:
+            return
+        allowed = self.role_policy.allowed_evidence_sources
+        for item in (self.evidence or {}).get("files", ()):
+            if (isinstance(item, Mapping) and isinstance(item.get("role"), str)
+                    and _FILE_SOURCES.get(item["role"]) in allowed):
+                yield item
+
+    def dat_totals(self, *, check: Callable[[], None]) -> dict:
+        """Verified final DAT set totals for the initial prompt and evidence.describe."""
         ev = self.evidence or {}
+        if (self.question_scope != "case_analysis" or "evidence.describe" not in self.role_policy.allowed_query_tools
+                or "result_summary" not in self.role_policy.allowed_evidence_sources
+                or ev.get("source_kind") not in {"native_run", "run"} or ev.get("solver_id") != "calculix"
+                or not any(item.get("role") == "dat" for item in self._allowed_files())):
+            return {}
+        check()
+        return result_adapters.pin_evidence_dat_totals(self._resolve_run_store(), ev, self.asset_root, check=check)
+
+    def _base_provenance(self) -> dict[str, Any]:
+        ev = (self.evidence or {}) if (self.question_scope == "case_analysis"
+                                       and "evidence.describe" in self.role_policy.allowed_query_tools) else {}
         source_hashes: dict[str, str] = {}
-        for item in ev.get("files", ()):
-            if isinstance(item, Mapping) and item.get("stored_path") and item.get("sha256"):
+        for item in self._allowed_files():
+            if item.get("stored_path") and item.get("sha256"):
                 source_hashes[str(item["stored_path"])] = str(item["sha256"])
         return {
             "request_context_hash": self.request_context_hash,
             "corpus_revision": self.corpus_revision,
             "source_hashes": source_hashes,
             "run_id": ev.get("run_id"),
-            "frame_index": ev.get("frame_index"),
-            "units": dict(ev.get("units", {})) if isinstance(ev.get("units"), Mapping) else {},
+            "frame_index": ev.get("frame_index") if "result_summary" in self.role_policy.allowed_evidence_sources else None,
+            "units": (dict(ev["units"]) if "result_summary" in self.role_policy.allowed_evidence_sources
+                      and isinstance(ev.get("units"), Mapping) else {}),
             "basis": None,
             "measure": None,
         }
@@ -601,9 +632,7 @@ class QueryToolDispatcher:
                     "현재 역할 정책에서는 해석 로그(log) 열람이 금지되어 있습니다.",
                     started,
                 )
-            if section == "summary" and not (
-                {"model_summary", "result_summary"} & set(self.role_policy.allowed_evidence_sources)
-            ):
+            if section in ("summary", "datasets") and "result_summary" not in self.role_policy.allowed_evidence_sources:
                 return self._deny(
                     call.call_id,
                     "현재 역할 정책에서는 요약 정보 열람이 금지되어 있습니다.",
@@ -911,12 +940,12 @@ class QueryToolDispatcher:
             "source_kind": ev.get("source_kind", "run"),
             "solver_id": ev.get("solver_id"),
             "run_id": ev.get("run_id"),
-            "frame_index": ev.get("frame_index"),
+            "frame_index": prov["frame_index"],
             "process_state": ev.get("process_state"),
             "parse_state": ev.get("parse_state"),
-            "units": dict(ev.get("units", {})) if isinstance(ev.get("units"), Mapping) else {},
-            "unit_source": ev.get("unit_source"),
-            "warnings": list(ev.get("warnings", ())),
+            "units": prov["units"],
+            "unit_source": ev.get("unit_source") if "result_summary" in allowed_sources else None,
+            "warnings": list(ev.get("warnings", ())) if "result_summary" in allowed_sources else [],
             "query_field_supported": False,
         }
         store = self._resolve_run_store() if "result_summary" in allowed_sources else None
@@ -949,9 +978,7 @@ class QueryToolDispatcher:
 
         if section in {"overview", "files"}:
             files_view = []
-            for item in ev.get("files", ()):
-                if not isinstance(item, Mapping):
-                    continue
+            for item in self._allowed_files():
                 files_view.append({
                     "role": item.get("role"),
                     "source_path": item.get("source_path"),
@@ -962,7 +989,10 @@ class QueryToolDispatcher:
                 })
             data["files"] = files_view
 
-        if section in {"overview", "summary"} and ({"model_summary", "result_summary"} & allowed_sources):
+        if section in {"overview", "summary"} and "result_summary" in allowed_sources:
+            if totals := self.dat_totals(check=check):
+                data["dat_totals"] = totals
+                truncated = bool(totals.get("truncated"))
             excerpt, cut = _truncate_text(str(ev.get("summary_text", "")), 6000)
             truncated = truncated or cut
             data["summary_text"] = excerpt
@@ -990,6 +1020,12 @@ class QueryToolDispatcher:
                 "run_id": ev.get("run_id"),
             }
         ]
+        if data.get("dat_totals", {}).get("status") == "verified":
+            totals = data["dat_totals"]
+            evidence_refs[0]["dat_totals"] = {
+                **{key: totals[key] for key in ("dat_sha256", "job_sha256", "frame", "units", "counts", "truncated")},
+                "sha256": canonical_sha256(totals, exclude_keys=()),
+            }
         return ToolResultV1(
             call_id=call.call_id,
             status="ok",
@@ -1042,6 +1078,13 @@ class QueryToolDispatcher:
             return self._error(call.call_id, "INVALID_ARGUMENTS", "dataset_id가 필요합니다.", started)
         if not isinstance(field_id, str) or not field_id.strip():
             return self._error(call.call_id, "INVALID_ARGUMENTS", "field_id가 필요합니다.", started)
+        if (field_id.strip().casefold() in ("total_force", "total force")
+                or dataset_id.strip().casefold() in ("dat", "model.dat")):
+            return self._error(
+                call.call_id, "UNSUPPORTED_FIELD",
+                "DAT 집합별 total_force는 evidence_describe(section=summary)의 dat_totals.sets에서 확인하세요.",
+                started,
+            )
 
         component = args.get("component")
         if component is not None and (not isinstance(component, str) or not component.strip()):
