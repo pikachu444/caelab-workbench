@@ -85,7 +85,7 @@ def _record(install, workspace, target):
     uninstaller = install / "unins000.exe"
     return {"directory": str(install), "workspace": str(workspace), "target": str(target),
             "icon": str(target), "arguments": "", "uninstall": str(uninstaller),
-            "command": f'"{uninstaller}"'}
+            "uninstall_arguments": "", "command": f'"{uninstaller}"'}
 
 
 def _package(identity):
@@ -93,11 +93,114 @@ def _package(identity):
             "inventory": [{"path": "CAELabWorkbench.exe", "bytes": 1, "sha256": "a" * 64}]}
 
 
+def _registration_fixture(tmp_path):
+    install = tmp_path / "CAELab 설치 검증 ԱԲ"
+    workspace = tmp_path / "Private profile" / lifecycle.WORKSPACE
+    workspace.mkdir(parents=True)
+    package = _package("b")
+    target = install / "payloads" / package["bundle_id"] / "CAELabWorkbench.exe"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"B")
+    package["inventory"][0]["sha256"] = archive._sha(target)
+    (install / "unins000.exe").write_bytes(b"mock uninstall")
+    return install, workspace, package, target
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Shell links and DOS path aliases")
+def test_unicode_shell_link_observation_round_trips_without_installing_or_touching_start_menu(tmp_path):
+    import ctypes
+    from ctypes import wintypes
+
+    install, workspace, package, target = _registration_fixture(tmp_path)
+    uninstall = install / "unins000.exe"
+    # Both shortcuts are test files in the temporary folder. Only the link
+    # reader runs here, never the hosted registry/Start Menu lookup.
+    group = tmp_path / "바로가기 ԱԲ"
+    group.mkdir()
+    script = r"""
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(1252)
+    $group = (Get-Location).Path
+    $folder = (New-Object -ComObject Shell.Application).NameSpace($group)
+    # CLSID_ShellLink and IPersistFile keep the test setup Unicode as well.
+    $linkType = [type]::GetTypeFromCLSID([guid]'00021401-0000-0000-C000-000000000046')
+    $save = [System.Runtime.InteropServices.ComTypes.IPersistFile].GetMethod('Save')
+    foreach ($name in 'CAELab Workbench.lnk', 'Uninstall CAELab Workbench.lnk') {
+        $path = [string](Join-Path $group $name)
+        $save.Invoke([Activator]::CreateInstance($linkType), @($path, $true))
+        $item = $folder.ParseName($name).GetLink
+        $item.Path = if ($name.StartsWith('Uninstall')) { $env:MOCK_REMOVE } else { $env:MOCK_APP }
+        $item.WorkingDirectory = $env:MOCK_WORKSPACE
+        $item.Save($path)
+    }
+    $registration = @{InstallLocation=$env:MOCK_DIR + '\'; DisplayIcon=$env:MOCK_APP;
+                      UninstallString='"' + $env:MOCK_REMOVE + '"'}
+    """ + lifecycle._READ_SHORTCUTS
+    env = lifecycle._isolated_env()
+    env.update(MOCK_APP=str(target), MOCK_REMOVE=str(uninstall), MOCK_DIR=str(install), MOCK_WORKSPACE=str(workspace))
+    raw = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                         env=env, cwd=group, capture_output=True, check=True, timeout=45).stdout
+    assert raw.isascii()
+    record = json.loads(raw)
+    assert lifecycle._active(record, install, workspace, package) == (target, uninstall.resolve(strict=True))
+    short = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    short.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    short.restype = wintypes.DWORD
+    for field in ("target", "workspace", "uninstall"):
+        buffer = ctypes.create_unicode_buffer(32768)
+        assert 0 < short(record[field], buffer, len(buffer)) < len(buffer)
+        record[field] = buffer.value
+    assert lifecycle._active(record, install, workspace, package) == (target, uninstall.resolve(strict=True))
+
+
+def test_registration_checks_each_private_field_and_rejects_ambiguous_values(tmp_path, monkeypatch):
+    install, workspace, package, target = _registration_fixture(tmp_path)
+    record = _record(install, workspace, target)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Private profile"))
+    record["workspace"] = r"%LOCALAPPDATA%\CAELAB\Workbench\Workspace"
+    assert lifecycle._active(record, install, workspace, package)[0] == target
+    record.update(directory="private-relative", workspace=r"%PRIVATE%\other", target=str(install / "??.exe"),
+                  arguments="private-value", icon=f'"{target}",1', command=f'"{install / "unins000.exe"}" /silent',
+                  uninstall=str(target), uninstall_arguments=None)
+    with pytest.raises(ValueError) as exc:
+        lifecycle._active(record, install, workspace, package)
+    message = str(exc.value)
+    for field in ("HKCU InstallLocation", "HKCU DisplayIcon", "HKCU UninstallString", "Start Menu WorkingDirectory",
+                  "Start Menu TargetPath", "Start Menu Arguments", "Start Menu uninstall TargetPath",
+                  "Start Menu uninstall Arguments"):
+        assert field in message
+    assert "private" not in message.casefold() and str(tmp_path) not in message
+    assert "lossy path encoding" in message and "unexpected environment token" in message
+
+
+def test_registration_rejects_redirects_missing_workspaces_and_wrong_uninstaller(tmp_path, monkeypatch):
+    install, workspace, package, target = _registration_fixture(tmp_path)
+    record = _record(install, workspace, target)
+    other = install / "unins001.exe"
+    other.write_bytes(b"other")
+    with pytest.raises(ValueError, match="UninstallString and Start Menu"):
+        lifecycle._active({**record, "command": f'"{other}"'}, install, workspace, package)
+    with pytest.raises(ValueError, match="WorkingDirectory: path does not exist"):
+        lifecycle._active({**record, "workspace": str(workspace / "missing")}, install, workspace, package)
+    original = archive._no_link_parents
+
+    def refuse(path):
+        if path == target:
+            raise ValueError("secret junction path")
+        original(path)
+
+    monkeypatch.setattr(archive, "_no_link_parents", refuse)
+    with pytest.raises(ValueError, match="Start Menu TargetPath: link, junction") as exc:
+        lifecycle._active(record, install, workspace, package)
+    assert "secret" not in str(exc.value)
+
+
 @pytest.mark.parametrize("field", ["directory", "workspace", "target", "icon", "arguments",
-                                   "uninstall", "command", "bytes"])
+                                   "uninstall", "uninstall_arguments", "command", "bytes"])
 def test_active_payload_requires_matching_hkcu_shortcuts_and_exact_bytes(tmp_path, field):
     install = tmp_path / "설치 시험"
     workspace = tmp_path / "작업 경로"
+    workspace.mkdir()
     package = _package("b")
     stale = install / "payloads" / ("a" * 64) / "CAELabWorkbench.exe"
     target = install / "payloads" / package["bundle_id"] / stale.name
