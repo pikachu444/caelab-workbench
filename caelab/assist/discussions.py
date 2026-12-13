@@ -1568,7 +1568,11 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         and re.search(r"변위|\bdisp(?:lacement)?s?\b|\bD[123]\b", question, re.I)
                         and re.search(r"[0-9]+\s*번?\s*(?:절점|노드)|(?:절점|노드|\bnode)\s*(?:번호|no\.?|id|#)?\s*[0-9]+",
                                       question, re.I)
-                        and not re.search(r"평균|최대|최소|모든|전체|크기|노름|범위|\b(?:mean|max|min|average|norm|all|magnitude)\b",
+                        # A hint is only useful for one node, never a list or a range.
+                        # Axis names such as D3 are not node numbers.
+                        and len(re.findall(r"(?<![A-Za-z0-9])[0-9]+", question)) == 1
+                        and not re.search(r"평균|최대|최소|모든|전체|크기|노름|범위|가장\s*(큰|작은)|"
+                                          r"\b(mean|max(imum)?|min(imum)?|average|norm|all|magnitude)\b",
                                           question, re.I)):
                     prompt += (
                         "\n\nFor a requested nodal displacement use the evidence_query_field tool. "

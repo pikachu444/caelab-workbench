@@ -95,11 +95,15 @@ def test_nodal_guidance_depends_on_question_and_does_not_create_tool_evidence(tm
     path = case.assets.parent / "discussion.json"
     doc = discussions.create_discussion(path)
     doc = discussions.attach_evidence(path, case.ev, expected_revision=doc["revision"])
-    provider = _ScriptedToolProvider([_final() for _ in range(4)])
+    provider = _ScriptedToolProvider([_final() for _ in range(8)])
     monkeypatch.setattr(experts, "get_provider", lambda *_: provider)
     for question, guided in (("40번 절점의 Z 방향 변위는?", True),
                              ("아까 해석에서 DAT 집합의 힘을 알려주세요.", False),
                              ("모든 절점 중 최대 변위는?", False),
+                             ("What is the maximum X displacement of node 40 and node 90?", False),
+                             ("What is the minimum displacement of node 40 and node 90?", False),
+                             ("40번 절점과 90번 절점 중 가장 큰 X 방향 변위는?", False),
+                             ("40~90번 절점의 D3 변위는?", False),
                              ("What is the displacement of node 90?", True)):
         doc = discussions.ask_discussion(path, question, evidence_id=case.ev["id"],
                                          template_id="interpretation", expected_revision=doc["revision"])
