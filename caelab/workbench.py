@@ -519,6 +519,14 @@ class Workbench:
         from .assist.discussions import review_proposal
         return review_proposal(path, proposal_id, **kwargs)
 
+    def review_expert_answer(self, path, source_turn_id, **kwargs):
+        from .assist.discussions import request_answer_review
+        return request_answer_review(path, source_turn_id, **kwargs)
+
+    def record_expert_review_decision(self, path, review_id, item_id, **kwargs):
+        from .assist.review_events import record_review_resolution, user_action
+        return record_review_resolution(path, review_id, item_id, actor=user_action(), **kwargs)
+
     def expert_discussion_issues(self, path, document=None):
         from .assist.discussions import discussion_issues
         return discussion_issues(path, document)

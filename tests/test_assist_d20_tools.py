@@ -630,6 +630,8 @@ def test_expert_window_d20_profile_provider_and_trace_dialog(tmp_path, monkeypat
 
         def _fake_dialog_exec(dlg):
             if dlg.objectName() == "expert_trace_dialog":
+                from trace_wait import wait_for_trace
+                wait_for_trace(dlg)
                 badge = dlg.findChild(QLabel, "trace_verification_badge")
                 detail = dlg.findChild(QPlainTextEdit, "trace_detail_view")
                 assert badge is not None and "contract-verified" in badge.text()
@@ -1977,6 +1979,8 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
     views = []
 
     def inspect(dialog):
+        from trace_wait import wait_for_trace
+        wait_for_trace(dialog)
         views.append((dialog.findChild(QLabel, "trace_verification_badge").text(),
                       dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText()))
         return QDialog.Accepted

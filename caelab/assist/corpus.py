@@ -11,7 +11,8 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -478,12 +479,24 @@ def _chunk_text_with_spans(
     return chunks
 
 
-def _pdf_page_texts(reader):
+def _pdf_page_texts(reader, *, check_cancelled=None):
     pages = []
     for page in reader.pages:
+        _check_cancel(check_cancelled)
         text = rag._clean_pdf_text(page.extract_text() or "")
         pages.append(text + "\n" if text and not text.endswith("\n") else text)
     return pages
+
+
+def _document_text(raw: bytes, *, pdf: bool, check_cancelled=None):
+    """One extraction convention for index validation and archived citations."""
+    if not pdf:
+        return raw.decode("utf-8"), None
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(raw))
+    pages = (_pdf_page_texts(reader) if check_cancelled is None
+             else _pdf_page_texts(reader, check_cancelled=check_cancelled))
+    return "".join(pages), (0, *accumulate(map(len, pages)))
 
 
 def _chunk_pdf_with_spans(
@@ -891,6 +904,36 @@ def _chunk_solver_scope(chunk: CorpusChunkSpec) -> tuple[str, ...]:
     return scope
 
 
+@dataclass(frozen=True, repr=False)
+class _SourcePin:
+    """Private locator for an already verified publication, never a current.json lookup."""
+    directory: Path
+    manifest: CorpusManifest
+    manifest_sha256: str
+    overlay_sha256: str | None
+    chunks: Mapping[str, CorpusChunkSpec]
+    sources: Mapping[str, CorpusSourceSpec]
+
+    def read(self, relative, digest):
+        # Recheck the digest directory and indexes/ itself (possible junctions)
+        # as well as the file. Do not persist these local paths in a discussion.
+        base = self.directory.parent
+        if base.name == "indexes":
+            base = base.parent
+        path = self.directory.relative_to(base) / relative
+        raw = _read_asset(base, path.as_posix())
+        if _sha256_bytes(raw) != digest:
+            raise ValueError("Pinned corpus material changed before citation capture")
+        return raw
+
+    def check_authority(self):
+        self.read("manifest.json", self.manifest_sha256)
+        if self.overlay_sha256:
+            self.read("reviews.json", self.overlay_sha256)
+        elif (self.directory / "reviews.json").exists():
+            raise ValueError("Pinned corpus review changed before citation capture")
+
+
 def load_corpus_bundle(root_or_index_dir: str | Path, *, with_vectors: bool | None = None,
                        check_cancelled=None) -> tuple[rag.HybridIndex, dict[str, Any]]:
     """Verify every file from a single published index and load that same snapshot."""
@@ -973,16 +1016,11 @@ def load_corpus_bundle(root_or_index_dir: str | Path, *, with_vectors: bool | No
             text = None
             page_offsets = None
             if packaged is not None:
-                if _is_paginated(source):
-                    from pypdf import PdfReader
-                    pages = _pdf_page_texts(PdfReader(io.BytesIO(packaged)))
-                    if page_count is not None and page_count != len(pages):
+                text, page_offsets = _document_text(packaged, pdf=_is_paginated(source))
+                if page_offsets is not None:
+                    if page_count is not None and page_count != len(page_offsets) - 1:
                         raise ValueError(f"PAGE_COUNT_MISMATCH: {source.source_id}")
-                    page_count = len(pages)
-                    text = "".join(pages)
-                    page_offsets = (0, *accumulate(map(len, pages)))
-                else:
-                    text = packaged.decode("utf-8")
+                    page_count = len(page_offsets) - 1
             source_texts[source.source_id] = (
                 page_count, text, _line_spans(text)[1:] if text is not None else None, page_offsets,
             )
@@ -1028,6 +1066,11 @@ def load_corpus_bundle(root_or_index_dir: str | Path, *, with_vectors: bool | No
     # A label alone cannot bind a source review to the bytes used by this turn.
     # In particular a local-only chunk without its original cannot qualify.
     overlay_sha = _sha256_bytes(files["reviews.json"]) if "reviews.json" in files else None
+    index._source_pin = _SourcePin(
+        index_dir, manifest, manifest_sha, overlay_sha,
+        MappingProxyType({c.citation: c.corpus_chunk for c in chunks}),
+        MappingProxyType({s.source_id: s for s in manifest.sources}),
+    )
     index.approved_sources = {
         source.source_id: {
             "source_id": source.source_id, "document_sha256": source.sha256,
