@@ -355,17 +355,19 @@ def _http_post_json(
 ) -> dict[str, Any]:
     """Bounded HTTP JSON POST helper enforcing monotonic remaining time and strict JSON decode."""
     _check_cancelled(check_cancelled)
-    remaining = 30.0
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise TimeoutError("provider HTTP budget exhausted")
     body = canonical_json_bytes(payload)
     req_headers = {"Content-Type": "application/json", **dict(headers)}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     opener = transport_urlopen or urllib.request.urlopen
+    remaining = 30.0
+    if deadline is not None:
+        # Subtracting the same clock tick after adding the budget can
+        # round up. Never extend a short final request to a minimum timeout.
+        remaining = min(deadline - time.monotonic(), PROVIDER_BUDGET_SECONDS)
+        if remaining <= 0.0:
+            raise TimeoutError("provider HTTP budget exhausted")
     try:
-        with opener(req, timeout=max(0.2, min(remaining, 300.0))) as resp:
+        with opener(req, timeout=remaining) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""

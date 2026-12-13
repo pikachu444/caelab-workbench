@@ -102,6 +102,28 @@ class _FakeHTTPResp:
         return False
 
 
+def test_http_transport_keeps_the_deadline_even_on_coarse_clocks(monkeypatch):
+    now = 470.007  # (now + 60) - now rounds up on an unchanged tick.
+    monkeypatch.setattr(provider_steps.time, "monotonic", lambda: now)
+    timeouts = []
+
+    def post(seconds):
+        def respond(req, timeout):
+            timeouts.append(timeout)
+            return _FakeHTTPResp({})
+
+        return provider_steps._http_post_json(
+            "http://localhost.invalid/v1", {}, headers={}, deadline=now + seconds,
+            transport_urlopen=respond,
+        )
+
+    post(60.0)
+    post(0.125)
+    with pytest.raises(TimeoutError):
+        post(0.0)
+    assert timeouts == [60.0, 0.125]
+
+
 class _ScriptedToolProvider(experts.ExpertProvider):
     id = "scripted_native"
     name = "스크립티드 도구 공급자"
