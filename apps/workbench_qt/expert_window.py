@@ -1169,6 +1169,12 @@ class ExpertWindow(QMainWindow):
         detail_view.setReadOnly(True)
         layout.addWidget(detail_view, 1)
 
+        from .expert_dat import DatComparison
+
+        comparison = DatComparison(dialog)
+        layout.addWidget(comparison)
+        pending_selection = None
+
         review_button = QPushButton('이 답변 검토 요청')
         review_button.setObjectName('request_answer_review')
         review_button.setToolTip('현재 공급자에 질문과 원답변, 당시 전달된 문헌만 한 번 더 보냅니다.')
@@ -1198,6 +1204,17 @@ class ExpertWindow(QMainWindow):
                 trace = {}
                 if turn.get('tool_trace_ref') or turn.get('provided_materials'):
                     trace = discussions.verified_turn_trace(document, turn, root)
+                if trace.get('dat_totals'):
+                    from caelab.native.result_adapters import verified_dat_rows
+                    from caelab.result_readers import ResultError
+
+                    # Answer-time delivery and today's archived file are two
+                    # different checks. Neither is the model's own citation.
+                    evidence = document['evidences'][turn['evidence_id']]
+                    try:
+                        trace['dat_rows'] = verified_dat_rows(evidence, root, trace['dat_totals'])
+                    except ResultError:
+                        trace['dat_rows'] = None
                 lines = []
                 if turn.get('question_scope') == 'theory' and turn.get('status') == 'completed':
                     lines = expert_reviews.details(document, root, turn, trace)
@@ -1227,6 +1244,7 @@ class ExpertWindow(QMainWindow):
             if not _current():
                 error = '대화가 변경되었습니다. 추적 창을 다시 열어 주세요.'
             if error is not None:
+                comparison.reset()
                 summary_label.setText('무결성 확인 실패')
                 detail_view.setPlainText(error)
             else:
@@ -1235,9 +1253,23 @@ class ExpertWindow(QMainWindow):
 
         timer.timeout.connect(_poll_trace)
 
+        def _compare():
+            nonlocal pending_selection
+            if running or not comparison.button.isEnabled():
+                return
+            pending_selection = comparison.selection()
+            comparison.setEnabled(False)
+            comparison.output.setText('첨부한 DAT 원문을 다시 확인하는 중입니다…')
+            dialog.setProperty('trace_loading', True)
+            _load()
+
+        comparison.requested.connect(_compare)
+
         def _render_turn(_idx=None):
-            nonlocal generation
+            nonlocal generation, pending_selection
             generation += 1
+            pending_selection = None
+            comparison.reset()
             detail_view.clear()
             for button in (review_button, respond, decide):
                 button.setVisible(False)
@@ -1310,10 +1342,22 @@ class ExpertWindow(QMainWindow):
                 lines.extend((f"[DAT 최종 프레임 · {coordinates}]",
                               f"  {totals['source']} · 공급자 요청 {', '.join(map(str, rounds))}회차",
                               f"  절점력 합계 원값 · {totals['units']['symbol']} · 집합 {counts['returned']}/{counts['total']}"))
+                rows = trace.get('dat_rows')
+                comparison.populate(rows, totals['units']['symbol'], pending_selection)
+                if rows:
+                    lines.append("  첨부한 DAT 원문과 대조했습니다. 아래 행 번호는 파일 첫 줄부터 셉니다.")
+                else:
+                    lines.append("  첨부한 DAT 원문을 확인할 수 없습니다. 당시 전달한 값만 표시합니다.")
                 for name, vector in totals['sets'].items():
                     components = '  '.join(f"{axis.upper()}={vector[axis]}" for axis in 'xyz')
                     lines.append(f"  {name}  {components}")
+                    if rows:
+                        row = rows[name]
+                        tokens = '  '.join(row['tokens'][axis] for axis in 'xyz')
+                        lines.append(f"    집합명 {row['header_line']}행 · 값 {row['value_line']}행 (X, Y, Z)")
+                        lines.append(f"    │ {tokens}")
                 lines.append(f"  SHA-256 {totals['dat_sha256']}")
+                lines.append("  집합 사이에 같은 절점이 있을 수 있습니다. 합산 전 집합 구성과 구속 조건을 확인하세요.")
                 lines.append('')
             lines.append('[검색 판정 (RetrievalDecisionV1)]')
             for dec in turn.get('retrieval_decisions') or []:
