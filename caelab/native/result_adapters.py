@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
-from ..artifact_refs import ArtifactRefV1, DatasetManifestV1, NumericResultV1, ResultRefV1, canonical_sha256, read_safe_npy_v2
+from ..artifact_refs import (ArtifactRefV1, DatasetManifestV1, NumericResultV1, ProducerIdentity,
+                             ResultRefV1, canonical_sha256, read_safe_npy_v2)
 from ..result_readers import ResultError, no_checkpoint
 from ..result_readers import opencourant_history, vtk_fields
-from . import converters
+from . import converters, operations, results
 from .operations import (_original_reader, artifact_path, decode_json, load_completed_operation, owning_store, read_object, resolve_result_ref,
                          sha256_file, verify_artifact, with_input_snapshot)
 from .run_store import RunStore
@@ -19,6 +22,8 @@ from .run_store import RunStore
 _SPATIAL_READERS = {"OC-ANIM-1": vtk_fields.read_vtk, "VTU-1": vtk_fields.read_vtu}
 _OPERATORS = {"identity", "values", "min", "max", "mean", "norm"}
 _CANONICAL_OPERATOR = {"id": "identity", "version": "1", "params": {}}
+NATIVE_VTU_ID = "native-vtu"
+_NATIVE_PRODUCER = ProducerIdentity("caelab.native.results", "1")
 
 
 def _completed(store, operation_id, source_run_id, check):
@@ -153,6 +158,12 @@ def make_result_ref(store: RunStore, source_run_id: str, operation_id: str, fram
     """Pin a user's exact frame, field and selection to the completed bundle."""
     store = owning_store(store)
     folder, receipt, dataset, _ = load_completed_operation(store, source_run_id, operation_id)
+    return _operation_ref(store, folder, receipt, dataset, frame_id, field_id, component=component,
+                          selection=selection, basis=basis, operator=operator, coverage=coverage)
+
+
+def _operation_ref(store, folder, receipt, dataset, frame_id, field_id, *, component=None, selection=None,
+                   basis=None, operator=None, coverage=None):
     _, location, native_basis, measure, shear, units, geometry, binding = _semantics(
         store, folder, receipt, dataset, frame_id, field_id, no_checkpoint)
     if binding is not None and component is None:
@@ -176,9 +187,9 @@ def make_result_ref(store: RunStore, source_run_id: str, operation_id: str, fram
     elif selection:
         raise ResultError("HASH_MISMATCH", "selection has no registered payload or inline IDs")
     return ResultRefV1(
-        source_run_id=source_run_id, source_node_id=receipt["source_node_id"],
+        source_run_id=receipt["source_run_id"], source_node_id=receipt["source_node_id"],
         source_receipt_sha256=receipt["source_receipt_sha256"],
-        source_receipt_ref=ArtifactRefV1.from_dict(receipt["source_receipt_ref"]), operation_id=operation_id,
+        source_receipt_ref=ArtifactRefV1.from_dict(receipt["source_receipt_ref"]), operation_id=receipt["id"],
         operation_manifest_sha256=canonical_sha256(receipt, exclude_keys=()), dataset_id=dataset.dataset_id,
         dataset_manifest_sha256=canonical_sha256(dataset.to_dict(), exclude_keys=()),
         source_artifacts=tuple(ArtifactRefV1.from_dict(item) for item in receipt["source_artifacts"]),
@@ -460,14 +471,7 @@ def _validate_semantics(ref, location, basis, measure, shear, units, geometry, b
         raise ResultError("OBSERVABLE_MISMATCH", "history column component")
 
 
-def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live_stale=None) -> NumericResultV1:
-    """Read the pinned numeric selection with the reference preserved verbatim."""
-    check = check_cancelled or no_checkpoint
-    if isinstance(ref, ResultRefV1) and not ref.eligibility.get("query", True):
-        raise ResultError("SEMANTIC_MISMATCH", "Quantity reference is not query-eligible")
-    store = owning_store(store)
-    resolved = resolve_result_ref(store, ref, check_cancelled=check, live_stale=live_stale)
-    folder, receipt, dataset = (resolved[key] for key in ("operation_dir", "operation", "dataset"))
+def _verified_reader(receipt, legacy_manifest, check):
     profile = receipt["adapter"]["id"]
     if receipt["adapter"]["version"] != "1" or profile not in {*_SPATIAL_READERS, "OC-TH4-1"}:
         raise ResultError("UNSUPPORTED_CAPABILITY", "unregistered numeric reader")
@@ -478,10 +482,22 @@ def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live
     if expected_reader is None and recorded:
         expected_reader = recorded[0]
     active_reader = converters.reader_code_sha256(profile, check)
-    original_reader = resolved["legacy_manifest"] and _original_reader(receipt)
+    original_reader = legacy_manifest and _original_reader(receipt)
     if (any(value != recorded[0] for value in recorded[1:])
             or not original_reader and active_reader != expected_reader):
         raise ResultError("HASH_MISMATCH", "active reader code differs from the operation receipt")
+    return profile, original_reader, active_reader, expected_reader
+
+
+def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live_stale=None) -> NumericResultV1:
+    """Read the pinned numeric selection with the reference preserved verbatim."""
+    check = check_cancelled or no_checkpoint
+    if isinstance(ref, ResultRefV1) and not ref.eligibility.get("query", True):
+        raise ResultError("SEMANTIC_MISMATCH", "Quantity reference is not query-eligible")
+    store = owning_store(store)
+    resolved = resolve_result_ref(store, ref, check_cancelled=check, live_stale=live_stale)
+    folder, receipt, dataset = (resolved[key] for key in ("operation_dir", "operation", "dataset"))
+    profile, original_reader, active_reader, expected_reader = _verified_reader(receipt, resolved["legacy_manifest"], check)
     item, location, basis, measure, shear, units, geometry, binding = _semantics(
         store, folder, receipt, dataset, ref.frame_id, ref.field_id, check)
     _validate_semantics(ref, location, basis, measure, shear, units, geometry, binding, item)
@@ -557,3 +573,306 @@ def read_result(store: RunStore, ref: ResultRefV1, *, check_cancelled=None, live
                            {"total": count, "valid": count - len(eroded), "expected": count,
                             "missing": len(eroded), "eroded": len(eroded)},
                            resolved["availability"], reason_codes=reason_codes, operator_provenance=audit)
+
+
+@dataclass(frozen=True)
+class PinnedVTU:
+    """One native frame and its immutable sources, held only for the current read."""
+    source: Path
+    job: dict
+    job_ref: ArtifactRefV1
+    frd: ArtifactRefV1
+    vtu: ArtifactRefV1
+    asset_root: Path
+    copies: tuple[ArtifactRefV1, ...]
+    grid: vtk_fields.FieldGrid
+    manifest: DatasetManifestV1
+    fields: dict
+
+    @property
+    def frame(self):
+        frame, = self.manifest.frames
+        return frame
+
+    @property
+    def coordinates(self):
+        return {"frame_index": self.frame["frame_index"], **vtk_fields.sample_metadata(self.grid)}
+
+    def declared_unit(self, units):
+        symbol = units.get("symbol")
+        return (isinstance(symbol, str) and symbol.strip().casefold() not in ("", "unknown")
+                and str(self.job.get("unit_source") or "").strip().casefold() not in ("", "unknown"))
+
+    @property
+    def supports_norm(self):
+        units = _unit(self.job, "length")
+        return ("DISP" in self.fields and self.declared_unit(units)
+                and ("components" not in units or isinstance(units["components"], (list, tuple))
+                     and tuple(units["components"]) == (units["symbol"],) * 3))
+
+    def verify(self, check):
+        for ref in (self.job_ref, self.frd, self.vtu):
+            verify_artifact(self.source, ref, check=check)
+        for ref in self.copies:
+            verify_artifact(self.asset_root, ref, check=check)
+        sidecar = self.job["snapshot"].get("input_snapshot", {})
+        if sidecar and (sidecar.get("path") != operations.INPUT_SNAPSHOT
+                        or sha256_file(artifact_path(self.source, operations.INPUT_SNAPSHOT), check) != sidecar.get("sha256")):
+            raise ResultError("HASH_MISMATCH", "input snapshot changed")
+        operations.verify_original_decks(self.source, self.job, check)
+        check()
+
+    def native_ref(self, field, component, selection):
+        # The operation here is the real solver job. No POST operation or files are created.
+        frame_id = self.frame["frame_id"]
+        _, location, basis, measure, shear, units, geometry, _ = _semantics(
+            None, self.source, self.job, self.manifest, frame_id, field, no_checkpoint)
+        if selection:
+            selection = {**selection, "revision_sha256": _selection_digest(selection, selection["ids"])}
+        return ResultRefV1(
+            source_run_id=self.job["id"], source_node_id=self.job["node_id"],
+            source_receipt_sha256=self.job_ref.sha256, source_receipt_ref=self.job_ref,
+            operation_id=self.job["id"], operation_manifest_sha256=self.job_ref.sha256,
+            dataset_id=NATIVE_VTU_ID, dataset_manifest_sha256=canonical_sha256(self.manifest.to_dict(), exclude_keys=()),
+            source_artifacts=(self.frd, self.vtu), frame_id=frame_id, field_id=field, component=component,
+            selection=selection, location=location, basis={"kind": basis}, measure=measure,
+            shear_convention=shear, units=units, geometry_state=geometry, operator=_CANONICAL_OPERATOR,
+            coverage={}, eligibility={"fit": False, "reason_codes": ["PROFILE_NOT_PHYSICALLY_VERIFIED"]})
+
+
+def _pinned_file(source, job, evidence, asset_root, relative, role, check):
+    path = artifact_path(source, relative)
+    ref = operations.artifact(source, path, role, path.suffix[1:], _NATIVE_PRODUCER, check=check)
+    stored = f"{evidence['id']}/data/{relative}"
+    copies = [item for item in evidence["files"] if item.get("stored_path") == stored]
+    if (len(copies) != 1 or copies[0].get("role") != role
+            or copies[0].get("verification") != "recorded_match" or copies[0].get("size") != ref.size
+            or any(copies[0].get(key) != ref.sha256 for key in ("sha256", "expected_sha256"))
+            or any(snapshot.get("artifacts", {}).get(relative) != ref.sha256
+                   or snapshot.get("outputs", {}).get(relative, ref.sha256) != ref.sha256
+                   for snapshot in (job["snapshot"], evidence["input_manifest"]))):
+        raise ResultError("HASH_MISMATCH", "attached file and native run disagree")
+    copy = replace(ref, path=stored)
+    verify_artifact(asset_root, copy, check=check)
+    return ref, copy
+
+
+def _global_nodal_basis(source, job, check):
+    # CCX *NODE FILE defaults to GLOBAL=YES. With a nodal transform and a
+    # local request anywhere (including inherited steps), the VTU alone
+    # cannot establish a common global basis for all nodes.
+    transform = local = False
+    for path in operations.snapshot_deck_paths(source, job):
+        with path.open("rb") as stream:
+            for index, raw in enumerate(stream):
+                if not index % 2048:
+                    check()
+                line = b"".join(raw.upper().split())
+                keyword, _, params = line.partition(b",")
+                transform |= keyword == b"*TRANSFORM"
+                if keyword in (b"*NODEFILE", b"*NODEOUTPUT"):
+                    local |= b"GLOBAL=NO" in params
+    return not (transform and local)
+
+
+def _native_fields(reader, frame, grid, global_basis, check):
+    """Verify native rows and component semantics before allowing the VTU calculator."""
+    if ("NativeNodeId" not in grid.point_data or not np.array_equal(grid.node_ids, list(reader.nodes))
+            or not np.array_equal(grid.points, list(reader.nodes.values()))):
+        raise ResultError("SOURCE_CHANGED", "FRD and VTU node identities disagree")
+    profiles = {}
+    nodal = vtk_fields.nodal_fields(grid)
+    for field in frame.fields:
+        check()
+        name = field.name
+        labels = tuple(item["name"] for item in field.stored)
+        if name not in nodal or field.result_type != 1 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
+            continue
+        if (len(labels) == 1 and field.stored[0]["type"] == 1
+                and not name.startswith(("2DELEM_", "3DELEM_"))):
+            projection = "selected-node-scalar-v1"
+        elif (global_basis and name == "DISP" and labels == ("D1", "D2", "D3")
+              and all(c["type"] == 2 and c["row"] == i and c["column"] == 0
+                      for i, c in enumerate(field.stored, 1))):
+            projection = "selected-node-vector-v1"
+        else:
+            continue
+        missing = [np.nan] * len(labels)
+        values = np.asarray([field.values.get(node, missing) for node in reader.nodes])
+        if (grid.component_names.get(name) != labels
+                or not np.array_equal(grid.point_data[name], values, equal_nan=True)
+                or not np.array_equal(vtk_fields.valid_field_rows(grid.point_data, name),
+                                      np.isfinite(values).all(axis=1))):
+            raise ResultError("HASH_MISMATCH", "FRD and VTU components or coverage disagree")
+        profiles[name] = {"projection": projection, "components": list(labels)}
+    if not profiles:
+        raise ResultError("UNSUPPORTED_FIELD", "no verified scalar or displacement samples")
+    return profiles
+
+
+def pin_evidence_vtu(store, evidence, asset_root, *, check=no_checkpoint) -> PinnedVTU:
+    """Verify the exact attached CCX frame without re-exporting FRD or scheduling a conversion."""
+    idx = evidence.get("frame_index")
+    requested = evidence.get("requested_frame_index")
+    if (asset_root is None or evidence.get("source_kind") not in {"native_run", "run"}
+            or evidence.get("solver_id") != "calculix" or type(idx) is not int or idx < 0
+            or requested is not None and (type(requested) is not int or requested != idx)
+            or not isinstance(evidence.get("id"), str) or not re.fullmatch(r"[0-9a-f]{32}", evidence["id"])):
+        raise ResultError("UNSUPPORTED_CAPABILITY", "no pinned native CalculiX frame")
+    source, path, job = operations.source_record(store, evidence.get("run_id"), merge_snapshot=False)
+    job_ref = operations.artifact(source, path, "source_receipt", "json", _NATIVE_PRODUCER, check=check)
+    if (read_object(path) != job or job.get("state") != "completed" or evidence.get("process_state") != "completed"
+            or type(job.get("returncode")) is not int or job["returncode"] != 0
+            or evidence.get("parse_state") not in ("readable", "partial")
+            or job.get("parse_state") not in ("readable", "partial")
+            or any(job.get(key) != evidence.get(key)
+                   for key in ("solver_id", "node_id", "input_revision", "units", "unit_source"))
+            or not isinstance(evidence.get("input_manifest"), Mapping)
+            or job["snapshot"].get("input_snapshot") != evidence["input_manifest"].get("input_snapshot")
+            or operations.source_fingerprint(job) != operations.source_fingerprint(
+                {**job, "snapshot": evidence["input_manifest"]})):
+        raise ResultError("SOURCE_CHANGED", "attached evidence and native run disagree")
+    job = with_input_snapshot(job, artifact_path(source, operations.INPUT_SNAPSHOT))
+    operations.verify_original_decks(source, job, check)
+    decks = list(operations._deck_entries(job["snapshot"]))
+    if (not decks or not job.get("input_revision") or decks[0]["source_sha256"] != job["input_revision"]
+            or any(snapshot.get("input_revision", job["input_revision"]) != job["input_revision"]
+                   for snapshot in (job["snapshot"], evidence["input_manifest"]))):
+        raise ResultError("SOURCE_CHANGED", "unverified solver input revision")
+    result = job.get("result", {})
+    frames = result.get("frames", [])
+    matches = [item for item in frames if item.get("index") == idx]
+    if len(matches) != 1 or any(type(item.get("index")) is not int for item in frames):
+        raise ResultError("MISSING_DATASET", "no unique native frame")
+    frame = matches[0]
+    relative = frame.get("vtu_file")
+    files = result.get("exchange_files", [])
+    if (not isinstance(relative, str) or not relative.endswith(".vtu")
+            or not isinstance(files, list) or files.count(relative) != 1
+            or sum(item.get("vtu_file") == relative for item in frames) != 1):
+        raise ResultError("MISSING_DATASET", "no unique VTU for this native frame")
+    frd, frd_copy = _pinned_file(source, job, evidence, asset_root, "model.frd", "frd", check)
+    vtu, vtu_copy = _pinned_file(source, job, evidence, asset_root, relative, "exchange", check)
+    with artifact_path(asset_root, frd_copy.path).open(encoding="utf-8") as stream:
+        reader = results._Reader(stream, check)
+        reader.read()
+    grid = vtk_fields.read_vtu(artifact_path(asset_root, vtu_copy.path), check_cancelled=check)
+    _, frame_index = vtk_fields._scalar(grid, "FrameIndex")
+    if idx >= len(reader.frames) or type(frame_index) is not int or frame_index != idx:
+        raise ResultError("SOURCE_CHANGED", "FRD and VTU frame indices disagree")
+    native = reader.frames[idx]
+    for key in ("step", "increment", "value", "analysis_type", "kode"):
+        _, actual = vtk_fields._scalar(grid, "Native_" + key)
+        if (actual is None or type(actual) is not type(frame.get(key))
+                or actual != frame[key] or actual != native.metadata[key]):
+            raise ResultError("SOURCE_CHANGED", "FRD, job and VTU frame coordinates disagree")
+    fields = _native_fields(reader, native, grid, _global_nodal_basis(source, job, check), check)
+    for field in native.fields:
+        if field.name in fields:
+            records = [item for item in frame.get("fields", ()) if item["name"] == field.name]
+            if (len(records) != 1 or records[0].get("components") != field.components
+                    or records[0].get("result_type") != field.result_type):
+                raise ResultError("SOURCE_CHANGED", "native field registration and FRD disagree")
+    item = {"frame_id": relative, "frame_index": idx, "artifact_ref": vtu.to_dict(),
+            **vtk_fields.sample_metadata(grid), "time": grid.time, "geometry_state": "reference",
+            "fields": sorted(fields), "element_fields": []}
+    manifest = DatasetManifestV1(NATIVE_VTU_ID, "field", frames=(item,))
+    pinned = PinnedVTU(source, job, job_ref, frd, vtu, asset_root, (frd_copy, vtu_copy), grid, manifest, fields)
+    pinned.verify(check)
+    return pinned
+
+
+def matching_vtu_frame(pinned, receipt, dataset, *, check=no_checkpoint):
+    """Resolve a converted VTU by source path and bytes, never by dataset order."""
+    native = pinned.frame
+    sources = [item for item in receipt["source_artifacts"] if item["path"] == pinned.vtu.path]
+    matches = [frame for frame in dataset.frames if frame["artifact_ref"]["sha256"] == pinned.vtu.sha256]
+    if (receipt["adapter"]["id"] != "VTU-1" or dataset.dataset_kind != "field"
+            or receipt["source_run_id"] != pinned.job["id"] or receipt["source_node_id"] != pinned.job["node_id"]
+            or receipt["units"] != pinned.job["units"]
+            or len(sources) != 1 or sources[0]["sha256"] != pinned.vtu.sha256 or sources[0]["role"] != "frame_input"
+            or len(matches) != 1):
+        raise ResultError("OBSERVABLE_MISMATCH", "dataset does not contain the exact attached VTU")
+    item = matches[0]
+    aliases = {pinned.vtu.path, Path(pinned.vtu.path).name, str(native["frame_index"])}
+    if (item["frame_id"] not in aliases or sum(frame["frame_id"] in aliases for frame in dataset.frames) != 1
+            or item["geometry_state"] != "reference" or item["time"] != native["time"]
+            or any(item.get(k) != value or type(item.get(k)) is not type(value)
+                   for k, value in vtk_fields.sample_metadata(pinned.grid).items())
+            or not set(pinned.fields).issubset(item["fields"])):
+        raise ResultError("OBSERVABLE_MISMATCH", "dataset frame differs from the attached native coordinates")
+    _verified_reader(receipt, operations._completed_manifest(receipt)[1] is None, check)
+    return item["frame_id"]
+
+
+def read_pinned_field(store, pinned, field, *, component, operator, selection, projections,
+                      operation_id=None, check=no_checkpoint) -> NumericResultV1:
+    """Read only verified native nodal values, retaining IDs and missing rows."""
+    check()
+    profile = pinned.fields.get(field)
+    if not profile or operator not in _OPERATORS:
+        raise ResultError("UNSUPPORTED_FIELD", "unsupported nodal field or operator")
+    if profile["projection"] not in projections:
+        raise ResultError("POLICY_DENIED", "nodal projection is not allowed")
+    vector = len(profile["components"]) == 3
+    if operator == "norm":
+        if not vector or component != "vector":
+            raise ResultError("UNSUPPORTED_OBSERVABLE", "norm requires the verified vector component")
+    elif (vector and (component or "").casefold() not in {"x", "y", "z", "d1", "d2", "d3"}
+          or not vector and component is not None):
+        raise ResultError("UNSUPPORTED_FIELD", "select a single stored component")
+    if operation_id is None:
+        base = pinned.native_ref(field, component, selection)
+        status = "stale" if pinned.job.get("stale") else "available"
+    else:
+        folder, receipt, dataset, stale = load_completed_operation(store, pinned.job["id"], operation_id, check=check)
+        frame_id = matching_vtu_frame(pinned, receipt, dataset, check=check)
+        base = _operation_ref(store, folder, receipt, dataset, frame_id, field, component=component,
+                              selection=selection)
+        status = "stale" if stale else "available"
+    op = "identity" if operator == "values" else operator
+    ref = base.with_operator({"id": op, "version": "1", "params": {}})
+    grid = pinned.grid
+    rows = dict(zip(map(int, grid.node_ids), vtk_fields.valid_field_rows(grid.point_data, field)))
+    ids = selection.get("ids", list(rows))
+    if (not ids or any(type(node) is not int or node not in rows for node in ids) or len(set(ids)) != len(ids)):
+        raise ResultError("OBSERVABLE_MISMATCH", "unknown, invalid or repeated node IDs")
+    valid = [node for node in ids if rows[node]]
+    aggregate = op in {"min", "max", "mean"}
+    if not valid and aggregate:
+        raise ResultError("COVERAGE_INCOMPLETE", "no finite samples for this aggregate")
+    units = ref.units
+    if op == "norm" and not pinned.supports_norm:
+        raise ResultError("UNIT_UNKNOWN", "norm requires three matching component units")
+    values = ()
+    if valid:
+        result, entities = vtk_fields.query_field(
+            grid, field, ids=valid, component=None if op == "norm" else component, operator=op,
+            basis=ref.basis["kind"], units={"unit": units["symbol"], "components": units.get("components")},
+            check_cancelled=check)
+        values = tuple(map(float, np.ravel(result)))
+        if tuple(valid) != entities or len(values) != (1 if aggregate else len(valid)):
+            raise ResultError("OBSERVABLE_MISMATCH", "nodal values and selected IDs disagree")
+    if not aggregate:
+        by_id = dict(zip(valid, values))
+        values = tuple(by_id.get(node) for node in ids)
+    if operation_id is not None:
+        resolve_result_ref(store, ref, check_cancelled=check)
+    pinned.verify(check)
+    reasons = []
+    if not pinned.declared_unit(units):
+        reasons.append("UNIT_UNKNOWN")
+    if ref.measure == "unknown":
+        reasons.append("MEASURE_UNKNOWN")
+    if len(valid) != len(ids):
+        reasons.append("COVERAGE_INCOMPLETE")
+    base_hash = canonical_sha256(base.to_dict(), exclude_keys=())
+    requested_hash = canonical_sha256(ref.to_dict(), exclude_keys=())
+    audit = {"id": op, "version": "1", "params": {}, "base_quantity_ref_sha256": base_hash,
+             "requested_quantity_ref_sha256": requested_hash, "base_ref_sha256": base_hash,
+             "requested_ref_sha256": requested_hash, "entity_ids": [] if aggregate else ids,
+             "frd_sha256": pinned.frd.sha256,
+             "vtu_sha256": pinned.vtu.sha256, "job_sha256": pinned.job_ref.sha256,
+             **pinned.coordinates}
+    counts = {"total": len(ids), "valid": len(valid), "expected": len(ids), "missing": len(ids) - len(valid)}
+    return NumericResultV1(ref, values, None, (), counts, status, reason_codes=tuple(reasons), operator_provenance=audit)

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -109,7 +110,7 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
             "name": "evidence_describe",
             "description": (
                 "Describe attached analysis evidence metadata, units, files, "
-                "role-allowed excerpts, and derived RunStore datasets."
+                "role-allowed excerpts, native_dataset and derived RunStore datasets."
             ),
             "parameters": {
                 "type": "object",
@@ -130,36 +131,38 @@ _DECLARED_TOOLS: tuple[dict[str, Any], ...] = (
         "function": {
             "name": "evidence_query_field",
             "description": (
-                "Read verified quantitative values from a RunStore derived dataset "
-                "(OC-ANIM-1, VTU-1, OC-TH4-1) using pinned ResultRefV1 semantics."
+                "Read nodal values on the exact attached CalculiX frame. Check evidence_describe "
+                "for native-vtu or a matching VTU-1 operation. Unknown units are diagnostic only."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "dataset_id": {
                         "type": "string",
-                        "description": "Derived operation or dataset identifier returned by evidence_describe.",
+                        "description": "native-vtu or a queryable operation or dataset ID from evidence_describe.",
                     },
                     "field_id": {
                         "type": "string",
                         "description": "Physical field identifier present in the dataset.",
                     },
-                    "frame_id": {
-                        "type": "string",
-                        "description": "Optional frame identifier (e.g. 'frame-0001').",
-                    },
                     "component": {
                         "type": "string",
-                        "description": "Optional tensor/vector component (e.g. 'magnitude', 'x', 'mises').",
+                        "description": "DISP axis x/y/z or D1/D2/D3. Use vector for norm. Omit for scalars.",
                     },
                     "operator": {
                         "type": "string",
-                        "enum": ["values", "identity", "norm", "max", "min", "mean", "curve_extract"],
-                        "description": "Validated query operator (default 'values' or 'curve_extract').",
+                        "enum": ["values", "identity", "norm", "max", "min", "mean"],
+                        "description": "Default values. Mean is the arithmetic mean of finite nodal values.",
                     },
                     "selection": {
                         "type": "object",
-                        "description": "Optional node/element selection mapping.",
+                        "properties": {
+                            "ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
+                            "kind": {"type": "string", "enum": ["node_ids"]},
+                        },
+                        "required": ["ids"],
+                        "additionalProperties": False,
+                        "description": "Optional original node IDs. Omit to use all nodes.",
                     },
                     "limit": {
                         "type": "integer",
@@ -354,6 +357,9 @@ class ToolResultV1:
             data = dict(data)
             if isinstance(data.get("values"), list) and len(data["values"]) > 50:
                 data["values"] = data["values"][:50]
+                for key in ("entity_ids", "validity"):
+                    if isinstance(data.get(key), list):
+                        data[key] = data[key][:50]
                 if isinstance(data.get("sample_coordinates"), list):
                     data["sample_coordinates"] = data["sample_coordinates"][:50]
             if isinstance(data.get("hits"), list):
@@ -432,7 +438,8 @@ def filter_tool_declarations(
             {"model_summary", "result_summary", "solver_log"} & allowed_sources
         ):
             allowed_wire.add(WIRE_TOOL_NAMES["evidence.describe"])
-        if "evidence.query_field" in allowed_tools and "result_summary" in allowed_sources:
+        if ("evidence.query_field" in allowed_tools and "result_summary" in allowed_sources
+                and role_policy.allowed_result_projections):
             allowed_wire.add(WIRE_TOOL_NAMES["evidence.query_field"])
     return [
         dict(decl)
@@ -624,7 +631,9 @@ class QueryToolDispatcher:
                     call, started, deadline=deadline, check_cancelled=check_cancelled
                 )
             if canonical == "evidence.describe":
-                return self._exec_evidence_describe(call, started)
+                return self._exec_evidence_describe(
+                    call, started, check=lambda: _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
+                )
             return self._exec_evidence_query_field(
                 call, started, deadline=deadline, check_cancelled=check_cancelled
             )
@@ -875,7 +884,7 @@ class QueryToolDispatcher:
             elapsed_ms=(time.monotonic() - started) * 1000.0,
         )
 
-    def _exec_evidence_describe(self, call: ToolCallV1, started: float) -> ToolResultV1:
+    def _exec_evidence_describe(self, call: ToolCallV1, started: float, *, check) -> ToolResultV1:
         args = call.arguments
         extra = set(args) - {"section"}
         if extra:
@@ -908,12 +917,35 @@ class QueryToolDispatcher:
             "units": dict(ev.get("units", {})) if isinstance(ev.get("units"), Mapping) else {},
             "unit_source": ev.get("unit_source"),
             "warnings": list(ev.get("warnings", ())),
-            "query_field_supported": ev.get("source_kind") in {"native_run", "run"} and bool(ev.get("run_id")),
+            "query_field_supported": False,
         }
+        store = self._resolve_run_store() if "result_summary" in allowed_sources else None
+        pinned = None
+        if ("evidence.query_field" in self.role_policy.allowed_query_tools
+                and self.role_policy.allowed_result_projections and store is not None):
+            try:
+                pinned = result_adapters.pin_evidence_vtu(store, ev, self.asset_root, check=check)
+                fields = {key: value for key, value in pinned.fields.items()
+                          if value["projection"] in self.role_policy.allowed_result_projections}
+                if fields:
+                    data["query_field_supported"] = True
+                    data["native_dataset"] = {
+                        "dataset_id": result_adapters.NATIVE_VTU_ID, "dataset_kind": "field",
+                        "frame_id": pinned.vtu.path, "fields": fields, "selection_kind": "node_ids",
+                        "operators": ["values", "min", "max", "mean"],
+                        "frd_sha256": pinned.frd.sha256, "fit": False,
+                        "vtu_sha256": pinned.vtu.sha256, "job_sha256": pinned.job_ref.sha256,
+                        **pinned.coordinates,
+                    }
+                    if "DISP" in fields and pinned.supports_norm:
+                        data["native_dataset"]["operators"].append("norm")
+                        data["native_dataset"]["norm_component"] = "vector"
+            except ResultError as exc:
+                data["query_field_reason"] = exc.code
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
+                data["query_field_reason"] = "INVALID_DATASET"
         if not data["query_field_supported"]:
-            data["query_field_reason"] = (
-                "수동 첨부 파일 또는 실행 ID가 없는 근거는 정밀 필드 조회(evidence.query_field)를 지원하지 않습니다."
-            )
+            data.setdefault("query_field_reason", "UNSUPPORTED_CAPABILITY")
 
         if section in {"overview", "files"}:
             files_view = []
@@ -946,10 +978,9 @@ class QueryToolDispatcher:
             data["log_tail"] = excerpt
 
         if section in {"overview", "datasets"} and "result_summary" in allowed_sources:
-            datasets = self._list_derived_datasets()
-            data["derived_datasets"] = datasets
-            if not datasets and data["query_field_supported"]:
-                data["derived_datasets_notice"] = "완료된 RunStore 파생 결과(.derived)가 아직 없습니다."
+            data["derived_datasets"] = self._list_derived_datasets(
+                store, pinned if data["query_field_supported"] else None, check
+            )
 
         evidence_refs = [
             {
@@ -979,7 +1010,7 @@ class QueryToolDispatcher:
         check_cancelled: Callable[[], Any] | None,
     ) -> ToolResultV1:
         args = call.arguments
-        allowed_keys = {"dataset_id", "field_id", "frame_id", "component", "operator", "selection", "limit"}
+        allowed_keys = {"dataset_id", "field_id", "component", "operator", "selection", "limit"}
         extra = set(args) - allowed_keys
         if extra:
             return self._error(
@@ -1012,126 +1043,91 @@ class QueryToolDispatcher:
         if not isinstance(field_id, str) or not field_id.strip():
             return self._error(call.call_id, "INVALID_ARGUMENTS", "field_id가 필요합니다.", started)
 
-        frame_id = args.get("frame_id")
-        if frame_id is not None and (not isinstance(frame_id, str) or not frame_id.strip()):
-            return self._error(call.call_id, "INVALID_ARGUMENTS", "frame_id는 비어 있지 않은 문자열이어야 합니다.", started)
-
         component = args.get("component")
         if component is not None and (not isinstance(component, str) or not component.strip()):
             return self._error(call.call_id, "INVALID_ARGUMENTS", "component는 비어 있지 않은 문자열이어야 합니다.", started)
 
         operator = args.get("operator", "values")
         if not isinstance(operator, str) or operator not in {
-            "values", "identity", "norm", "max", "min", "mean", "curve_extract",
+            "values", "identity", "norm", "max", "min", "mean",
         }:
             return self._error(call.call_id, "INVALID_ARGUMENTS", f"지원하지 않는 operator입니다: {operator!r}", started)
 
-        selection = args.get("selection")
-        if selection is not None and not isinstance(selection, Mapping):
-            return self._error(call.call_id, "INVALID_ARGUMENTS", "selection은 JSON 객체여야 합니다.", started)
+        selection = args.get("selection", {})
+        if "selection" in args and (
+            not isinstance(selection, Mapping) or set(selection) - {"kind", "ids"}
+            or selection.get("kind", "node_ids") != "node_ids"
+            or not isinstance(selection.get("ids"), list) or not selection["ids"]
+            or any(type(node) is not int or node <= 0 for node in selection["ids"])
+            or len(set(selection["ids"])) != len(selection["ids"])
+        ):
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "selection.ids에는 중복 없는 절점 번호가 필요합니다.", started)
+        cap = args.get("limit", 200)
+        if not _is_plain_int(cap) or not 1 <= cap <= MAX_VALUES_LIMIT:
+            return self._error(call.call_id, "INVALID_ARGUMENTS", "limit은 1~1000 사이 정수여야 합니다.", started)
 
-        raw_limit = args.get("limit", 200)
-        if not _is_plain_int(raw_limit) or raw_limit < 1:
-            return self._error(call.call_id, "INVALID_ARGUMENTS", "limit은 1 이상의 정수여야 합니다.", started)
-        cap = min(raw_limit, MAX_VALUES_LIMIT)
+        def check():
+            _check_deadline(deadline=deadline, check_cancelled=check_cancelled)
 
-        run_id = str(ev["run_id"])
-        op_id = self._find_operation_id(store, run_id, dataset_id.strip())
-        if op_id is None:
-            return self._error(
-                call.call_id,
-                "MISSING_DATASET",
-                f"실행({run_id})에서 파생 데이터셋({dataset_id})을 찾을 수 없습니다.",
-                started,
-            )
-
-        manifest = result_adapters.inspect_dataset(
-            store,
-            op_id,
-            source_run_id=run_id,
-            check_cancelled=lambda: _check_deadline(deadline=deadline, check_cancelled=check_cancelled),
+        pinned = result_adapters.pin_evidence_vtu(store, ev, self.asset_root, check=check)
+        op_id = None
+        if dataset_id != result_adapters.NATIVE_VTU_ID:
+            matches = [item for item in self._list_derived_datasets(store, pinned, check)
+                       if dataset_id in (item["dataset_id"], item["operation_id"], item["adapter_id"])]
+            if len(matches) != 1 or not matches[0]["query_field_supported"]:
+                return self._error(call.call_id, "MISSING_DATASET", "선택 프레임과 일치하는 단일 데이터셋이 필요합니다.", started)
+            op_id = matches[0]["operation_id"]
+        numeric: NumericResultV1 = result_adapters.read_pinned_field(
+            store, pinned, field_id.strip(), component=component, operator=operator, selection=dict(selection),
+            projections=self.role_policy.allowed_result_projections, operation_id=op_id, check=check,
         )
-        chosen_frame_id = frame_id
-        if chosen_frame_id is None:
-            if manifest.dataset_kind == "history" and manifest.series:
-                chosen_frame_id = manifest.series[0].series_id
-            elif manifest.frames:
-                ev_frame_idx = ev.get("frame_index")
-                if isinstance(ev_frame_idx, int) and 0 <= ev_frame_idx < len(manifest.frames):
-                    chosen_frame_id = manifest.frames[ev_frame_idx].get("frame_id")
-                else:
-                    chosen_frame_id = manifest.frames[0].get("frame_id")
-        if manifest.dataset_kind == "history" and operator == "values":
-            operator = "curve_extract"
-        op_spec = {"id": "identity" if operator == "values" else operator, "version": "1", "params": {}}
-
-        ref = result_adapters.make_result_ref(
-            store,
-            run_id,
-            op_id,
-            chosen_frame_id,
-            field_id.strip(),
-            component=component,
-            selection=dict(selection) if selection is not None else None,
-            operator=op_spec,
-        )
-        numeric: NumericResultV1 = result_adapters.read_result(
-            store,
-            ref,
-            check_cancelled=lambda: _check_deadline(deadline=deadline, check_cancelled=check_cancelled),
-        )
-        values = list(numeric.values or ())
-        coords = list(numeric.sample_coordinates)
-        total_vals = len(values)
-        truncated = raw_limit > MAX_VALUES_LIMIT or total_vals > cap
-        bounded_values = values[:cap]
-        bounded_coords = coords[:cap] if coords else []
-
+        audit = numeric.operator_provenance
+        values = list((numeric.values or ())[:cap])
+        truncated = len(numeric.values or ()) > cap
         prov = self._base_provenance()
         prov["units"] = dict(numeric.ref.units)
         prov["basis"] = dict(numeric.ref.basis)
         prov["measure"] = numeric.ref.measure
 
-        ref_hash = canonical_sha256(numeric.ref.to_dict(), exclude_keys=())
-        data = {
-            "dataset_id": manifest.dataset_id,
-            "dataset_kind": manifest.dataset_kind,
+        trace = {
+            "dataset_id": numeric.ref.dataset_id,
             "operation_id": op_id,
             "frame_id": numeric.ref.frame_id,
             "field_id": numeric.ref.field_id,
+            "result_ref_sha256": audit["requested_ref_sha256"],
+            **{key: audit[key] for key in ("frame_index", "step", "increment", "native_value", "coordinate_kind",
+                                           "analysis_type", "frd_sha256", "vtu_sha256", "job_sha256",
+                                           "base_ref_sha256", "requested_ref_sha256")},
+        }
+        data = {
+            **trace, "dataset_kind": "field",
             "component": numeric.ref.component,
             "operator": operator,
+            "operator_version": audit["version"],
             "status": numeric.status,
             "reason_codes": list(numeric.reason_codes),
             "warnings": list(numeric.warnings),
             "units": dict(numeric.ref.units),
             "basis": dict(numeric.ref.basis),
             "measure": numeric.ref.measure,
+            "fit": False,
             "counts": dict(numeric.counts),
-            "values": bounded_values,
-            "sample_coordinates": bounded_coords,
-            "result_ref_sha256": ref_hash,
+            "values": values,
+            "entity_ids": list(audit["entity_ids"][:cap]),
+            "validity": [value is not None for value in values],
+            "sample_coordinates": [],
         }
         return ToolResultV1(
             call_id=call.call_id,
             status="partial" if truncated else "ok",
             data=data,
             error=None,
-            evidence_refs=[
-                {
-                    "kind": "result_ref",
-                    "result_ref_sha256": ref_hash,
-                    "operation_id": op_id,
-                    "dataset_id": manifest.dataset_id,
-                    "frame_id": numeric.ref.frame_id,
-                    "field_id": numeric.ref.field_id,
-                }
-            ],
+            evidence_refs=[{"kind": "result_ref", **trace}],
             provenance=prov,
             limits={
                 "truncated": truncated,
-                "valid_count": numeric.counts.get("valid"),
-                "total_count": numeric.counts.get("total", total_vals),
+                "valid_count": numeric.counts["valid"],
+                "total_count": numeric.counts["total"],
             },
             elapsed_ms=(time.monotonic() - started) * 1000.0,
         )
@@ -1150,65 +1146,47 @@ class QueryToolDispatcher:
         return None
 
     def _resolve_run_store(self) -> RunStore | None:
+        ev = self.evidence or {}
+        run_id = ev.get("run_id")
+        if (ev.get("source_kind") not in {"native_run", "run"}
+                or not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id)):
+            return None
         if self.run_store is not None:
             return self.run_store
-        if self.asset_root is None or self.evidence is None:
-            return None
-        run_id = self.evidence.get("run_id")
-        if not run_id:
+        if self.asset_root is None:
             return None
         # Typical layout: <project_run_store>/discussions/<topic>/assets
         for parent in self.asset_root.parents:
-            if (parent / str(run_id)).is_dir() or (parent / ".derived" / str(run_id)).is_dir():
+            if (parent / run_id).is_dir():
                 return RunStore(parent)
         return None
 
-    def _list_derived_datasets(self) -> list[dict[str, Any]]:
-        ev = self.evidence or {}
-        if ev.get("source_kind") not in {"native_run", "run"} or not ev.get("run_id"):
-            return []
-        store = self._resolve_run_store()
+    def _list_derived_datasets(self, store, pinned, check) -> list[dict[str, Any]]:
         if store is None:
             return []
-        run_id = str(ev["run_id"])
-        out: list[dict[str, Any]] = []
-        try:
-            for _, receipt in operations._operation_receipts(store, strict=False):
-                if receipt.get("source_run_id") != run_id or receipt.get("state") != "completed":
-                    continue
-                op_id = receipt.get("id")
-                adapter_id = receipt.get("adapter_id") or (receipt.get("adapter") or {}).get("id")
-                try:
-                    manifest = result_adapters.inspect_dataset(store, op_id, source_run_id=run_id)
-                    out.append({
-                        "operation_id": op_id,
-                        "adapter_id": adapter_id,
-                        "dataset_id": manifest.dataset_id,
-                        "dataset_kind": manifest.dataset_kind,
-                        "frame_ids": [f.get("frame_id") for f in manifest.frames if f.get("frame_id")],
-                        "series": [
-                            {"series_id": s.series_id, "field_ids": list(s.field_ids), "row_count": s.row_count}
-                            for s in manifest.series
-                        ],
-                    })
-                except Exception:
-                    continue
-        except Exception:
-            return []
-        return out
-
-    def _find_operation_id(self, store: RunStore, run_id: str, target: str) -> str | None:
-        for _, receipt in operations._operation_receipts(store, strict=False):
-            if receipt.get("source_run_id") != run_id or receipt.get("state") != "completed":
+        run_id = self.evidence["run_id"]
+        out = []
+        for _, item in operations._operation_receipts(store, check=check):
+            if item.get("source_run_id") != run_id or item.get("state") != "completed":
                 continue
-            op_id = str(receipt.get("id"))
-            adapter_id = receipt.get("adapter_id") or (receipt.get("adapter") or {}).get("id")
-            if op_id == target or adapter_id == target:
-                return op_id
             try:
-                manifest = result_adapters.inspect_dataset(store, op_id, source_run_id=run_id)
-                if manifest.dataset_id == target:
-                    return op_id
-            except Exception:
+                _, receipt, manifest, _ = operations.load_completed_operation(store, run_id, item["id"], check=check)
+                entry = {
+                    "operation_id": receipt["id"],
+                    "adapter_id": receipt["adapter"]["id"],
+                    "dataset_id": manifest.dataset_id,
+                    "dataset_kind": manifest.dataset_kind,
+                    "frame_ids": [f["frame_id"] for f in manifest.frames],
+                    "series": [{"series_id": s.series_id, "field_ids": list(s.field_ids), "row_count": s.row_count}
+                               for s in manifest.series],
+                    "query_field_supported": False,
+                }
+                out.append(entry)
+                if pinned is not None:
+                    entry["pinned_frame_id"] = result_adapters.matching_vtu_frame(
+                        pinned, receipt, manifest, check=check
+                    )
+                    entry["query_field_supported"] = True
+            except (ResultError, OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-        return None
+        return out
