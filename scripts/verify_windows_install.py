@@ -125,6 +125,20 @@ def _fixture_candidate(original: Path, portable: Path, destination: Path) -> Pat
     return manifest
 
 
+# WScript.Shell can lose characters outside the Windows ANSI code page inside
+# COM, before PowerShell encodes stdout. Read Unicode Shell links and serialize
+# an ASCII-only envelope so the console code page cannot lose them either.
+_READ_SHORTCUTS = r"""
+    $folder = (New-Object -ComObject Shell.Application).NameSpace($group)
+    $link = $folder.ParseName('CAELab Workbench.lnk').GetLink
+    $removal = $folder.ParseName('Uninstall CAELab Workbench.lnk').GetLink
+    @{directory=$registration.InstallLocation; icon=$registration.DisplayIcon; command=$registration.UninstallString;
+      uninstall=$removal.Path; uninstall_arguments=$removal.Arguments;
+      target=$link.Path; arguments=$link.Arguments;
+      workspace=$link.WorkingDirectory} | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii
+    """
+
+
 def _observe():
     # Read the system's current per-user registration and both actual shortcuts.
     script = r"""
@@ -141,32 +155,79 @@ def _observe():
     if (-not (Test-Path -LiteralPath $app -PathType Leaf) -or -not (Test-Path -LiteralPath $remove -PathType Leaf)) {
         throw 'The active Start Menu shortcuts are missing'
     }
-    $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut($app)
-    @{directory=$registration.InstallLocation; icon=$registration.DisplayIcon; command=$registration.UninstallString;
-      uninstall=$shell.CreateShortcut($remove).TargetPath; target=$link.TargetPath; arguments=$link.Arguments;
-      workspace=$link.WorkingDirectory} | ConvertTo-Json -Compress
-    """
+    """ + _READ_SHORTCUTS
     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, text=True, encoding="utf-8", timeout=45, check=True)
     return json.loads(result.stdout)
 
 
+def _registration_path(value, field):
+    """Accept an existing, link-free path, including its real Windows 8.3 spelling."""
+    _require(isinstance(value, str) and value, "missing or non-string path")
+    if field in ("command", "icon") and value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    _require('"' not in value and "\0" not in value, "unexpected quotes or command arguments")
+    _require("?" not in value and "\ufffd" not in value, "invalid or lossy path encoding")
+    if field == "workspace" and value.casefold() == r"%LOCALAPPDATA%\CAELAB\Workbench\Workspace".casefold():
+        base = os.environ.get("LOCALAPPDATA")
+        _require(base, "missing LOCALAPPDATA")
+        value = str(Path(base) / WORKSPACE)
+    _require("%" not in value, "unexpected environment token")
+    path = Path(value)
+    _require(path.is_absolute() and not path.drive.startswith("\\\\") and ".." not in path.parts,
+             "not an absolute local path")
+    _require(not any(part.endswith((" ", ".")) or ":" in part for part in path.parts[1:]),
+             "ambiguous Windows path")
+    try:
+        archive._no_link_parents(path)
+        resolved = path.resolve(strict=True)
+        archive._no_link_parents(resolved)
+        is_valid = resolved.is_dir() if field in ("directory", "workspace") else resolved.is_file()
+    except FileNotFoundError:
+        raise ValueError("path does not exist") from None
+    except ValueError:
+        raise ValueError("link, junction or invalid path") from None
+    except (OSError, RuntimeError):
+        raise ValueError("cannot verify path") from None
+    _require(is_valid, "wrong file type")
+    return resolved
+
+
 def _active(record, install: Path, workspace: Path, package):
     """Never select the first EXE from potentially several side-by-side payloads."""
-    _require(record, "Missing active per-user installation")
+    _require(isinstance(record, dict) and record, "Missing active per-user installation")
     bundle = install / "payloads" / archive._digest(package["bundle_id"])
     target = bundle / "CAELabWorkbench.exe"
-    uninstaller = Path(record["uninstall"])
-    _require(Path(record["directory"]) == install and Path(record["workspace"]) == workspace
-             and Path(record["target"]) == target and not record["arguments"]
-             and Path(record["icon"].strip('"')) == target, "Wrong HKCU or Start Menu target / workspace")
-    _require(uninstaller.parent == install and re.fullmatch(r"unins\d+\.exe", uninstaller.name, re.I)
-             and Path(record["command"].strip('"')) == uninstaller and uninstaller.is_file(),
-             "Wrong per-user uninstaller")
-    archive._no_link_parents(uninstaller)
+    # Report exactly which fields differ without logging user paths or arguments.
+    problems = []
+    paths = {}
+    expected = {"directory": install, "workspace": workspace, "target": target, "icon": target}
+    labels = {"directory": "HKCU InstallLocation", "icon": "HKCU DisplayIcon", "command": "HKCU UninstallString",
+              "workspace": "Start Menu WorkingDirectory", "target": "Start Menu TargetPath",
+              "uninstall": "Start Menu uninstall TargetPath"}
+    for field, label in labels.items():
+        try:
+            path = _registration_path(record.get(field), field)
+            if field in expected:
+                wanted = _registration_path(str(expected[field]), field)
+                _require(path == wanted and path.samefile(wanted), "different active path")
+            else:
+                parent = _registration_path(str(install), "directory")
+                _require(path.parent == parent and re.fullmatch(r"unins[0-9]+\.exe", path.name, re.I),
+                         "wrong uninstaller location or name")
+            paths[field] = path
+        except ValueError as error:
+            problems.append(f"{label}: {error}")
+        except OSError:
+            problems.append(f"{label}: cannot verify file identity")
+    for field, label in (("arguments", "Start Menu Arguments"), ("uninstall_arguments", "Start Menu uninstall Arguments")):
+        if record.get(field) != "":
+            problems.append(f"{label}: missing or unexpected arguments")
+    if paths.get("uninstall") and paths.get("command") and paths["uninstall"] != paths["command"]:
+        problems.append("HKCU UninstallString and Start Menu uninstall TargetPath disagree")
+    _require(not problems, "Invalid installation registration: " + "; ".join(problems))
     installer._check_snapshot(bundle, archive._records(package["inventory"]))
-    return target, uninstaller
+    return target, paths["uninstall"]
 
 
 def _run_setup(setup, root, log, *, fail=False, uninstall=False, timeout=600):
