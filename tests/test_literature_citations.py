@@ -173,6 +173,8 @@ def test_restricted_or_unapproved_documents_are_never_copied_or_issued(tmp_path,
     manifest = _freeze(root, index, shown)
     info, = citations.verify(root, "one", manifest, **_args(index, shown)).values()
     assert info["status"] == status and info["citation_id"] is None and not root.exists()
+    assert info["url"] == "https://example.invalid/ccx/2.22"
+    assert info["edition"] == "2.22" and info["document_sha256"] == shown[0]["document_sha256"]
     legacy = _freeze(root, None, shown)
     assert legacy["citations"][shown[0]["citation_id"]] == {"status": "source_unavailable"}
 
@@ -302,3 +304,64 @@ def test_license_and_original_reference_are_bound_to_the_issued_citation(tmp_pat
         forged["documents"]["calculix-contact"]["license"].update(changes)
         with pytest.raises(ValueError):
             citations.verify(root, "one", forged, **_args(index, shown))
+
+
+def test_aborted_capture_keeps_pinned_identity_and_safe_metadata_without_disk_access(tmp_path, monkeypatch):
+    index, _ = _publish(tmp_path)
+    shown, root = _show(index), tmp_path / "no-assets"
+    with monkeypatch.context() as isolated:
+        isolated.setattr(Path, "open", lambda *a, **k: pytest.fail("Unexpected file access"))
+        manifest = citations.freeze_unavailable(root, "one", index=index, shown=shown,
+                                               context_hash=CONTEXT, role_policy=POLICY)
+        summary, = citations.verify(root, "one", manifest, **_args(index, shown)).values()
+    assert summary == {"status": "source_unavailable", "citation_id": None,
+                       "document_sha256": shown[0]["document_sha256"], "text_sha256": shown[0]["text_sha256"],
+                       "edition": "2.22", "url": "https://example.invalid/ccx/2.22"}
+    assert not root.exists() and not manifest["documents"]
+    origin = next(iter(manifest["citations"].values()))["source"]
+    assert origin["source_id"] == "calculix-contact" and origin["chunk_id"] == "whole"
+    for key, value in (("url", "file:///private"), ("edition", "other"), ("document_sha256", "a" * 64)):
+        with monkeypatch.context() as changed:
+            changed.setitem(origin, key, value)
+            with pytest.raises(ValueError):
+                citations.verify(root, "one", manifest, **_args(index, shown))
+
+
+@pytest.mark.parametrize("unsafe", [
+    "file:///local/private", "C:\\Users\\private", "https://login:secret@example.test/doc",
+    "https://example.test/download?token=secret", "http://localhost/doc", "http://127.0.0.1/doc",
+    "http://[::1]/doc", "http://10.1.2.3/doc", "https://example.test/path#secret",
+    "https://example.test\n/token", "http://private.local/doc", "https://example.test:invalid/doc",
+])
+def test_unavailable_sources_never_publish_local_credentials_or_nonpublic_urls(tmp_path, unsafe):
+    built, source = _make_sample_corpus(tmp_path, approved=True)
+    config = json.loads(source.read_bytes())
+    config["sources"][0]["uri"] = unsafe
+    config["sources"][0]["license"]["redistribution"] = "local_only"
+    source.write_bytes(canonical_json_bytes(config))
+    corpus.build_corpus(source, output_root=built)
+    index, _ = corpus.load_corpus_bundle(built)
+    root, shown = tmp_path / "assets", _show(index)
+    manifest = _freeze(root, index, shown)
+    summary, = citations.verify(root, "one", manifest, **_args(index, shown)).values()
+    assert summary["status"] == "source_unavailable" and summary["url"] is None
+    assert unsafe not in str(manifest) and not root.exists()
+
+
+def test_cancel_during_pdf_revalidation_without_parsing_pdf_twice_at_capture(tmp_path, monkeypatch):
+    index, _ = _publish(tmp_path, pdf=True)
+    root, shown = tmp_path / "assets", _show(index)
+    with monkeypatch.context() as capture:
+        capture.setattr(corpus, "_document_text", lambda *a, **k: pytest.fail("Duplicate PDF extraction"))
+        manifest = _freeze(root, index, shown)
+    original = corpus.rag._clean_pdf_text
+    pages = []
+
+    def page(text):
+        pages.append(text)
+        return original(text)
+
+    monkeypatch.setattr(corpus.rag, "_clean_pdf_text", page)
+    with pytest.raises(RuntimeError, match="cancel"):
+        citations.verify(root, "one", manifest, **_args(index, shown), check_cancelled=lambda: bool(pages))
+    assert len(pages) == 1
