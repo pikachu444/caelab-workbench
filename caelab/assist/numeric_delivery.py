@@ -5,12 +5,13 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from uuid import UUID
 
 from ..artifact_refs import canonical_json_bytes, canonical_sha256
 from ..result_readers import ResultError
 from .contracts import ROLE_POLICY_V2_ID
-from .query_tools import MAX_RESULT_CHARS, normalize_tool_name
+from .query_tools import MAX_RESULT_CHARS, MAX_TOOL_ROUNDS, MAX_VALUES_LIMIT, normalize_tool_name
 
 
 def enabled(evidence, policy):
@@ -76,13 +77,16 @@ def prepare(root, *, request_context_hash, role_policy_sha256, tool_result, proj
     return Offer(record, wire, canonical_json_bytes(payload).decode())
 
 
-def _binding(record, envelope):
+def _binding(record, envelope, call, index, step, wire_sha256):
     return {"alias": _alias(record), "record_sha256": canonical_sha256(record, exclude_keys=()),
-            "envelope_sha256": canonical_sha256(envelope, exclude_keys=())}
+            "query_sha256": canonical_sha256({"call": call, "dispatch_index": index, "round": step}, exclude_keys=()),
+            "envelope_sha256": canonical_sha256(envelope, exclude_keys=()), "wire_sha256": wire_sha256}
 
 
-def dispatch_binding(offer):
-    return _binding(offer.record, json.loads(offer.wire))
+def dispatch_binding(offer, call, index, step):
+    # The ordinary JSON byte order cannot be reconstructed from canonical
+    # artifacts. Pin it before the provider adapter receives the result.
+    return _binding(offer.record, json.loads(offer.wire), call.to_dict(), index, step, _sha(offer.wire))
 
 
 def capture(round_number, tools, dispatches, offers):
@@ -118,24 +122,28 @@ def freeze(events, offers, deliveries):
     return {"schema_version": 1, "dispatches": entries, "deliveries": shown, "wires": wires}
 
 
-def _match_tool(tool, event, evidence, context_hash):
+def _match_tool(tool, event, evidence, context_hash, ref):
     call = event["call"]
     args = call["arguments"]
     data = tool["data"]
     requested = args.get("selection") or {}
     ids = requested.get("ids")
+    limit = args.get("limit", 200)
     prov = tool["provenance"]
     if (event["status"] != "completed" or tool["status"] != "ok" or event["tool_status"] != tool["status"]
             or tool["error"] is not None or event["error"] is not None
-            or tool["limits"]["truncated"] is not False or data["validity"] != [True]
+            or tool["limits"]["truncated"] is not False or canonical_json_bytes(data["validity"]) != b"[true]"
             or normalize_tool_name(call["tool_name"]) != "evidence.query_field"
             or not isinstance(call["call_id"], str) or not call["call_id"].strip() or call["call_id"] != tool["call_id"]
             or set(args) - {"dataset_id", "field_id", "component", "selection", "operator", "limit"}
-            or args["dataset_id"] != "native-vtu" or args["field_id"] != "DISP"
+            or args["dataset_id"] != "native-vtu" or not isinstance(args["field_id"], str)
+            or args["field_id"].strip() != "DISP" or type(limit) is not int or not 1 <= limit <= MAX_VALUES_LIMIT
             or args.get("operator", "values") != data["operator"] or data["operator"] not in ("values", "identity")
             or args["component"] != data["component"]
             or requested.get("kind", "node_ids") != "node_ids" or set(requested) - {"kind", "ids"}
             or not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0
+            or canonical_json_bytes({k: v for k, v in ref["selection"].items() if k != "revision_sha256"})
+            != canonical_json_bytes(requested)
             or data["entity_ids"] != ids or data["projection_id"] != "selected-node-vector-v1"
             or prov["request_context_hash"] != context_hash or prov["run_id"] != evidence["run_id"]
             or type(prov["frame_index"]) is not int or prov["frame_index"] != evidence["frame_index"]
@@ -151,11 +159,16 @@ def verify(root, manifest, events, *, context, policy, evidence, status, rounds,
     if (type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
             or set(manifest) != {"schema_version", "request_id", "dispatches", "deliveries", "wires"}
             or not isinstance(manifest["dispatches"], list) or not isinstance(manifest["deliveries"], list)
-            or not isinstance(manifest["wires"], dict) or type(rounds) is not int or rounds < 0
+            or not isinstance(manifest["wires"], dict) or type(rounds) is not int or not 0 <= rounds <= MAX_TOOL_ROUNDS
             or not enabled(evidence, policy) or context["role_policy"] != policy.to_dict()):
         raise ValueError("Invalid numeric evidence policy or delivery record")
     context_hash = context["initial_request_context_ref"]["sha256"]
-    tools = [event for event in events if event.get("stage") == "tool_dispatch"]
+    # A rejected oversized batch has a terminal event but no dispatched calls.
+    tools = [event for event in events if event.get("stage") == "tool_dispatch"
+             and not (event.get("status") == "budget_exhausted" and "call" not in event)]
+    if any(type(event["round"]) is not int or not 0 < event["round"] <= rounds
+           or (i and event["round"] < tools[i - 1]["round"]) for i, event in enumerate(tools)):
+        raise ValueError("Invalid tool dispatch order")
     positions = [i for i, event in enumerate(tools) if "numeric_offer" in event]
     if (canonical_json_bytes([entry["dispatch_index"] for entry in manifest["dispatches"]])
             != canonical_json_bytes(positions)):
@@ -175,11 +188,12 @@ def verify(root, manifest, events, *, context, policy, evidence, status, rounds,
             )
         except ResultError as error:
             raise ValueError("Numeric source could not be verified") from error
-        _match_tool(tool, event, evidence, context_hash)
+        _match_tool(tool, event, evidence, context_hash, record["source"]["source_result_ref"])
         alias = _alias(record)
         payload = _envelope(tool, alias, display)
-        if (set(entry) != {"dispatch_index", "record"} or event["numeric_offer"] != _binding(record, payload)
-                or type(event["round"]) is not int or not 0 < event["round"] <= rounds):
+        digest = event["numeric_offer"]["wire_sha256"]
+        if (set(entry) != {"dispatch_index", "record"} or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or event["numeric_offer"] != _binding(record, payload, event["call"], i, event["round"], digest)):
             raise ValueError("Numeric dispatch identity mismatch")
         offered[i] = (alias, record, display, canonical_json_bytes(payload))
 
@@ -187,7 +201,7 @@ def verify(root, manifest, events, *, context, policy, evidence, status, rounds,
     aliases = Counter(item[0] for item in offered.values())
     received = {i: [] for i in offered}
     used = set()
-    final_answer = any(ev.get("stage") == "provider" and ev.get("status") == "completed"
+    final_answer = any(ev.get("stage") == "provider" and ev.get("status") == "completed" and type(ev.get("round")) is int
                        and ev.get("round") == rounds for ev in events)
     visible = {}
     for delivery in manifest["deliveries"]:
@@ -202,7 +216,8 @@ def verify(root, manifest, events, *, context, policy, evidence, status, rounds,
         # Gemini transmits a parsed object. Other adapters retain a JSON string.
         parsed = json.loads(wire)
         if (_sha(wire) != digest or len(wire) > MAX_RESULT_CHARS or canonical_json_bytes(parsed) != canonical
-                or wire not in (_text(parsed), canonical.decode())):
+                or not (wire == canonical.decode()
+                        or (wire == _text(parsed) and digest == tools[i]["numeric_offer"]["wire_sha256"]))):
             raise ValueError("Incomplete or changed numeric tool display")
         received[i].append(delivery)
         used.add(digest)
