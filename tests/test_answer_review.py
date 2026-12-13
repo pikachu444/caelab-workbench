@@ -234,10 +234,27 @@ def test_malformed_contents_do_not_leak_into_host_error():
         _evaluate(payload, context)
 
 
-def test_an_original_unknown_tag_cannot_be_replaced_by_another_review_source():
-    context, payload = _example("이론식입니다. [근거: invented:manual]")
+@pytest.mark.parametrize("bad", [
+    "[근거: invented:manual]", "[근거: invented]", "[근거: 999 N]", "[근거: ]", "[근거:]",
+    "[근거: " + _CID + " ]", "[근거: " + _CID, "[근거: 999 N [근거: " + _CID + "]]",
+])
+def test_an_original_unknown_tag_cannot_be_replaced_by_another_review_source(bad):
+    context, payload = _example("Load " + bad, "General guidance")
     result = _evaluate(payload, context)
     assert result["verdict"] == "insufficient" and result["claim_checks"][0]["support"] == "not_assessed"
+    assert "REVIEW_SOURCE_CITATION_UNVERIFIED" in result["limitations"]
+
+
+def test_bad_tag_cannot_be_split_between_parts_or_hidden_among_actual_ids():
+    answer = f"Load [근거: {_CID}] [근거: 999 N]"
+    context, payload = _example(answer)
+    cut = answer.index("999")
+    parts = payload["segments"][0]["parts"]
+    parts.append({**parts[0], "start": cut})
+    parts[0]["end"] = cut
+    result = _evaluate(payload, context)
+    assert result["verdict"] == "insufficient"
+    assert [c["support"] for c in result["claim_checks"]] == ["not_assessed", "not_assessed"]
     assert "REVIEW_SOURCE_CITATION_UNVERIFIED" in result["limitations"]
 
 

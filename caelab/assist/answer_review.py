@@ -206,12 +206,21 @@ def _check_answer(payload, source, answer, shown, namespace, result):
     seen, covered, part_ids = set(), set(), {}
     checks = result["claim_checks"]
     allowed_nonclaims = True
-    # Keep Unicode offsets stable while excluding the digits of citation tags.
-    plain = re.sub(r"\[근거:[^\]\r\n]*\]", lambda m: " " * len(m[0]), answer)
+    invalid_tags = []
+
+    def mask_verified_tag(match):
+        # Only IDs actually delivered to the answer may hide digits. Keep
+        # malformed spans in the original coordinates even across claim cuts.
+        ids = extract_citations(match[0])
+        if len(ids) == 1 and ids[0] in shown:
+            return " " * len(match[0])
+        invalid_tags.append(match.span())
+        return match[0]
+
+    plain = re.sub(r"\[근거:[^\[\]\r\n]*\]?", mask_verified_tag, answer)
     plain = re.sub(r"(?m)^[ \t]*\d+[.)][ \t]+", lambda m: " " * len(m[0]), plain)
     numbers = tuple(_NUMBER.finditer(plain))
     source_numbers = {key: tuple(_NUMBER.finditer(text)) for key, text in shown.items()}
-    invalid_tags = set(extract_citations(answer)) - shown.keys()
     if invalid_tags:
         result["limitations"].append("REVIEW_SOURCE_CITATION_UNVERIFIED")
     for row in _array(payload["segments"]):
@@ -240,7 +249,7 @@ def _check_answer(payload, source, answer, shown, namespace, result):
             reason = None
             if not valid or not plain[start:end].strip():
                 reason = "REVIEW_QUOTATION_MISSING"
-            elif invalid_tags.intersection(extract_citations(answer[start:end])):
+            elif any(a < end and b > start for a, b in invalid_tags):
                 reason = "REVIEW_SOURCE_CITATION_UNVERIFIED"
             elif _needs_numeric_source(part, plain[low:high], numbers, source_numbers):
                 reason = "REVIEW_NUMERIC_EVIDENCE_REQUIRED"
