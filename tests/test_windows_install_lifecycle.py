@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -21,6 +23,38 @@ def test_never_run_setup_or_query_registration_on_non_hosted_machine(tmp_path, m
         lifecycle.main()
     with pytest.raises(ValueError, match="hosted Windows"):
         lifecycle._run_setup(tmp_path / "never.exe", tmp_path, tmp_path / "never.log")
+    with pytest.raises(ValueError, match="hosted Windows"):
+        lifecycle._settings(tmp_path, tmp_path / "never.json", seed=True)
+
+
+def test_explicit_preferences_persist_in_a_new_process_without_user_settings(tmp_path):
+    root = tmp_path / "caelab-ci-한글"
+    root.mkdir()
+    env = lifecycle._isolated_env()
+    env.update(QT_QPA_PLATFORM="offscreen", MPLCONFIGDIR=str(tmp_path / "mpl"),
+               CAELAB_UI_SETTINGS_PATH=str(root / "설치 확인 자료/작업 환경.ini"),
+               CAELAB_EXPERT_SETTINGS_PATH=str(root / "설치 확인 자료/전문가 보기.ini"),
+               CAELAB_MDO_SETTINGS_PATH=str(root / "설치 확인 자료/최적화 배치.ini"))
+    code = """
+import json, sys
+from pathlib import Path
+from apps.workbench_qt.bundle_diagnostics import check_project
+from scripts.verify_windows_settings import _preferences
+workspace, seed = Path(sys.argv[1]), sys.argv[2] == 'seed'
+if seed:
+    check_project(workspace, None)
+print(json.dumps(_preferences(workspace, ini=True, seed=seed)))
+"""
+    def snapshot(mode):
+        result = subprocess.run([sys.executable, "-c", code, root, mode], cwd=Path(__file__).resolve().parents[1],
+                                env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout.splitlines()[-1])
+
+    initial = snapshot("seed")
+    assert initial["expert"]["follow"] is False
+    assert set(initial["mdo"]) == {"layout", "splitter"} and len(initial["ini"]) == 3
+    assert snapshot("reopen") == initial
 
 
 def test_fixture_reuses_verified_portable_and_adds_one_hashed_non_executable(candidate, tmp_path, monkeypatch):
@@ -83,7 +117,7 @@ def test_active_payload_requires_matching_hkcu_shortcuts_and_exact_bytes(tmp_pat
         lifecycle._active(record, install, workspace, package)
 
 
-@pytest.mark.parametrize("damage", [None, "failed-upgrade", "stale-link", "repair", "uninstall"])
+@pytest.mark.parametrize("damage", [None, "failed-upgrade", "stale-link", "repair", "uninstall", "reinstall"])
 def test_install_sequence_detects_failed_preservation_and_stale_active_target(tmp_path, monkeypatch, damage):
     """Simulate installer side effects only. Use real snapshots and project save/reopen."""
     root = tmp_path / "runner"
@@ -114,8 +148,11 @@ def test_install_sequence_detects_failed_preservation_and_stale_active_target(tm
             return
         if uninstall:
             assert setup == install / "unins000.exe"
-            previous.unlink()
+            if previous.exists():
+                previous.unlink()
             (current / "CAELabWorkbench.exe").unlink()
+            (current / lifecycle.REGISTRY).unlink()
+            current.rmdir()
             active = None
             if damage == "uninstall":
                 next(workspace.glob("*/설치 확인 자료/작업 환경.ini")).write_bytes(b"lost")
@@ -128,6 +165,8 @@ def test_install_sequence_detects_failed_preservation_and_stale_active_target(tm
         workspace.mkdir(exist_ok=True)
         target = previous if setup.name == "a.exe" else current / previous.name
         shutil.copytree(original, target.parent)
+        if log.stem == "reinstall-b" and damage == "reinstall":
+            next(workspace.glob("*/설치 확인 자료/한글 프로젝트.json")).write_bytes(b"changed")
         (install / "unins000.exe").write_bytes(b"MZ")
         active = _record(install, workspace, previous if damage == "stale-link" else target)
 
@@ -146,14 +185,70 @@ def test_install_sequence_detects_failed_preservation_and_stale_active_target(tm
             (out / "registry-check.json").write_text(json.dumps(report), encoding="utf-8")
 
     monkeypatch.setattr(lifecycle, "_run_setup", run_setup)
+    monkeypatch.setattr(lifecycle, "_busy_probe", lambda *args: calls.append("busy-" + args[-1]))
+    monkeypatch.setattr(lifecycle, "_settings", lambda *args, **kwargs: None)
     monkeypatch.setattr(lifecycle, "_observe", lambda: active)
     monkeypatch.setattr(lifecycle, "_frozen", frozen)
     monkeypatch.setattr(lifecycle, "verify_runtime", lambda folder, tag, directory: None)
-    args = root, workspace, (tmp_path / "a.exe", first), (tmp_path / "b.exe", second)
+    args = root, workspace, (tmp_path / "a.exe", first), (tmp_path / "b.exe", second), original
     if damage:
         with pytest.raises(ValueError, match={"failed-upgrade": "snapshot changed", "stale-link": "Start Menu",
-                                             "repair": "missing or extra", "uninstall": "User data"}[damage]):
+                                             "repair": "missing or extra", "uninstall": "User data",
+                                             "reinstall": "User data"}[damage]):
             lifecycle._exercise(*args)
     else:
         lifecycle._exercise(*args)
-        assert calls == ["install-a", "blocked-b", "install-b", "repair-b", "uninstall"]
+        assert calls == ["install-a", "busy-wb", "busy-prep", "blocked-b", "install-b", "repair-b",
+                         "uninstall", "reinstall-b", "final-uninstall"]
+
+
+@pytest.mark.parametrize("label", ["wb", "prep"])
+@pytest.mark.parametrize("fault", [None, "wrong-image", "wrong-reason", "early-exit", "setup-error"])
+def test_busy_check_requires_matching_live_process_refusal_and_cleanup(tmp_path, monkeypatch, label, fault):
+    root = tmp_path / "caelab-ci-owned"
+    portable = root / "portable"
+    portable.mkdir(parents=True)
+    name = "CAELabWorkbench.exe" if label == "wb" else "CAELabPrep.exe"
+    output = root / ("busy-" + label)
+    active = {}
+    calls = []
+
+    class Child:
+        pid = 1742
+
+        def __init__(self, args, **kwargs):
+            assert args[0] == portable / name and args[-1] == output
+            assert kwargs["env"]["CAELAB_CI_PROBE_DIR"] == str(output)
+            output.mkdir()
+            (output / "ready").touch()
+            active[self.pid] = (root if fault == "wrong-image" else portable) / name
+
+        def poll(self):
+            return 0 if fault == "early-exit" else None
+
+        def wait(self, timeout):
+            assert output.with_suffix(".done").is_file()
+            active.clear()
+            calls.append("wait")
+            return 0
+
+    def challenge(tool, install, log, *, fail, uninstall, timeout):
+        assert fail and timeout < 90
+        calls.append("uninstall" if uninstall else "install")
+        if fault == "setup-error":
+            raise ValueError("Setup error")
+        cause = "WMI query failed" if fault == "wrong-reason" else f"CAELab active process: {name}"
+        log.write_text(cause, encoding="utf-16")
+
+    monkeypatch.setattr(lifecycle, "_hosted_runner", lambda: tmp_path)
+    monkeypatch.setattr(lifecycle, "_running", lambda: active)
+    monkeypatch.setattr(lifecycle, "_run_setup", challenge)
+    monkeypatch.setattr(lifecycle.subprocess, "Popen", Child)
+    args = root, portable, root / "install", root / "setup", root / "remove", label
+    if fault:
+        with pytest.raises(ValueError):
+            lifecycle._busy_probe(*args)
+    else:
+        lifecycle._busy_probe(*args)
+        assert calls == ["install", "uninstall", "wait"]
+    assert calls[-1] == "wait" and not active

@@ -44,8 +44,10 @@ begin
     Processes := Service.ExecQuery('SELECT Name FROM Win32_Process WHERE Name = ''CAELabWorkbench.exe'' OR Name = ''CAELabPrep.exe''');
     if Processes.Count = 0 then
       Result := ''
-    else
+    else begin
       Result := 'CAELabWorkbench.exe or CAELabPrep.exe is running. Close all Workbench and Prep windows, portable tools and owned jobs normally, then retry.';
+      Log('CAELab active process: ' + String(Processes.ItemIndex(0).Name));
+    end;
   except
     { Connection, query and Count failures all keep the blocking result. }
   end;

@@ -37,6 +37,29 @@ def configure_install_registry() -> None:
                 break
 
 
+def finish_install_probe(output: Path) -> None:
+    """Keep a successful frozen diagnostic alive for the hosted installer's WMI check."""
+    if (sys.platform != "win32" or not getattr(sys, "frozen", False)
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("CAELAB_CI_RUNNER") != "github-hosted"
+            or os.environ.get("CAELAB_CI_PROBE_DIR") != str(output)):
+        return
+    import time
+
+    runner = Path(os.environ["RUNNER_TEMP"])
+    if (not runner.is_absolute() or not output.is_absolute() or output.resolve(strict=True) != output
+            or output.parent.parent != runner.resolve(strict=True)
+            or not output.parent.name.startswith("caelab-ci-") or output.name not in ("busy-wb", "busy-prep")):
+        raise ValueError("Invalid hosted installer probe directory")
+    release = output.with_suffix(".done")
+    deadline = time.monotonic() + 180
+    (output / "ready").touch(exist_ok=False)
+    while not release.is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Installer did not release the CI probe")
+        time.sleep(0.2)
+
+
 def _run_registry_check(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="CAELabWorkbench --caelab-registry-check", allow_abbrev=False)
     parser.add_argument("--output", required=True, type=Path, help="New absolute output directory")
@@ -109,6 +132,8 @@ def _run_registry_check(argv: list[str]) -> int:
             ok = False
             report.update(status="failed", project_error=str(error))
     (output / "registry-check.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if ok:
+        finish_install_probe(output)
     return 0 if ok else 1
 
 

@@ -10,7 +10,7 @@ import runpy
 import sys
 import tempfile
 
-from apps.workbench_qt.desktop_entry import configure_install_registry
+from apps.workbench_qt.desktop_entry import configure_install_registry, finish_install_probe
 
 _WORKER_MODULES = frozenset({
     "caelab_prep.adapters.gmsh_worker",
@@ -147,6 +147,8 @@ def _run_prep_diagnostics(argv: list[str]) -> int:
 
     report["status"] = "passed" if ok else "failed"
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if ok:
+        finish_install_probe(output)
     return 0 if ok else 1
 
 

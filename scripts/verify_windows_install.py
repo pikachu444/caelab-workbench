@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import archive_windows_bundle as archive
 from . import build_v1_release as release
@@ -35,12 +36,18 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=archive._unique_object)
 
 
-def _frozen(exe, args, cwd, timeout, *, settings=None):
+def _isolated_env():
     env = {k: v for k, v in os.environ.items() if k.upper() not in {
         "PYTHONPATH", "PYTHONHOME", "CAELAB_PREP", "CAELAB_INSTALL_REGISTRY",
         "CAELAB_UI_SETTINGS_PATH", "CAELAB_UI_LANGUAGE", "CAELAB_THEME_MODE",
+        "CAELAB_EXPERT_SETTINGS_PATH", "CAELAB_MDO_SETTINGS_PATH", "CAELAB_CI_PROBE_DIR",
     }}
     env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def _frozen(exe, args, cwd, timeout, *, settings=None):
+    env = _isolated_env()
     if settings is not None:
         env["CAELAB_UI_SETTINGS_PATH"] = str(settings)
     result = subprocess.run([exe, *args], cwd=cwd, env=env, capture_output=True, text=True,
@@ -162,7 +169,7 @@ def _active(record, install: Path, workspace: Path, package):
     return target, uninstaller
 
 
-def _run_setup(setup, root, log, *, fail=False, uninstall=False):
+def _run_setup(setup, root, log, *, fail=False, uninstall=False, timeout=600):
     # No side effects on developer machines, even when invoking this helper directly.
     runner = _hosted_runner()
     for path in (setup, root, log):
@@ -171,7 +178,7 @@ def _run_setup(setup, root, log, *, fail=False, uninstall=False):
     args = [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"]
     if not uninstall:
         args.append(f"/DIR={root}")
-    code = subprocess.run(args, cwd=runner, timeout=600).returncode
+    code = subprocess.run(args, cwd=runner, timeout=timeout).returncode
     print(f"{log.stem} exit code {code}")
     _require(code != 0 if fail else code == 0, f"Unexpected installer exit {code} for {log.name}")
 
@@ -183,6 +190,58 @@ def _hosted_runner():
     _require(root.is_absolute() and root.is_dir(), "Invalid RUNNER_TEMP")
     archive._no_link_parents(root)
     return root.resolve()
+
+
+def _running():
+    script = """
+    $ErrorActionPreference = 'Stop'
+    $active = @(Get-CimInstance Win32_Process -Filter "Name='CAELabWorkbench.exe' OR Name='CAELabPrep.exe'" |
+                  Select-Object ProcessId, ExecutablePath)
+    ConvertTo-Json -InputObject $active -Compress
+    """
+    result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+    return {row["ProcessId"]: Path(row["ExecutablePath"]) for row in json.loads(result.stdout)}
+
+
+def _busy_probe(root, portable, install, setup, remove, label):
+    """One real, cooperative Portable diagnostic stays alive across both refusal checks."""
+    runner = _hosted_runner()
+    _require(root.parent == runner and not _running(), "Unexpected existing Workbench or Prep process")
+    program, flag = {"wb": ("CAELabWorkbench.exe", "--caelab-registry-check"),
+                     "prep": ("CAELabPrep.exe", "--caelab-prep-diagnostics")}[label]
+    exe = portable / program
+    out = root / ("busy-" + label)
+    env = {**_isolated_env(), "CAELAB_CI_PROBE_DIR": str(out)}
+    with out.with_suffix(".log").open("xb") as log:
+        child = subprocess.Popen([exe, flag, "--output", out], cwd=root, env=env,
+                                 stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 120
+            while not (out / "ready").is_file():
+                _require(child.poll() is None and time.monotonic() < deadline, f"{program} failed to signal readiness")
+                time.sleep(0.2)
+            for action, tool in (("install", setup), ("uninstall", remove)):
+                _require(_running() == {child.pid: exe}, f"Unexpected {program} PID or image")
+                receipt = root / f"refused-{label}-{action}.log"
+                _run_setup(tool, install, receipt, fail=True, uninstall=action == "uninstall", timeout=45)
+                _require(child.poll() is None, f"{program} exited before {action} refusal")
+                evidence = f"CAELab active process: {program}".encode("ascii").lower()
+                _require(evidence in receipt.read_bytes().replace(b"\0", b"").lower(),
+                         f"{action} did not report the running {program}")
+        finally:
+            out.with_suffix(".done").touch(exist_ok=False)
+            _require(child.wait(timeout=190) == 0, f"{program} did not exit normally")
+    _require(not _running(), "Unexpected processes after installer refusal")
+
+
+def _settings(location, baseline, *, seed=False):
+    """Use a fresh Qt process to exclude in-memory QSettings caches."""
+    _hosted_runner()
+    args = [sys.executable, "-m", "scripts.verify_windows_settings", str(location), str(baseline)]
+    if seed:
+        args.append("--seed")
+    subprocess.run(args, env={**_isolated_env(), "QT_QPA_PLATFORM": "offscreen"}, timeout=120, check=True)
 
 
 def _project(exe, location, tag, saved=None):
@@ -221,17 +280,19 @@ def _checked_artifacts(output):
     return portable, setup, package
 
 
-def _exercise(root, workspace, first, second):
+def _exercise(root, workspace, first, second, portable):
     setup_a, a = first
     setup_b, b = second
     install = root / "CAELab 설치 검증"
     _require(a["bundle_id"] != b["bundle_id"], "Fixture and release must have different payload IDs")
     _require(not install.exists() and not workspace.exists() and _observe() is None, "Runner is not clean")
     _run_setup(setup_a, install, root / "install-a.log")
-    exe_a, _ = _active(_observe(), install, workspace, a)
+    exe_a, remove_a = _active(_observe(), install, workspace, a)
     archive._no_link_parents(workspace)
     location = Path(tempfile.mkdtemp(prefix="caelab-ci-", dir=workspace))
     saved = _project(exe_a, location, "save")
+    baseline = root / "initial-settings.json"
+    _settings(location, baseline, seed=True)
     data = location / "설치 확인 자료"
     protected = {data / "한글 프로젝트.json": saved["sha256"], data / "프로그램 연결.inp": saved["input_sha256"],
                  data / "작업 환경.ini": saved["settings_sha256"]}
@@ -240,6 +301,13 @@ def _exercise(root, workspace, first, second):
         for path, digest in protected.items():
             archive._no_link_parents(path)
             _require(archive._sha(path) == digest, f"User data changed: {path.name}")
+        _settings(location, baseline)
+
+    for label in ("wb", "prep"):
+        _busy_probe(root, portable, install, setup_b, remove_a, label)
+        exe_a, remove_a = _active(_observe(), install, workspace, a)
+        preserved()
+        _project(exe_a, location, "after-" + label + "-refusal", saved)
 
     # A regular file obstructs the new payload directory, without touching A.
     blocked = install / "payloads" / archive._digest(b["bundle_id"])
@@ -275,11 +343,19 @@ def _exercise(root, workspace, first, second):
     verify_runtime(exe_b.parent, "installed", root)
     _active(_observe(), install, workspace, b)
 
-    _run_setup(remove, install, root / "uninstall.log", uninstall=True)
-    _require(_observe() is None and not exe_a.exists() and not exe_b.exists(),
-             "Per-user registration, shortcuts or executables survived uninstall")
+    def uninstall(tool, name):
+        _run_setup(tool, install, root / name, uninstall=True)
+        _require(_observe() is None and not exe_a.exists() and not exe_b.exists(),
+                 "Per-user registration, shortcuts or executables survived uninstall")
+        preserved()
+
+    uninstall(remove, "uninstall.log")
+    _run_setup(setup_b, install, root / "reinstall-b.log")
+    exe_b, remove = _active(_observe(), install, workspace, b)
     preserved()
-    print("CI-only A, failed upgrade, release B, repair and uninstall preserved the project, input and INI")
+    _project(exe_b, location, "after-reinstall", saved)
+    uninstall(remove, "final-uninstall.log")
+    print("Busy-app refusals, failed upgrade, repair, reinstall and uninstall preserved project and settings")
 
 
 def main():
@@ -302,7 +378,7 @@ def main():
     first = _read(built / "installer-manifest.json")
     setup_a = built / installer.INSTALLER
     _require(first["installer"]["sha256"] == archive._sha(setup_a), "Fixture setup changed")
-    _exercise(root, workspace, (setup_a, first), (setup, package))
+    _exercise(root, workspace, (setup_a, first), (setup, package), unpacked)
 
 
 if __name__ == "__main__":
