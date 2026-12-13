@@ -13,6 +13,7 @@ _ERRORS = {"invalid_provider_action": "응답 형식 또는 인용 범위를 확
            "budget_exhausted": "검토할 내용이 요청 한도를 넘었습니다.",
            "provider_unavailable": "검토 공급자 설정을 확인하세요.",
            "provider_error": "공급자 요청을 완료하지 못했습니다.",
+           "integrity_error": "검토 중에 보존된 원문을 확인할 수 없었습니다. 출처와 원본 파일을 확인하세요.",
            "REVIEW_SOURCE_UNAVAILABLE": "원문까지 대조할 수 없는 자료가 있습니다.",
            "REVIEW_SOURCE_CITATION_UNVERIFIED": "원답변의 출처를 확인할 수 없습니다.",
            "REVIEW_QUOTATION_MISSING": "주장을 뒷받침하는 인용 구간이 없습니다.",
