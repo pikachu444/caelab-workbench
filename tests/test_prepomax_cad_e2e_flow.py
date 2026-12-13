@@ -384,6 +384,44 @@ def test_d32_freecad_prepomax_calculix_paraview_and_expert_e2e(tmp_path: Path, m
         assert updated["turns"][0]["question_scope"] == "case_analysis"
         assert updated["turns"][0]["evidence_id"] == evidence["id"]
         assert updated["turns"][0]["run_id"] == run.id
+
+        # Follow the same attachment through the real provider wire protocol and persisted trace.
+        from caelab.assist import provider_steps, query_tools
+        from test_assist_d20_tools import _ScriptedToolProvider
+
+        def request(call_id, tool, args):
+            return provider_steps.ProviderStep(
+                assistant_message={"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
+                ]},
+                tool_calls=(query_tools.ToolCallV1(call_id, tool, args),),
+            )
+
+        provider = _ScriptedToolProvider([
+            request("describe", "evidence_describe", {"section": "datasets"}),
+            request("mean", "evidence_query_field", {
+                "dataset_id": "native-vtu", "field_id": "DISP", "component": "D1",
+                "selection": {"ids": [3]}, "operator": "mean",
+            }),
+            provider_steps.ProviderStep(assistant_message={"role": "assistant", "content": "1.23456 mm"},
+                                        final_text="1.23456 mm"),
+        ])
+        monkeypatch.setattr(experts, "get_provider", lambda _pid=None: provider)
+        wb.ask_expert_discussion(
+            disc_path, "선택한 프레임에서 절점 3의 X 방향 변위는 얼마인가요?",
+            evidence_id=evidence["id"], template_id="interpretation", expected_revision=updated["revision"],
+        )
+        turn = wb.open_expert_discussion(disc_path)["turns"][-1]
+        assert turn["status"] == "completed" and turn["evidence_id"] == evidence["id"]
+        wire = [json.loads(m["content"])["data"] for m in provider.seen_messages[-1] if m["role"] == "tool"]
+        assert wire[0]["native_dataset"]["dataset_id"] == wire[1]["dataset_id"] == "native-vtu"
+        assert wire[1]["frame_index"] == 0 and wire[1]["values"] == pytest.approx([1.23456])
+        trace = json.loads((disc_path.parent / "assets" / turn["tool_trace_ref"]["path"]).read_bytes())
+        events = [json.loads((disc_path.parent / "assets" / ref["path"]).read_bytes()) for ref in trace["events"]]
+        event = [item for item in events if item["stage"] == "tool_dispatch"][-1]
+        saved = event["evidence_refs"][0]
+        assert saved["base_ref_sha256"] != saved["requested_ref_sha256"]
+        assert all(saved[key] == wire[1][key] for key in ("base_ref_sha256", "requested_ref_sha256", "vtu_sha256"))
     finally:
         wb.close()
 

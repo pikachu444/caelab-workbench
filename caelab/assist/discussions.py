@@ -20,7 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
-from . import experts, relevance
+from . import dat_delivery, experts, literature_delivery, relevance
 from .contracts import (
     QUESTION_SCOPES,
     ROLE_POLICY_V1_ID,
@@ -428,7 +428,7 @@ def _native_proposals(reply, evidence, request_id):
         return []
     if not isinstance(items, list):
         return []
-    targets = {item["source_path"]: item for item in evidence["files"] if item["role"] in {"input", "include"}}
+    targets = {item["source_path"]: item for item in experts.proposal_inputs(evidence)}
     proposals = []
     for item in items:
         if not isinstance(item, dict) or not {"target_file", "location", "before", "after", "reason"} <= item.keys():
@@ -575,7 +575,7 @@ def review_proposal(path, proposal_id, *, expected_revision: int, decision="chec
 
 
 _REQUEST_ARTIFACT_KEYS = ("request_context_ref", "request_artifact_ref", "request_artifact_sha256",
-                          "tool_trace_ref", "retrieval_trace_ref")
+                          "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref", "dat_delivery_ref")
 
 
 def _read_request_json(asset_root, ref, turn_id, role):
@@ -630,9 +630,32 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
         raise ValueError("evidence_pack 제공 근거 형식 불일치")
     if list(dict.fromkeys(item["source"] for item in materials)) != sources:
         raise ValueError("evidence_pack 근거 출처 불일치")
+    if (context.get("literature_delivery_version") == 1 and not turn.get("literature_delivery_ref")
+            and turn.get("status") in ("pending", "interrupted")):
+        if (shown or "knowledge" in sources or turn.get("tool_trace_ref") or turn.get("reply")
+                or turn.get("citations", {}).get("verified") or turn.get("claims")):
+            raise ValueError("미완료 요청에 확정된 문헌 또는 답변이 있습니다.")
+        pending = {"evidence_sources": sources, "evidence_materials": materials, "shown_ids": shown}
+        digest = canonical_sha256(pending)
+        if digest != turn["evidence_pack_hash"] or digest != turn["evidence_pack_sha256"]:
+            raise ValueError("미완료 요청의 근거 해시 불일치")
+        return
     if "evidence_pack_hash" in context or "evidence_materials" in context:
         pack = {"evidence_sources": sources, "evidence_materials": materials, "shown_ids": shown}
         digest = canonical_sha256(pack)
+        if context.get("literature_delivery_version") == 1 and turn.get("literature_delivery_ref"):
+            # The prompt-only context was sealed before the provider was called.
+            # Cancellation or an unavailable provider can leave fewer exposures.
+            initial = {key: context[key] for key in pack}
+            if "dat_totals" in context:
+                digest = canonical_sha256({**pack, "dat_delivery_ref": turn["dat_delivery_ref"]})
+            if (canonical_sha256(initial) != context["evidence_pack_hash"]
+                    or any(value != digest for value in (turn["evidence_pack_hash"], turn["evidence_pack_sha256"]))
+                    or turn.get("evidence_materials", materials) != materials
+                    or [m for m in materials if m["source"] != "knowledge"] != [
+                        m for m in initial["evidence_materials"] if m["source"] != "knowledge"]):
+                raise ValueError("evidence_pack 초기 문헌 또는 표시 해시 불일치")
+            return
         if (any(context.get(key) != value for key, value in pack.items())
                 or any(value != digest for value in (
                     context.get("evidence_pack_hash"), turn.get("evidence_pack_hash"), turn.get("evidence_pack_sha256")
@@ -663,6 +686,10 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
         base_sha = initial_ref["sha256"]
     pack = {"request_context_sha256": base_sha, "evidence_sources": sources,
             "provided_materials": materials, "shown_ids": shown}
+    if context.get("literature_delivery_version") == 1:
+        pack["literature_delivery_ref"] = turn["literature_delivery_ref"]
+    if "dat_totals" in context:
+        pack["dat_delivery_ref"] = turn["dat_delivery_ref"]
     if canonical_sha256(pack) != stored or turn.get("evidence_materials", materials) != materials:
         raise ValueError("evidence_pack 근거 출처 또는 SHA256 불일치")
 
@@ -739,7 +766,10 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         report("request_context_ref", error)
 
-    if trace_ref is None and not completed and turn.get("retrieval_trace_ref") is None:
+    if (trace_ref is None and not completed and turn.get("retrieval_trace_ref") is None
+            and not turn.get("literature_delivery_ref") and not turn.get("dat_delivery_ref")
+            and not (context and context.get("literature_delivery_version") == 1
+                     and turn.get("status") not in ("pending", "interrupted"))):
         return issues
     try:
         trace = _read_request_json(asset_root, trace_ref, turn_id, "tool_trace")
@@ -776,7 +806,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
         verified_events = []
         for seq, event_ref in enumerate(events, 1):
             event = _read_request_json(asset_root, event_ref, turn_id, "trace_event")
-            if contents is not None:
+            if contents is not None or (context and context.get("literature_delivery_version") == 1):
                 verified_events.append(event)
             if type(event.get("seq")) is not int or event["seq"] != seq or event.get("previous_event_sha256") != previous:
                 raise ValueError("추적 이벤트 순서 또는 연결 해시 불일치")
@@ -803,6 +833,35 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
             item for item in turn.get("provided_materials", []) if isinstance(item, dict) and item.get("source") == "knowledge"
         ]:
             raise ValueError("추적 자료 조각과 제공 근거 불일치")
+        if context and ("dat_totals" in context or "dat_delivery_ref" in turn or "dat_delivery_ref" in trace):
+            source = context["dat_totals"]
+            ref = turn["dat_delivery_ref"]
+            if (context.get("literature_delivery_version") != 1 or trace["dat_delivery_ref"] != ref
+                    or context["question_scope"] != "case_analysis" or "result_summary" not in turn["evidence_sources"]
+                    or source["run_id"] != turn["run_id"] or source["evidence_id"] != turn["evidence_id"]
+                    or trace["budget_used"] != turn["budget_used"]):
+                raise ValueError("DAT 요청 근거 또는 전송 기록 불일치")
+            manifest = _read_request_json(asset_root, ref, turn_id, "dat_delivery")
+            displayed = dat_delivery.verify(manifest, source, verified_events, turn["budget_used"]["rounds"])
+            if contents is not None:
+                contents.update(dat_totals=displayed, dat_delivery=manifest)
+        if context and context.get("literature_delivery_version") == 1:
+            delivery_ref = turn["literature_delivery_ref"]
+            if (trace["literature_delivery_ref"] != delivery_ref
+                    or trace["evidence_pack_sha256"] != turn["evidence_pack_sha256"]
+                    or trace["answer_sha256"] != canonical_sha256({
+                        key: turn[key] for key in ("reply", "citations", "claims")})):
+                raise ValueError("문헌 표시 또는 답변 인용 해시 불일치")
+            delivery = _read_request_json(asset_root, delivery_ref, turn_id, "literature_delivery")
+            collected = literature_delivery.verify(asset_root, turn, delivery, verified_events)
+            shown = turn["citations"]["shown_ids"]
+            cited = extract_citations(turn["reply"]) if completed else []
+            if (turn["citations"]["verified"] != [cid for cid in cited if cid in shown]
+                    or turn["citations"]["unverified"] != [cid for cid in cited if cid not in shown]):
+                raise ValueError("전달된 문헌과 답변 인용 불일치")
+            if contents is not None:
+                contents["literature_delivery"] = delivery
+                contents["collected_literature"] = collected
         if (completed and context is not None and "evidence_pack_hash" not in context
                 and "initial_request_context_ref" not in context):
             _verify_legacy_materials(document, turn, context, stored_chunks)
@@ -814,7 +873,10 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
 
 
 def verified_turn_trace(document, turn, asset_root):
-    """Return only the events and excerpts read during this verification pass."""
+    """Return verified trace data. Collected literature includes unsent sources.
+
+    Only 'chunks' denotes excerpts delivered to answer calls on versioned turns.
+    """
     contents = {}
     issues = _turn_artifact_issues(document, turn, asset_root, contents=contents)
     if issues:
@@ -859,17 +921,7 @@ def _provided_materials(discussion, evidence, origin):
     for source in discussion.evidence_sources:
         if source == "knowledge":
             for entry in discussion.knowledge_result.entries:
-                chunk = entry.corpus_chunk
-                provenance = {
-                    key: getattr(chunk, key)
-                    for key in ("edition", "document_sha256", "line_start", "line_end", "char_start", "char_end",
-                                "page_start", "page_end")
-                } if chunk is not None else {}
-                materials.append({"source": source, "citation_id": experts.citation_id(entry),
-                                  "source_kind": entry.source_kind, "review_status": entry.review_status,
-                                  "topic": entry.topic, "text": entry.text,
-                                  "text_sha256": hashlib.sha256(entry.text.encode("utf-8")).hexdigest(),
-                                  **provenance, **origin})
+                materials.append(_knowledge_entry_material(entry, origin))
         elif evidence is not None:
             materials.append(_case_material(source, evidence, origin))
     return materials
@@ -931,6 +983,8 @@ def _knowledge_entry_material(entry, origin: dict) -> dict:
         for key in ("edition", "document_sha256", "line_start", "line_end", "char_start", "char_end",
                     "page_start", "page_end")
     } if chunk is not None else {}
+    if getattr(chunk, "page_breaks", None):
+        provenance["page_breaks"] = list(chunk.page_breaks)
     return {
         "source": "knowledge",
         "citation_id": experts.citation_id(entry),
@@ -1085,6 +1139,12 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         initial_ctx_box = [None]
         tool_results_box = [None]
         completed_tools = []
+        initial_literature = []
+        answer_deliveries = []
+        dat_deliveries = []
+        dat_totals = {}
+        last_answer_round = 0
+        records_delivery = "knowledge" in role_policy.allowed_evidence_sources
         assessment = None
 
         def persist_turn(prepared, *, terminal=None):
@@ -1117,6 +1177,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "evidence_sha256": canonical_sha256(evidence) if evidence is not None else None,
                         "query_plan": query_plan.to_dict(),
                         "retrieval_assessment_profile_ref": profile_ref,
+                        **({"literature_delivery_version": 1} if records_delivery else {}),
+                        **({"dat_totals": dat_totals} if dat_totals else {}),
                         **({"assessment_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None),
                                                    "transport_mode": transport_mode}} if semantic else {}),
                         "review_policy_id": review_policy_id,
@@ -1149,6 +1211,13 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             initial_payload,
                         )
                         initial_ctx_box[0] = (initial_payload, request_context_ref)
+                    if records_delivery:
+                        # A pending or crash-recovered request has no committed answer exposure.
+                        initial_literature.extend(m for m in pack["evidence_materials"] if m["source"] == "knowledge")
+                        pack = {"evidence_sources": [name for name in pack["evidence_sources"] if name != "knowledge"],
+                                "evidence_materials": [m for m in pack["evidence_materials"] if m["source"] != "knowledge"],
+                                "shown_ids": []}
+                        pack_sha = canonical_sha256(pack)
                 capability_limits = {
                     "read_policy_id": "cae-read-v1",
                     "role_policy_id": role_policy.policy_id,
@@ -1327,7 +1396,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             materials = []
             tool_name = query_tools.normalize_tool_name(event["call"]["tool_name"])
             if event["status"] == "completed" and tool_name == "knowledge.search":
-                for ref in event["evidence_refs"]:
+                for ref in event.get("collected_refs", event["evidence_refs"]):
                     entry = dispatcher.collected_knowledge_entries.get(ref.get("citation"))
                     if entry is not None:
                         materials.append(_knowledge_entry_material(entry, origin))
@@ -1335,7 +1404,19 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 completed_tools.append((copy.deepcopy(event), materials))
 
         def request():
-            nonlocal assessment
+            nonlocal assessment, records_delivery, dat_totals
+            prefix_chars = 0
+
+            def preserve_answer(round_number, user, tool_returns):
+                nonlocal last_answer_round
+                batch = literature_delivery.capture(round_number, user, tool_returns,
+                                                    discussion.knowledge_records, prefix_chars, completed_tools)
+                dat_batch = dat_delivery.capture(round_number, user, tool_returns, discussion.dat_record,
+                                                 prefix_chars, completed_tools, dat_totals) if dat_totals else ()
+                if not stopped.is_set():
+                    last_answer_round = round_number
+                    answer_deliveries.extend(batch)
+                    dat_deliveries.extend(dat_batch)
             try:
                 checkpoint("prep")
                 if evidence is not None:
@@ -1346,6 +1427,15 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                           if "knowledge" in template.allowed_tools else None)
                 checkpoint("prep")
                 index = pinned.index if pinned is not None else None
+                dispatcher = query_tools.QueryToolDispatcher(
+                    question_scope=effective_scope, role_policy=role_policy, request_context_hash="",
+                    evidence=evidence, asset_root=asset_root, corpus_root=getattr(index, "root_dir", None),
+                    corpus_revision=index.corpus_revision if index is not None else None, pinned_index=pinned,
+                )
+                totals = dispatcher.dat_totals(check=lambda: checkpoint("prep"))
+                if totals.get("status") == "verified":
+                    dat_totals = totals
+                    records_delivery = True
                 discussion.history = []
                 for prior_turn in history:
                     checkpoint("prep")
@@ -1354,7 +1444,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     ):
                         discussion.history.append(prior_turn)
                 prompt = discussion.build_prompt(
-                    question, pinned_index=pinned, cancel_event=live_cancellation, deadline=prep_deadline
+                    question, pinned_index=pinned, cancel_event=live_cancellation, deadline=prep_deadline,
+                    dat_totals=totals,
                 )
                 materials = _provided_materials(discussion, evidence, origin)
                 k_res = discussion.knowledge_result
@@ -1438,6 +1529,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     )
                     guidance = assessment.review(corpus_specs)
                     if guidance:
+                        prefix_chars = len(guidance) + 2
                         prompt = guidance + "\n\n" + prompt
                     checkpoint("provider")
 
@@ -1446,7 +1538,12 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         provider.timeout_seconds = provider_deadline_box[0] - time.monotonic()
                     if assessment is not None:
                         assessment.rounds += 1
-                    reply = provider.discuss(prompt)
+                    with literature_delivery.answer_boundary(
+                        provider, ({"role": "user", "content": prompt},),
+                        assessment.rounds if assessment is not None else 1,
+                        preserve_answer if records_delivery else None,
+                    ):
+                        reply = provider.discuss(prompt)
                     if not isinstance(reply, str) or not reply.strip():
                         raise ValueError("공급자가 비어 있는 답변을 반환했습니다.")
                     checkpoint("provider")
@@ -1457,24 +1554,23 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         if initial_ctx_box[0] is not None
                         else ""
                     )
-                    corpus_dir = getattr(index, "root_dir", None)
-                    dispatcher = query_tools.QueryToolDispatcher(
-                        question_scope=effective_scope,
-                        role_policy=role_policy,
-                        request_context_hash=init_ref_sha,
-                        evidence=evidence,
-                        asset_root=asset_root,
-                        corpus_root=corpus_dir,
-                        corpus_revision=context["corpus_revision"],
-                        pinned_index=pinned,
-                        original_scope=extract_query_scope(used_plan, facets_arg) if k_res is not None else None,
-                    )
+                    dispatcher.request_context_hash = init_ref_sha
+                    if k_res is not None:
+                        dispatcher.original_scope = extract_query_scope(used_plan, facets_arg)
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
-                        "허용된 읽기 도구를 사용해 검증된 매뉴얼과 실행 근거만 조회하고, "
+                        "먼저 이번 질문에 주어진 근거를 읽고, 충분하면 바로 답하세요. "
+                        "추가 자료가 필요할 때만 허용된 읽기 도구로 조회하세요. "
                         "수치와 인용([근거: <자료>:<조각 id>])을 절대 지어내지 마세요. "
                         f"질문 범위: {effective_scope}."
                     )
+                    if dat_totals:
+                        system_prompt += (
+                            " 이번 요청에는 검증한 DAT 집합별 힘이 이미 포함되어 있습니다. "
+                            "DAT 집합의 total_force 질문에는 도구 호출 없이 sets의 x, y, z 값을 읽고 "
+                            "요청한 성분과 계산식, 단위만 짧게 답하세요. "
+                            "절점 필드 도구로는 집합별 힘을 조회할 수 없습니다."
+                        )
                     grounded = provider_steps.run_grounded_request(
                         provider=provider,
                         system_prompt=system_prompt,
@@ -1485,6 +1581,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         check_cancelled=lambda: checkpoint("provider"),
                         assessment=assessment,
                         on_tool_event=lambda event: preserve_tool_event(event, dispatcher),
+                        on_answer_delivery=preserve_answer if records_delivery else None,
                     )
                     tool_results_box[0] = (grounded, dispatcher)
                     checkpoint("provider")
@@ -1575,6 +1672,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 pass
         stopped.set()
         tool_snapshot = tuple(completed_tools)
+        delivery_snapshot = tuple(answer_deliveries)
+        dat_snapshot = tuple(dat_deliveries)
         tool_run_info = tool_results_box[0]
         if status in {"cancelled", "timed_out"}:
             try:
@@ -1599,7 +1698,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             "rounds": (
                 tool_run_info[0].rounds
                 if tool_run_info is not None
-                else (1 if provider_started.is_set() else 0)
+                else max(last_answer_round, int(provider_started.is_set()))
             ),
         }
         if assessment is not None:
@@ -1652,15 +1751,33 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     final_turn["capability_limits"]["semantic_relevance_assessed"] = any(
                         event["status"] == "completed" for event in assessment.events
                     )
-                # Retrieval is separate from answer verification. Preserve the same
-                # frozen evidence pack even when no answer or assessment arrived.
-                shown = final_turn["citations"]["shown_ids"]
                 materials_list = final_turn["provided_materials"]
-                for _, materials in tool_snapshot:
-                    for material in materials:
-                        if material["citation_id"] not in shown:
-                            shown.append(material["citation_id"])
-                            materials_list.append(material)
+                shown = final_turn["citations"]["shown_ids"]
+                delivery_pack = {}
+                if records_delivery:
+                    collected = list(initial_literature)
+                    collected.extend(m for _, batch in tool_snapshot for m in batch)
+                    visible, receipt = literature_delivery.freeze(
+                        asset_root, request_id, collected, delivery_snapshot, _DISCUSSIONS_PRODUCER)
+                    literature_delivery.bind_events(grounded_events, receipt)
+                    materials_list[:] = [m for m in materials_list if m["source"] != "knowledge"] + visible
+                    shown[:] = [m["citation_id"] for m in visible]
+                    delivery_pack["literature_delivery_ref"] = _write_immutable_request_json(
+                        asset_root, f"requests/{request_id}/literature.json", f"literature-delivery:{request_id}",
+                        "literature_delivery", "cae-literature-delivery-v1", {"request_id": request_id, **receipt})
+                    if dat_totals:
+                        dat_receipt = dat_delivery.freeze(dat_totals, dat_snapshot)
+                        delivery_pack["dat_delivery_ref"] = _write_immutable_request_json(
+                            asset_root, f"requests/{request_id}/dat.json", f"dat-delivery:{request_id}",
+                            "dat_delivery", "cae-dat-delivery-v1", {"request_id": request_id, **dat_receipt})
+                    final_turn.update(delivery_pack)
+                    if initial_ctx_box[0] is None:
+                        sources = list(dict.fromkeys(m["source"] for m in materials_list))
+                        prompt_pack = {"evidence_sources": sources, "evidence_materials": materials_list, "shown_ids": shown}
+                        if dat_totals:
+                            prompt_pack["dat_delivery_ref"] = delivery_pack["dat_delivery_ref"]
+                        digest = canonical_sha256(prompt_pack)
+                        final_turn.update(evidence_sources=sources, evidence_pack_hash=digest, evidence_pack_sha256=digest)
                 if status == "completed":
                     if tool_run_info is not None:
                         _, dispatcher = tool_run_info
@@ -1736,6 +1853,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                                 "evidence_sources": final_sources,
                                 "provided_materials": materials_list,
                                 "shown_ids": shown,
+                                **delivery_pack,
                             }
                             final_digest = canonical_sha256(final_pack)
                             final_ctx_payload = {
@@ -1781,6 +1899,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             "evidence_sources": fail_sources,
                             "provided_materials": fail_materials,
                             "shown_ids": fail_shown,
+                            **delivery_pack,
                         }
                         fail_digest = canonical_sha256(fail_pack)
                         fail_ctx_payload = {
@@ -1884,6 +2003,10 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "tool_call_count": tool_call_count,
                         "status": status,
                         "budget_used": final_turn["budget_used"],
+                        **({"answer_sha256": canonical_sha256({
+                                key: final_turn[key] for key in ("reply", "citations", "claims")}),
+                            "evidence_pack_sha256": final_turn["evidence_pack_sha256"],
+                            **delivery_pack} if records_delivery else {}),
                         **({"retrieval_decisions_sha256": canonical_sha256(final_turn["retrieval_decisions"])}
                            if semantic else {}),
                     },

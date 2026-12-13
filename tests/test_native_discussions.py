@@ -673,6 +673,28 @@ def test_legacy_proposals_load_and_review_safely(tmp_path, monkeypatch, malforme
         assert doc["proposals"][0]["target_sha256"] == hashlib.sha256(model.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("role", ["interpretation", "next_test", "convergence", "material"])
+def test_prompt_and_saved_proposals_use_only_readable_original_inputs(tmp_path, monkeypatch, role):
+    path, doc, provider = prepared(tmp_path, monkeypatch)
+    source = evidence("B", summary_text="DAT 집합 BASE: 원 합계={\"total_force\":[4,5,-6]}")
+    for kind in ("execution_input", "frd", "dat", "log", "include"):
+        source["files"].append({**source["files"][0], "role": kind, "source_path": "/run/" + kind,
+                                "verification": "mismatch" if kind == "include" else "recorded_match"})
+    doc = service.attach_evidence(path, source, expected_revision=doc["revision"])
+    provider.reply = "```proposals\n" + json.dumps([
+        dict(target_file=item["source_path"], location="line 1", before=1, after=2, reason="edit")
+        for item in source["files"]
+    ]) + "\n```"
+    doc = ask(path, doc, evidence_id="B", template_id=role)
+    prompt, = provider.prompts
+    assert "DAT 집합 BASE" in prompt and "[X, Y, Z]" in prompt
+    assert "/run/" not in prompt
+    allowed = role in {"convergence", "material"}
+    assert ("target_file" in prompt) == allowed
+    assert ("/original/B.inp" in prompt) == allowed
+    assert [item["target_file"] for item in doc["proposals"]] == (["/original/B.inp"] if allowed else [])
+
+
 def test_provider_cannot_propose_execution_snapshots_as_originals(tmp_path, monkeypatch):
     path, doc, provider = prepared(tmp_path, monkeypatch)
     value = evidence("B")

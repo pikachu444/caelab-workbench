@@ -23,6 +23,7 @@ from ..artifact_refs import (
 )
 from . import corpus as corpus_mod
 from . import knowledge
+from . import literature_delivery
 from .contracts import (
     CorpusChunkSpec,
     QueryPlan,
@@ -228,6 +229,12 @@ def _extract_secrets(headers: Mapping[str, str] | None = None, url: str = "") ->
     return secrets
 
 
+def sensitive_literature(provider, *texts):
+    """A masked string cannot be represented as an exact source quotation."""
+    secrets = [getattr(provider, key, "") for key in ("api_key", "endpoint")]
+    return any(_redact_secret_text(text, secrets=secrets) != text for text in texts)
+
+
 def _enforce_messages_char_budget(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -367,6 +374,7 @@ def _http_post_json(
         if remaining <= 0.0:
             raise TimeoutError("provider HTTP budget exhausted")
     try:
+        literature_delivery.observe_http(payload)
         with opener(req, timeout=remaining) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
@@ -1142,6 +1150,7 @@ def run_grounded_request(
     check_cancelled: Callable[[], Any] | None = None,
     assessment=None,
     on_tool_event: Callable[[dict[str, Any]], None] | None = None,
+    on_answer_delivery: Callable | None = None,
 ) -> GroundedRunResult:
     """Execute bounded multi-round tool-calling loop strictly within cae-read-v1 budgets."""
     caps: ProviderCapabilities = (
@@ -1234,12 +1243,14 @@ def run_grounded_request(
         if assessment is not None:
             assessment.rounds = rounds
         try:
-            step: ProviderStep = provider.step(
-                step_messages,
-                tools=tools,
-                deadline=step_deadline,
-                cancel=check_cancelled,
-            )
+            _check_cancelled(check_cancelled)
+            with literature_delivery.answer_boundary(provider, step_messages, rounds, on_answer_delivery):
+                step: ProviderStep = provider.step(
+                    step_messages,
+                    tools=tools,
+                    deadline=step_deadline,
+                    cancel=check_cancelled,
+                )
         except TimeoutError as exc:
             provider_elapsed += max(0.0, time.monotonic() - call_started)
             safe_timeout = _redact_secret_text(
@@ -1452,7 +1463,29 @@ def run_grounded_request(
             _check_cancelled(check_cancelled)
             calls_used += 1
             result = dispatcher.dispatch(call, deadline=deadline, check_cancelled=check_cancelled)
-            bounded_json, _ = result.to_bounded_json()
+            bounded_json, shrunk = result.to_bounded_json()
+            event_data = {}
+            if call.canonical_name == "knowledge.search":
+                # Dispatch is a collection event. A later answer step may see
+                # a smaller result, or never be launched at all.
+                refs = result.evidence_refs
+                entries = [dispatcher.collected_knowledge_entries.get(ref.get("citation")) for ref in refs]
+                if sensitive_literature(provider, bounded_json, json.dumps(call.to_dict(), ensure_ascii=False), *(
+                        value for entry in entries if entry for value in (entry.text, entry.topic))):
+                    bounded_json = json.dumps({"status": "partial", "limits": {"truncated": True},
+                                               "data": {"notice": "Sensitive literature withheld."}})
+                    refs = []
+                    shrunk = True
+                    call_id = "[REDACTED]" if sensitive_literature(provider, call.call_id) else call.call_id
+                    event_data.update(call={"call_id": call_id, "tool_name": call.tool_name, "arguments": {}},
+                                      error=None, provenance={}, masked=True)
+                bounded = _strict_loads(bounded_json)
+                hits = {row["citation"] for row in (bounded.get("data") or {}).get("hits", ())}
+                event_data.update(
+                    collected_refs=refs, evidence_refs=[ref for ref in refs if ref["citation"] in hits],
+                    tool_status=bounded.get("status", "partial"),
+                    limits={**result.limits, "truncated": shrunk or result.limits.get("truncated", False)},
+                )
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.call_id,
@@ -1470,6 +1503,7 @@ def run_grounded_request(
                 "limits": result.limits,
                 "elapsed_ms": result.elapsed_ms,
                 "finished_at": _utc_now(),
+                **event_data,
             })
             if on_tool_event is not None:
                 on_tool_event(events[-1])

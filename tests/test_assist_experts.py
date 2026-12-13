@@ -91,6 +91,31 @@ def test_discussion_is_grounded_and_keeps_history():
     assert "평형이 맞나요?" in provider.last_prompt
 
 
+@pytest.mark.parametrize("role", ["interpretation", "next_test"])
+def test_read_only_role_ignores_unsolicited_model_proposals(role):
+    provider = FakeProvider()
+    discussion = Discussion(template=get_template(role), summary_text="요약",
+                            model_text="PRIVATE INPUT", provider=provider)
+    result = discussion.ask("해석해 주세요")
+    assert "PRIVATE INPUT" not in provider.last_prompt and "target_path" not in provider.last_prompt
+    assert "target_path" in result["reply"]  # keep the original answer for review
+    assert not result["proposals"] and not discussion.proposals
+
+
+def test_old_automatic_failures_need_explicit_allowed_sources():
+    discussion = Discussion(
+        template=get_template("interpretation"), summary_text="요약", provider=FakeProvider(),
+        failures=["user note", {"reason": "user reject", "proposal_id": "p", "evidence_sources": []},
+                  {"reason": "no source"}, {"reason": "empty source", "request_id": "r", "evidence_sources": []},
+                  {"reason": "hidden log", "evidence_sources": ["solver_log"]},
+                  {"reason": "bad source", "evidence_sources": [{}]},
+                  {"reason": "allowed result", "evidence_sources": ["result_summary"]}],
+    )
+    prompt = discussion.build_prompt("다음 검토")
+    assert all(reason in prompt for reason in ("user note", "user reject", "allowed result"))
+    assert all(reason not in prompt for reason in ("no source", "empty source", "hidden log", "bad source"))
+
+
 def test_interpretation_template_cannot_read_log():
     provider = FakeProvider()
     discussion = Discussion(

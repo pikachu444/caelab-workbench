@@ -233,13 +233,23 @@ def test_query_field_rejects_manual_and_reads_real_runstore_vtu(tmp_path):
     assert m_res.status == "error" and m_res.error["code"] == "UNSUPPORTED_CAPABILITY"
 
     # Real RunStore + VTU-1 conversion
+    from caelab.native.results import collect_results
+    from test_native_results import _field, _geometry
+
     store = RunStore(tmp_path / "store")
     run_id = "1" * 32
     workdir = store.root / run_id
     (workdir / "results").mkdir(parents=True)
-    vtu_data = _vtu_bytes()
-    (workdir / "results/selected.vtu").write_bytes(vtu_data)
+    nodes = (81, 10, 90, 25)
+    frd = _geometry(ids=nodes, connectivity=nodes) + _field([(node, [3, 4, 0]) for node in nodes])
+    (workdir / "model.frd").write_text(frd + " 9999\n", encoding="ascii")
+    result = collect_results(workdir)
+    selected = result["frames"][0]["vtu_file"]
+    artifacts = {name: hashlib.sha256((workdir / name).read_bytes()).hexdigest()
+                 for name in ("model.frd", *result["exchange_files"])}
     (workdir / "model.inp").write_text("** test", encoding="utf-8")
+    revision = hashlib.sha256((workdir / "model.inp").read_bytes()).hexdigest()
+    deck = {"execution_path": "model.inp", "execution_sha256": revision, "original_sha256": revision}
     run = NativeRun(
         id=run_id,
         node_id="node-1",
@@ -248,11 +258,11 @@ def test_query_field_rejects_manual_and_reads_real_runstore_vtu(tmp_path):
         state="completed",
         parse_state="readable",
         input_path=str(workdir / "model.inp"),
-        input_revision="a" * 64,
+        input_revision=revision,
         units={"length": "mm", "force": "N"},
         unit_source="declared",
-        snapshot={"artifacts": {"results/selected.vtu": hashlib.sha256(vtu_data).hexdigest()}},
-        result={"frames": []},
+        snapshot={"artifacts": artifacts, "files": [deck], "input_revision": revision},
+        result=result,
         finished_at=utc_now(),
         returncode=0,
     )
@@ -260,7 +270,7 @@ def test_query_field_rejects_manual_and_reads_real_runstore_vtu(tmp_path):
 
     mgr = JobManager()
     try:
-        plan = operations.plan_conversion(store, run_id, "VTU-1", frame_ids=["results/selected.vtu"])
+        plan = operations.plan_conversion(store, run_id, "VTU-1", frame_ids=[selected])
         submitted = operations.submit_conversion(mgr, store, plan)
         deadline = time.monotonic() + 10.0
         receipt = submitted
@@ -271,7 +281,7 @@ def test_query_field_rejects_manual_and_reads_real_runstore_vtu(tmp_path):
     finally:
         assert mgr.close(timeout=10)
 
-    ev = capture_run_evidence(run, store.root / "discussions/t1/assets")
+    ev = capture_run_evidence(run, store.root / "discussions/t1/assets", frame_index=0)
     r_disp = query_tools.QueryToolDispatcher(
         question_scope="case_analysis",
         role_policy=full_policy,
@@ -290,6 +300,7 @@ def test_query_field_rejects_manual_and_reads_real_runstore_vtu(tmp_path):
     )
     assert q_res.status == "ok"
     assert q_res.data["values"] == [3.0]
+    assert q_res.data["entity_ids"] == [81]
     assert q_res.data["units"] == {"symbol": "mm", "dimension": "length"}
     assert q_res.provenance["run_id"] == run_id
     assert q_res.evidence_refs[0]["kind"] == "result_ref"
@@ -1923,21 +1934,26 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         tool, assessment = events[1:-1]
         assert tool["round"] == 1 and tool["stage"] == "tool_dispatch"
         assert tool["status"] == "completed" and tool["call"]["call_id"] == "recovered"
-        assert tool["evidence_refs"] and tool["provenance"]["source_hashes"]
-        hit, = tool["evidence_refs"]
-        material, = turn["provided_materials"]
+        assert tool["provenance"]["source_hashes"]
+        assert tool["evidence_refs"] == [] and tool["answer_rounds"] == []
+        hit, = tool["collected_refs"]
+        verified = discussions.verified_turn_trace(discussions.load_discussion(path), turn, assets)
+        material, = verified["collected_literature"]
         assert material["citation_id"] == hit["citation"]
         assert material["document_sha256"] == hit["document_sha256"]
         assert material["text_sha256"] == hit["text_sha256"] == hashlib.sha256(material["text"].encode()).hexdigest()
         assert "penalty stiffness" in material["text"]
         assert material["edition"] == "2.22" and material["line_start"] <= material["line_end"]
-        assert turn["evidence_sources"] == ["knowledge"]
-        assert turn["citations"] == {"shown_ids": [hit["citation"]], "verified": [], "unverified": []}
+        assert turn["evidence_sources"] == [] and turn["provided_materials"] == []
+        assert turn["citations"] == {"shown_ids": [], "verified": [], "unverified": []}
         assert not turn["claims"] and not turn["capability_limits"]["semantic_relevance_assessed"]
         assert turn["retrieval_decisions"][-1]["status"] == "insufficient"
-        chunk_ref, = trace["chunks"]
+        assert trace["chunks"] == verified["chunks"] == []
+        assert verified["literature_delivery"]["deliveries"] == []
+        chunk_ref = turn["literature_delivery_ref"]
+        assert trace["literature_delivery_ref"] == chunk_ref
         chunk_path = assets / chunk_ref["path"]
-        assert json.loads(chunk_path.read_bytes())["chunks"] == [material]
+        assert json.loads(chunk_path.read_bytes())["collection"] == [material]
         assert hashlib.sha256(chunk_path.read_bytes()).hexdigest() == chunk_ref["sha256"]
         assert assessment["round"] == 2 and assessment["stage"] == "retrieval_assessment"
         assert assessment["status"] == stop and "assessment_trace_ref" not in assessment
@@ -1970,7 +1986,9 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         win.wait_for_asset_verification()
         win.show_trace_drawer()
         detail = views[-1][1]
-        assert material["text"].strip() in detail and material["citation_id"] in detail
+        quoted = [line.removeprefix("│ ") for line in detail.splitlines() if line.startswith("│ ")]
+        assert quoted == material["text"].splitlines() and material["citation_id"] in detail
+        assert material["text_sha256"] in detail and "제공된 ID: []" in detail
         assert material["edition"] in detail and f"{material['line_end']}행" in detail
         assert "insufficient" in detail
         chunk_path.write_bytes(chunk_path.read_bytes().replace(b"penalty stiffness", b"altered stiffness"))

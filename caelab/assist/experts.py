@@ -20,7 +20,7 @@ import json
 import os
 import re
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .knowledge import (
     KnowledgeSearchResult, PinnedKnowledgeIndex, citation_fields, citation_id, infer_solver,
@@ -102,6 +102,13 @@ class Proposal:
 
 
 _PROPOSAL_BLOCK = re.compile(r"```proposals\s*(.*?)```", re.DOTALL)
+
+
+def proposal_inputs(evidence):
+    """Only original inputs can be identified as manual changes in a native reply."""
+    return [item for item in evidence.get("files", ())
+            if item.get("role") in {"input", "include"} and item.get("source_path")
+            and item.get("verification") != "mismatch"]
 
 
 def parse_proposals(reply_text: str) -> list[Proposal]:
@@ -189,6 +196,7 @@ class OpenScienceProvider(ExpertProvider):
     """OpenScience Windows CLI transport (prompt_only default; optional structured_action)."""
 
     id = "openscience"
+    records_answer_transport = True
     name = "OpenScience (ChatGPT 구독)"
 
     def __init__(self, *, structured_action: bool | None = None):
@@ -264,6 +272,8 @@ class OpenScienceProvider(ExpertProvider):
 
 class _NativeToolsCapabilityMixin:
     """Shared ProviderCapabilities & probe-fingerprint computation for tool-capable providers."""
+
+    records_answer_transport = True
 
     def _native_capabilities(self, *, endpoint: str, model: str, ok: bool, reason: str):
         from .provider_steps import (
@@ -646,6 +656,8 @@ class Discussion:
     knowledge_ids: list = field(default_factory=list)  # citation ids actually shown
     solver_id: str = ""
     knowledge_result: KnowledgeSearchResult | None = field(default=None, init=False)
+    knowledge_records: list = field(default_factory=list, init=False)
+    dat_record: tuple[int, str] | None = field(default=None, init=False)
     native_evidence: dict | None = None
     question_scope: str = "case_analysis"
     evidence_sources: list = field(default_factory=list, init=False)
@@ -656,9 +668,13 @@ class Discussion:
         return self.question_scope == "theory"
 
     def build_prompt(self, question: str, *, pinned_index: PinnedKnowledgeIndex | None = None,
-                     cancel_event=None, deadline: float | None = None) -> str:
+                     cancel_event=None, deadline: float | None = None, dat_totals=None) -> str:
         self.knowledge_ids = []  # citations are checked against this request only
         self.knowledge_result = None
+        self.knowledge_records = []
+        self.dat_record = None
+        dat_line = None
+        record_lines = {}
         theory_mode = self._is_theory_mode()
         allowed_tools = set(self.template.allowed_tools)
         self.evidence_sources = []
@@ -679,6 +695,11 @@ class Discussion:
             ]
             if "result_summary" in allowed_tools:
                 self.evidence_sources.append("result_summary")
+                if self.native_evidence is not None and dat_totals and dat_totals.get("status") == "verified":
+                    parts.append("[현재 DAT 마지막 단계의 집합별 원 합계 — sets의 x, y, z 성분과 units.symbol 단위]")
+                    dat_line = len(parts)
+                    parts.append(json.dumps(dat_totals, ensure_ascii=False, sort_keys=True, allow_nan=False))
+                    parts.append("표에 없는 값은 미확인입니다. 힘 합계를 반력이나 평형 검증으로 단정하지 마세요.")
                 parts += ["", "[근거 — 결과 요약]", json.dumps(self.summary_text, ensure_ascii=False)]
             if "result_summary" in allowed_tools and self.native_evidence is not None:
                 parts += ["[현재 발언의 출처]", json.dumps({key: self.native_evidence.get(key) for key in
@@ -702,6 +723,15 @@ class Discussion:
             )
             entries = self.knowledge_result.entries
             if entries:
+                from .provider_steps import sensitive_literature
+
+                entries = [entry for entry in entries if not sensitive_literature(
+                    self.provider, entry.text, entry.topic, citation_id(entry), entry.source_kind, entry.review_status,
+                    json.dumps(citation_fields(entry), ensure_ascii=False))]
+                if len(entries) != len(self.knowledge_result.entries):
+                    self.knowledge_result = replace(self.knowledge_result, entries=entries,
+                                                    status="ok" if entries else "no_material")
+            if entries:
                 self.evidence_sources.append("knowledge")
                 knowledge_shown = True
                 parts += ["", "[근거 — 문헌 지식 팩]"]
@@ -714,6 +744,7 @@ class Discussion:
                 for entry in entries:
                     fields = citation_fields(entry)
                     self.knowledge_ids.append(fields["citation"])
+                    record_lines[len(parts)] = fields["citation"]
                     parts.append(json.dumps({
                         **fields, "source_kind": entry.source_kind,
                         "source_type": source_labels.get(entry.source_kind, entry.source_kind),
@@ -729,13 +760,18 @@ class Discussion:
         if self.constraints:
             parts += ["", "[사용자 제약 — 이전 논의에서 유지]"]
             parts += [json.dumps(c, ensure_ascii=False) for c in self.constraints]
-        failures = [
-            failure for failure in self.failures
-            if isinstance(failure, str) or (
-                not theory_mode and isinstance(failure, dict)
-                and set(failure.get("evidence_sources") or ()) <= allowed_tools
-            )
-        ]
+        failures = []
+        for failure in self.failures:
+            if isinstance(failure, str):
+                failures.append(failure)
+            elif not theory_mode and isinstance(failure, dict):
+                sources = failure.get("evidence_sources")
+                # Explicit rejection reasons are user context, even with no tool sources.
+                if isinstance(sources, (list, tuple)) and (
+                    (sources and all(isinstance(s, str) and s in allowed_tools for s in sources))
+                    or (not sources and failure.get("proposal_id") and not failure.get("request_id"))
+                ):
+                    failures.append(failure)
         if failures:
             parts += ["", "[이전 후보가 실패한 이유 — 이전 논의에서 유지]"]
             parts.extend(json.dumps(failure, ensure_ascii=False) for failure in failures)
@@ -756,6 +792,24 @@ class Discussion:
             history.append(json.dumps({key: turn.get(key) for key in keys}, ensure_ascii=False))
         if history:
             parts += ["", "[이전 논의]", *history]
+        inputs = (proposal_inputs(self.native_evidence)
+                  if self.native_evidence is not None and "model_summary" in self.evidence_sources else [])
+        if not theory_mode and self.native_evidence is not None and "result_summary" in self.evidence_sources:
+            parts += [
+                "",
+                "현재 첨부의 결과 요약으로 답할 수 있으면 추가 조회 없이 답하세요. "
+                "각 수치의 출처와 단위를 밝히고, 이전 실행의 수치를 섞지 마세요. "
+                "필드 조회가 필요하면 evidence_describe에서 확인한 식별자만 사용하세요.",
+            ]
+            if self.native_evidence.get("solver_id") == "calculix" and "DAT 집합 " in self.summary_text:
+                parts.append(
+                    "DAT 집합별 원 합계는 위 결과 요약에서 직접 읽으세요. "
+                    "total_force는 [X, Y, Z] 순서입니다. 부호를 보존하고 각 계산식을 적으세요. "
+                    "집합이 겹치면 중복 합산하지 마세요. 절점 필드 조회로 집합 합계를 구할 수 없습니다. "
+                    "FRD의 선택 프레임과 DAT의 마지막 단계는 독립적입니다."
+                )
+            if dat_totals and dat_line is None:
+                parts.append("DAT 집합별 원 합계의 원본 대조는 완료되지 않았습니다. 검증 한계를 밝히세요.")
         parts += [
             "",
             f"질문: {question}",
@@ -774,7 +828,9 @@ class Discussion:
                 "첨부된 실행·입력 파일이 없으므로 파일 변경 제안(```proposals)을 작성하지 마세요. "
                 "이론과 문헌의 적용 범위·가정·한계를 분명히 밝히세요."
                 if theory_mode else
-                "변경 제안은 답변 끝 ```proposals JSON 목록에 target_file(제공된 입력 파일), "
+                "현재 역할에서 확인한 원본 입력이 없습니다. 질문에 대한 분석과 한계만 답하세요."
+                if "model_summary" not in self.evidence_sources or (self.native_evidence is not None and not inputs) else
+                "입력 변경이 필요한 경우에만 답변 끝 ```proposals JSON 목록에 target_file(제공된 입력 파일), "
                 "location(파일 내 위치), before(전 값), after(후 값), reason(이유)을 적으세요. "
                 "파일과 위치가 확인되지 않으면 구체적 변경을 제안하지 마세요. 모든 제안은 미적용입니다."
                 if self.native_evidence is not None else
@@ -782,10 +838,17 @@ class Discussion:
             ),
             "적용과 실행은 사용자의 별도 명령입니다.",
         ]
-        if not theory_mode and self.native_evidence is not None and "model_summary" in self.evidence_sources:
+        if inputs:
             parts += ["[읽은 입력 파일 출처]", json.dumps(
-                [{"role": f.get("role"), "source_path": f.get("source_path")} for f in self.native_evidence.get("files", [])],
+                [{"role": f["role"], "source_path": f["source_path"]} for f in inputs],
                 ensure_ascii=False)]
+        offset = 0
+        for i, part in enumerate(parts):
+            if i == dat_line:
+                self.dat_record = (offset, part)
+            if i in record_lines:
+                self.knowledge_records.append((offset, part, record_lines[i]))
+            offset += len(part) + 1
         return "\n".join(parts)
 
     def ask(self, question: str) -> dict:
@@ -799,7 +862,8 @@ class Discussion:
             return {"available": False, "reply": reason, "proposals": [],
                     "unverified_citations": []}
         reply = self.provider.discuss(self.build_prompt(question))
-        proposals = [] if theory_mode else parse_proposals(reply)
+        proposals = (parse_proposals(reply) if not theory_mode and self.native_evidence is None
+                     and "model_summary" in self.evidence_sources else [])
         unverified = verify_citations(reply, self.knowledge_ids)
         self.history.append({"question": question, "reply": reply, "status": "completed",
                              "question_scope": "theory" if theory_mode else "case_analysis",
