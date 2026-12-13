@@ -51,11 +51,11 @@ def observe_http(payload):
         observe(*_parts(payload["messages"]))
 
 
-def observe_structured(messages):
+def observe_cli_started():
+    """The subscribed CLI has inherited the UTF-8 prompt via stdin."""
     observe = _BOUNDARY.get()
     if observe is not None:
-        # The structured action adapter embeds each string verbatim behind a role prefix.
-        observe(*_parts(messages))
+        observe()
 
 
 @contextmanager
@@ -68,7 +68,15 @@ def answer_boundary(provider, messages, round_number, record):
         record(round_number, *_parts(messages))
         yield
         return
-    token = _BOUNDARY.set(lambda user, tools: record(round_number, user, tools))
+
+    def delivered(user=None, tools=None):
+        # CLI structured actions embed the same strings verbatim behind role
+        # prefixes. Only the transport can confirm the process actually started.
+        if user is None:
+            user, tools = _parts(messages)
+        record(round_number, user, tools)
+
+    token = _BOUNDARY.set(delivered)
     try:
         yield
     finally:

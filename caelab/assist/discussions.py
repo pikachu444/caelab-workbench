@@ -1506,9 +1506,12 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         provider.timeout_seconds = provider_deadline_box[0] - time.monotonic()
                     if assessment is not None:
                         assessment.rounds += 1
-                    if records_delivery:
-                        preserve_answer(assessment.rounds if assessment is not None else 1, prompt, ())
-                    reply = provider.discuss(prompt)
+                    with literature_delivery.answer_boundary(
+                        provider, ({"role": "user", "content": prompt},),
+                        assessment.rounds if assessment is not None else 1,
+                        preserve_answer if records_delivery else None,
+                    ):
+                        reply = provider.discuss(prompt)
                     if not isinstance(reply, str) or not reply.strip():
                         raise ValueError("공급자가 비어 있는 답변을 반환했습니다.")
                     checkpoint("provider")

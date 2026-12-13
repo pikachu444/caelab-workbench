@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 
+from . import literature_delivery
+
 IS_WINDOWS = sys.platform == "win32"
 VERSION = "2.0.146"
 MODEL = re.compile(r"openai-codex/[A-Za-z0-9._-]+\Z")
@@ -144,6 +146,7 @@ class SubscriptionTransport:
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
+                literature_delivery.observe_cli_started()
                 while True:
                     self._checkpoint(deadline)
                     try:

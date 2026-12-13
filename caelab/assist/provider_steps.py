@@ -882,7 +882,6 @@ class OpenScienceStructuredAdapter:
             '{"type":"final","answer":"...","claims":[]}'
             " 로 반환하세요.\n\n" + "\n".join(transcript_lines)
         )
-        literature_delivery.observe_structured(messages)
         raw = self.discuss_fn(prompt)
         _check_cancelled(cancel)
         raw_bytes = raw.encode("utf-8", errors="replace")
