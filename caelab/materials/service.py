@@ -3563,17 +3563,45 @@ class CalibrationStudyService:
             self._prepared_applies[plan.plan_id] = _PreparedApply(plan, client, str(uuid.uuid4()))
         return plan
 
+    @staticmethod
+    def _apply_target(target: Mapping[str, Any]) -> dict[str, Any]:
+        return {key: target[key] for key in (
+            "document_id", "resource_id", "object_id", "kind", "native_scope", "mesh_revision",
+            "material_id", "keyword") if type(target.get(key)) in (str, int)}
+
+    def apply_history(self, evaluation_id: str) -> list[dict[str, Any]]:
+        """Detached receipts and unresolved attempts, newest original request first."""
+        history = []
+        with self._state_lock:
+            for collection in ("applies", "pending_applies"):
+                for item in reversed(self._manifest.get(collection, ())):
+                    if item["evaluation_id"] != evaluation_id:
+                        continue
+                    row = _to_plain_json(item)
+                    if "request_id" not in row:
+                        # Older studies stored a receipt but no request identity
+                        # or original send time. They cannot authorize recovery.
+                        row.update(legacy=True, request_id=None, requested_at=row.get("applied_at", ""),
+                                   target=self._apply_target(row.get("target", {})))
+                    history.append(row)
+        return sorted(history, key=lambda row: row["requested_at"], reverse=True)
+
+    def _pending_row(self, evaluation_id: str, request_id: str | None) -> dict[str, Any] | None:
+        for row in reversed(self._manifest.get("pending_applies", ())):
+            if (row["evaluation_id"] == evaluation_id and not row.get("superseded_by")
+                    and (request_id is None or row["request_id"] == request_id)):
+                return row
+        return None
+
     def pending_apply_status(self, evaluation_id: str) -> dict[str, Any] | None:
         """Most recent unresolved request, including after closing and reopening the study."""
         with self._state_lock:
-            for row in reversed(self._manifest.get("pending_applies", ())):
-                if row["evaluation_id"] == evaluation_id and not row.get("superseded_by"):
-                    return _to_plain_json(row)
-        return None
+            row = self._pending_row(evaluation_id, None)
+            return _to_plain_json(row) if row is not None else None
 
-    def pending_apply(self, evaluation_id: str) -> ApplyPlan | None:
+    def pending_apply(self, evaluation_id: str, *, request_id: str | None = None) -> ApplyPlan | None:
         with self._state_lock:
-            row = self.pending_apply_status(evaluation_id)
+            row = self._pending_row(evaluation_id, request_id)
             if row is not None:
                 attempt = self._prepared_applies.get(row["plan_id"])
                 if attempt is not None and attempt.request_id == row["request_id"]:
@@ -3647,9 +3675,7 @@ class CalibrationStudyService:
                     updated.setdefault("pending_applies", []).append({
                         "status": "unknown_after_disconnect", "request_id": attempt.request_id,
                         "server_id": client.server_id, "plan_id": plan.plan_id, "evaluation_id": plan.evaluation_id,
-                        "target": {key: plan.target[key] for key in (
-                            "document_id", "resource_id", "object_id", "kind", "native_scope", "mesh_revision",
-                            "material_id", "keyword") if type(plan.target.get(key)) in (str, int)},
+                        "target": self._apply_target(plan.target),
                         "handle": dict(plan.handle), "requested_at": utc_now(),
                     })
                     self._commit_manifest_unlocked(updated, "commit_apply")
@@ -3689,7 +3715,8 @@ class CalibrationStudyService:
                 # Recovering an earlier receipt cannot resolve a newer attempt.
                 for prior in pending[:index]:
                     if (row["server_id"] and all(prior[key] == row[key] for key in ("evaluation_id", "target", "server_id"))
-                            and prior["handle"]["document_epoch"] == row["handle"]["document_epoch"]):
+                            and all(prior["handle"][key] == row["handle"][key]
+                                    for key in ("document_id", "document_epoch"))):
                         prior.setdefault("superseded_by", attempt.request_id)
                 plan = attempt.plan
                 confirmed_at = utc_now()
