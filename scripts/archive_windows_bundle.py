@@ -18,11 +18,11 @@ import zipfile
 if __package__:
     from .build_windows_bundle import APP_NAME, DISTRIBUTIONS, SOURCE
     from .windows_bundle_licenses import verify_notices
-    from .bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata
+    from .bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata, verify_public_distribution_data
 else:
     from build_windows_bundle import APP_NAME, DISTRIBUTIONS, SOURCE
     from windows_bundle_licenses import verify_notices
-    from bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata
+    from bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata, verify_public_distribution_data
 
 
 PUBLIC_MANIFEST = 'portable-manifest.json'
@@ -263,6 +263,7 @@ def archive_candidate(manifest_path: Path, output: Path) -> Path:
         raise ValueError('Candidate inventory totals differ')
     bundle = build_root / 'dist' / APP_NAME
     paths = _check_files(bundle, inventory)
+    verify_public_distribution_data(paths)
     verify_notices(bundle)
     actual_checks = _candidate_checks(inventory, source_files)
     actual_checks["distribution_notices"] = True

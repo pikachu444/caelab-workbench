@@ -1,4 +1,4 @@
-"""Fixed Qt/VTK offscreen smoke check with owned outputs and normal shutdown."""
+"""Fixed Qt/VTK smoke check and opt-in packaged project persistence check."""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +13,55 @@ import time
 SLOW_SECONDS = 10
 EVENT_LOOP_TIMEOUT_SECONDS = 120
 CALLER_TIMEOUT_SECONDS = 180
+
+
+def check_project(workspace: Path, expected_sha256: str | None) -> dict:
+    """Exercise Workbench services in separate save and reopen processes."""
+    from caelab.workbench import Workbench
+    from . import theme
+
+    root = workspace / '설치 확인 자료'
+    project_file = root / '한글 프로젝트.json'
+    source = root / '프로그램 연결.inp'
+    settings = root / '작업 환경.ini'
+    if (not workspace.is_absolute() or workspace.resolve(strict=True) != workspace
+            or not workspace.name.startswith('caelab-ci-')
+            or os.environ.get('CAELAB_UI_SETTINGS_PATH') != str(settings)
+            or 'CAELAB_THEME_MODE' in os.environ or 'CAELAB_UI_LANGUAGE' in os.environ):
+        raise ValueError('An isolated CI workspace and explicit settings file are required.')
+    wb = Workbench()
+    original = b'*HEADING\nCAELab file handoff check only\n'
+    if expected_sha256 is None:
+        root.mkdir(exist_ok=False)
+        project = wb.new_native_project('설치 확인')
+        prep = wb.add_program_node(project, 'preprocessor', 'caelab_prep')
+        solver = wb.add_program_node(project, 'analysis', 'calculix')
+        source.write_bytes(original)
+        wb.set_node_file(project, prep.id, source, role='output', units={'length': 'mm'})
+        wb.connect_nodes(project, prep.id, solver.id)
+        wb.save_native_project(project, project_file)
+        theme.set_theme_mode('light')
+        theme.set_ui_language('ko')
+    for path in (project_file, source, settings):
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError('Unexpected CI project location.')
+    digest = hashlib.sha256(project_file.read_bytes()).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError('Saved project changed before reopening.')
+    if (theme.current_theme_mode() != 'light' or theme.current_ui_language(default='en') != 'ko'
+            or source.read_bytes() != original):
+        raise ValueError('Saved settings or referenced input changed.')
+    opened = wb.open_native_project(project_file)
+    edge, = opened.connections
+    ref = opened.input_file(edge.target_id)
+    if (opened.name != '설치 확인' or len(opened.nodes) != 2 or opened.issues
+            or opened.nodes[edge.source_id].program_id != 'caelab_prep'
+            or opened.nodes[edge.target_id].program_id != 'calculix' or ref is None
+            or Path(ref.path) != source or ref.revision != hashlib.sha256(original).hexdigest()
+            or ref.units != {'length': 'mm'} or ref.stale):
+        raise ValueError('The saved Prep-to-CalculiX file reference was not restored.')
+    return {'action': 'reopen' if expected_sha256 is not None else 'save', 'sha256': digest,
+            'input_sha256': ref.revision, 'settings_sha256': hashlib.sha256(settings.read_bytes()).hexdigest()}
 
 
 def _verify_png(path: Path, expected_size: tuple[int, int]) -> dict:

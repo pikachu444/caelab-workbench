@@ -36,16 +36,16 @@ function WorkbenchUseError(): String;
 var
   Locator, Service, Processes: Variant;
 begin
-  Result := 'Unable to check running CAELab Workbench processes. Setup was stopped without closing applications.';
+  Result := 'Unable to check running CAELab Workbench and Prep processes. Setup was stopped without closing applications.';
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('', 'root\CIMV2');
     { No forward-only flag: Count must enumerate the result successfully. }
-    Processes := Service.ExecQuery('SELECT Name FROM Win32_Process WHERE Name = ''CAELabWorkbench.exe''');
+    Processes := Service.ExecQuery('SELECT Name FROM Win32_Process WHERE Name = ''CAELabWorkbench.exe'' OR Name = ''CAELabPrep.exe''');
     if Processes.Count = 0 then
       Result := ''
     else
-      Result := 'A CAELabWorkbench.exe process is running. Close all Workbench windows, portable tools and owned jobs normally, then retry.';
+      Result := 'CAELabWorkbench.exe or CAELabPrep.exe is running. Close all Workbench and Prep windows, portable tools and owned jobs normally, then retry.';
   except
     { Connection, query and Count failures all keep the blocking result. }
   end;

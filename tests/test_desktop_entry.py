@@ -83,3 +83,21 @@ def test_diagnostics_dispatch_has_one_fixed_target_and_keeps_other_arguments(mon
     args = ['--output', 'C:/new-diagnostic']
     assert entry.main(['--caelab-diagnostics', *args]) == 1
     assert calls == [('apps.workbench_qt.bundle_diagnostics', args)]
+
+
+def test_project_probe_rejects_user_folders_and_user_settings(tmp_path, monkeypatch):
+    import pytest
+    from apps.workbench_qt.bundle_diagnostics import check_project
+
+    target = tmp_path / 'ordinary project'
+    target.mkdir()
+    settings = target / '설치 확인 자료' / '작업 환경.ini'
+    monkeypatch.setenv('CAELAB_UI_SETTINGS_PATH', str(settings))
+    with pytest.raises(ValueError, match='isolated CI workspace'):
+        check_project(target, None)
+    assert not list(target.iterdir())
+    isolated = tmp_path / 'caelab-ci-sample'
+    isolated.mkdir()
+    with pytest.raises(ValueError, match='explicit settings file'):
+        check_project(isolated, None)
+    assert not list(isolated.iterdir())

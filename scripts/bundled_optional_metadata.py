@@ -1,8 +1,9 @@
-"""Provenance for the two optional packages observed in the Windows candidate.
+"""Prepare redistributable dist-info and optional package provenance.
 
 This is not an inventory or license review of all bundled dependencies.
 """
 
+import csv
 from email.parser import BytesParser
 import hashlib
 from importlib import metadata
@@ -12,6 +13,57 @@ import sys
 
 PACKAGES = ('torch', 'torchvision')
 SCOPE = 'torch_and_torchvision_only'
+BUILD_METADATA = {'direct_url.json', 'delvewheel', 'uv_build.json', 'uv_cache.json'}
+
+
+def private_metadata(name):
+    path = PurePosixPath(name.replace('\\', '/').casefold())
+    return path.parent.name.endswith('.dist-info') and path.name in BUILD_METADATA
+
+
+def _record_rows(source):
+    try:
+        with Path(source).open(encoding='utf-8', newline='') as stream:
+            for row in csv.reader(stream, strict=True):
+                if len(row) != 3 or not row[0] or ':' in row[0] or row[0].startswith(('/', '\\')):
+                    raise ValueError('Invalid or absolute path in distribution RECORD')
+                yield row
+    except csv.Error as error:
+        raise ValueError('Malformed distribution RECORD') from error
+
+
+def public_distribution_data(datas, staging):
+    """Filter both Analysis collections before COLLECT, never editing site-packages."""
+    result = []
+    for target, source, kind in datas:
+        if private_metadata(target):
+            continue
+        name = PurePosixPath(target.replace('\\', '/'))
+        if name.parent.name.casefold().endswith('.dist-info') and name.name.casefold() == 'record':
+            rows = list(_record_rows(source))
+            public = [row for row in rows if not private_metadata(row[0])]
+            if len(public) != len(rows):
+                if any(Path(source).with_name(signature).exists() for signature in ('RECORD.jws', 'RECORD.p7s')):
+                    raise ValueError('Cannot rewrite a signed distribution RECORD')
+                # Preserve hashes of every retained file and the unhashed RECORD self-entry.
+                output = staging / _relative(target)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with output.open('w', encoding='utf-8', newline='') as stream:
+                    csv.writer(stream).writerows(public)
+                source = str(output)
+        result.append((target, source, kind))
+    return result
+
+
+def verify_public_distribution_data(paths):
+    """The archiver can receive candidates built independently of the current spec."""
+    for target, source in paths.items():
+        path = PurePosixPath(target.casefold())
+        if not path.parent.name.endswith('.dist-info'):
+            continue
+        if private_metadata(target) or (path.name == 'record' and
+                                        any(private_metadata(row[0]) for row in _record_rows(source))):
+            raise ValueError(f'Private build metadata in payload: {target}')
 
 
 def _relative(value):

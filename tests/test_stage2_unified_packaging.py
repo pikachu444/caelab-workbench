@@ -75,6 +75,32 @@ def test_unified_install_registry_resolves_prep_from_korean_space_directory(tmp_
     assert report["status"] == "passed", report
     assert report["caelab_prep_available"] is True
     assert Path(report["caelab_prep_path"]).resolve() == prep_exe.resolve()
+    assert "project" not in report and not (tmp_path / "설치 확인 자료").exists()
+
+    workspace = tmp_path / "caelab-ci-재시작 확인"
+    workspace.mkdir()
+    user_data = workspace / "설치 확인 자료"
+    monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(user_data / "작업 환경.ini"))
+    monkeypatch.delenv("CAELAB_THEME_MODE", raising=False)
+    monkeypatch.delenv("CAELAB_UI_LANGUAGE", raising=False)
+
+    def check(tag, *options, expected_code=0):
+        target = workspace / tag
+        code = desktop_entry.main(["--caelab-registry-check", "--output", str(target), *options])
+        result = json.loads((target / "registry-check.json").read_text(encoding="utf-8"))
+        assert code == expected_code, result
+        return result
+
+    saved = check("save", "--save-project")["project"]
+    assert saved["action"] == "save"
+    reopened = check("restart", "--reopen-project", saved["sha256"])["project"]
+    assert reopened == {**saved, "action": "reopen"}
+    check("overwrite", "--save-project", expected_code=1)
+    check("wrong-hash", "--reopen-project", "0" * 64, expected_code=1)
+    source = user_data / "프로그램 연결.inp"
+    source.write_bytes(b"changed")
+    check("tampered-source", "--reopen-project", saved["sha256"], expected_code=1)
+    assert source.read_bytes() == b"changed"
 
 
 def test_build_windows_bundle_gates_on_prep_checks():
@@ -119,7 +145,10 @@ def test_pyproject_declares_v1_and_release_rejects_old_version(tmp_path, monkeyp
         )
 
 
-def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path, monkeypatch, compiled):
+    import hashlib
+    from test_windows_installer import fake_compiler
     out_dir = tmp_path / "out_v1"
     from test_windows_bundle_licenses import add_notices
     # Prepare minimal static bundle tree via fake builder.main
@@ -187,7 +216,7 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
                 "optional_build_inputs": {"torch": None, "torchvision": None},
             },
             "static_checks": {**builder._static_checks(bundle), "optional_package_metadata": True},
-            "unified_prep_checks": builder.unified_prep_checks(bundle),
+            "unified_prep_checks": {**builder.unified_prep_checks(bundle), "local_detail": str(out_arg)},
             "bundled_optional_packages": {"schema_version": 1, "scope": "torch_and_torchvision_only", "distributions": []},
             "inventory": inv,
             "bundle_file_count": len(inv),
@@ -198,7 +227,8 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
         return 0
 
     monkeypatch.setattr(builder, "main", fake_build_main)
-    monkeypatch.setattr(releaser, "_find_iscc", lambda _c=None: None)
+    compiler = fake_compiler(tmp_path, monkeypatch) if compiled else None
+    monkeypatch.setattr(releaser, "_find_iscc", lambda _c=None: compiler)
     summary = releaser.build_v1_release(
         output=out_dir,
         base_revision="b" * 40,
@@ -209,7 +239,29 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
     zip_path = Path(summary["portable_zip"])
     assert zip_path.name == releaser.PORTABLE_FILENAME and zip_path.is_file()
     assert Path(summary["portable_sha256_file"]).is_file()
-    assert summary["setup_exe"] is None
+    release = out_dir / "release"
+    public = json.loads((release / "release-summary.json").read_text(encoding="utf-8"))
+    assert Path(summary["manifest"]).is_absolute()
+    assert "manifest" not in public and "installer_prepared_dir" not in public
+    assert "local_detail" not in public["unified_prep_checks"]
+    assert public["source_revision"] == "a" * 40
+    assert public["original_build_manifest_sha256"] == hashlib.sha256(Path(summary["manifest"]).read_bytes()).hexdigest()
+    assert public["portable_zip"] == zip_path.name
+    assert public["portable_sha256"] == hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    assert public["portable_sha256_file"] == zip_path.name + ".sha256"
+    assert not set("/\\:").intersection("".join(v for v in public.values() if isinstance(v, str)))
+    if compiled:
+        from scripts.verify_windows_install import _checked_artifacts
+        setup = Path(summary["setup_exe"])
+        assert setup.is_absolute() and public["setup_exe"] == setup.name
+        assert public["setup_sha256"] == hashlib.sha256(setup.read_bytes()).hexdigest()
+        assert public["setup_sha256_file"] == setup.name + ".sha256"
+        assert _checked_artifacts(out_dir)[:2] == (zip_path, setup)
+        setup.write_bytes(b"MZdifferent")
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            _checked_artifacts(out_dir)
+    else:
+        assert summary["setup_exe"] is public["setup_exe"] is None
     with zipfile.ZipFile(zip_path) as zf:
         names = set(zf.namelist())
         assert "CAELabWorkbench/CAELabPrep.exe" in names
@@ -217,7 +269,8 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
         for name in ("Prep/NOTICE", "Prep/LICENSE", "Gmsh/LICENSE.txt", "GPL-3.0-only.txt",
                      "LGPL-3.0-only.txt", "VTK/LICENSE"):
             payload = "_internal/licenses/" + name
-            assert zf.read("CAELabWorkbench/" + payload) == (out_dir / "installer/payload" / payload).read_bytes()
+            source = "candidate/dist/CAELabWorkbench" if compiled else "installer/payload"
+            assert zf.read("CAELabWorkbench/" + payload) == (out_dir / source / payload).read_bytes()
 
 
 def test_prep_entry_diagnostics_runs_mesher_v3_and_adopts(tmp_path):

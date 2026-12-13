@@ -40,6 +40,9 @@ def configure_install_registry() -> None:
 def _run_registry_check(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="CAELabWorkbench --caelab-registry-check", allow_abbrev=False)
     parser.add_argument("--output", required=True, type=Path, help="New absolute output directory")
+    project = parser.add_mutually_exclusive_group()
+    project.add_argument("--save-project", action="store_true", help="Create an isolated CI project")
+    project.add_argument("--reopen-project", metavar="SHA256", help="Verify the previously saved CI project")
     args = parser.parse_args(argv)
     output = args.output
     try:
@@ -97,6 +100,14 @@ def _run_registry_check(argv: list[str]) -> int:
         "expected_sibling_prep": str(sibling_prep) if sibling_prep is not None else None,
         "matches_sibling": matches_sibling,
     }
+    if ok and (args.save_project or args.reopen_project is not None):
+        from apps.workbench_qt.bundle_diagnostics import check_project
+
+        try:
+            report["project"] = check_project(output.parent, args.reopen_project)
+        except Exception as error:
+            ok = False
+            report.update(status="failed", project_error=str(error))
     (output / "registry-check.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if ok else 1
 
