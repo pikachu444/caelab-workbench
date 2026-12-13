@@ -18,8 +18,7 @@ from ..artifact_refs import (
     canonical_sha256, validate_relative_artifact_path,
 )
 from ..native import result_adapters
-from ..native.run_store import RunStore
-from .query_tools import ToolResultV1, field_tool_result
+from .query_tools import ToolResultV1, attached_run_store, field_tool_result
 
 _PRODUCER = ProducerIdentity("caelab.assist.numeric_citations", "1.0")
 _SHA = re.compile("[a-f0-9]{64}")
@@ -147,6 +146,22 @@ def _record(context, policy, numeric, tool_ref, numeric_ref, display_ref):
     return record
 
 
+def lookup_displacement(root, evidence, node, component):
+    """Read the currently available original. No tool dispatch, receipt or history write."""
+    _require(type(node) is int and node > 0 and component in ("D1", "D2", "D3"))
+    store = attached_run_store(root, evidence["run_id"])
+    _require(store is not None)
+    pinned = result_adapters.pin_evidence_vtu(store, evidence, root)
+    _require(pinned.consistent_displacement_unit)
+    numeric = result_adapters.read_pinned_field(
+        store, pinned, "DISP", component=component, operator="identity",
+        selection={"kind": "node_ids", "ids": [node]}, projections=(_PROJECTION,),
+    )
+    _require(numeric.status == "available" and not numeric.reason_codes and numeric.values
+             and numeric.values[0] is not None and numeric.ref.basis["kind"] == "global")
+    return numeric
+
+
 def build_record(root, *, evidence, request_context_hash, role_policy_sha256, tool_result, projection,
                  run_store=None, check_cancelled=None):
     """Retain an actual host read before constructing any delivery alias."""
@@ -156,9 +171,7 @@ def build_record(root, *, evidence, request_context_hash, role_policy_sha256, to
     numeric, base, projection_id = projection
     _validate(evidence, request_context_hash, role_policy_sha256, tool_result, numeric, base, projection_id)
     if run_store is None:
-        run_id = evidence["run_id"]
-        _require(re.fullmatch("[0-9a-f]{32}", run_id))
-        run_store = next((RunStore(p) for p in root.parents if (p / run_id).is_dir()), None)
+        run_store = attached_run_store(root, evidence["run_id"])
     _require(run_store is not None)
     result_adapters.freeze_displacement_source(run_store, evidence, root, numeric, check=check)
     text = _display_v1(numeric)

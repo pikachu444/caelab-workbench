@@ -45,7 +45,7 @@ def test_reopen_saved_displacement_without_run_or_network(sample, tmp_path, monk
     copy = tmp_path / "분리한 대화" / "assets"
     shutil.copytree(case.assets, copy)
     case.workdir.rename(case.workdir.with_name("offline"))
-    monkeypatch.setattr(citations, "RunStore", lambda *a, **k: pytest.fail("live lookup on reopen"))
+    monkeypatch.setattr(citations, "attached_run_store", lambda *a, **k: pytest.fail("live lookup on reopen"))
     before = {p: hashlib.sha256(p.read_bytes()).digest() for p in copy.rglob("*") if p.is_file()}
     assert citations.resolve_record(copy, record, **options) == (text, result.to_dict())
     assert {p: hashlib.sha256(p.read_bytes()).digest() for p in copy.rglob("*") if p.is_file()} == before

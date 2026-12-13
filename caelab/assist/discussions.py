@@ -1564,6 +1564,20 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     question, pinned_index=pinned, cancel_event=live_cancellation, deadline=prep_deadline,
                     dat_totals=totals,
                 )
+                if (records_numeric and transport_mode == "native_tools"
+                        and re.search(r"변위|\bdisp(?:lacement)?s?\b|\bD[123]\b", question, re.I)
+                        and re.search(r"[0-9]+\s*번?\s*(?:절점|노드)|(?:절점|노드|\bnode)\s*(?:번호|no\.?|id|#)?\s*[0-9]+",
+                                      question, re.I)
+                        and not re.search(r"평균|최대|최소|모든|전체|크기|노름|범위|\b(?:mean|max|min|average|norm|all|magnitude)\b",
+                                          question, re.I)):
+                    prompt += (
+                        "\n\nFor a requested nodal displacement use the evidence_query_field tool. "
+                        'Call it with dataset_id="native-vtu", field_id="DISP", '
+                        'component="D1" for X, "D2" for Y or "D3" for Z, operator="values", '
+                        'selection={"ids":[the node number in the question]}. '
+                        "If no node is specified, ask for the node ID. Never use DAT forces for displacement. "
+                        "Do not print tool calls. Give the signed value, unit, step and [수치: alias] from the result."
+                    )
                 materials = _provided_materials(discussion, evidence, origin)
                 k_res = discussion.knowledge_result
                 retrieval_decisions = []

@@ -512,6 +512,13 @@ def field_tool_result(numeric, projection_id, *, call_id, operator, op_id, cap, 
     )
 
 
+def attached_run_store(asset_root, run_id):
+    """Find the store enclosing this discussion. Never use a path from an evidence record."""
+    if asset_root is None or not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        return None
+    return next((RunStore(parent) for parent in Path(asset_root).parents if (parent / run_id).is_dir()), None)
+
+
 class QueryToolDispatcher:
     """Policy-enforcing, provenance-preserving host dispatcher for cae-read-v1 tools."""
 
@@ -1242,13 +1249,7 @@ class QueryToolDispatcher:
             return None
         if self.run_store is not None:
             return self.run_store
-        if self.asset_root is None:
-            return None
-        # Typical layout: <project_run_store>/discussions/<topic>/assets
-        for parent in self.asset_root.parents:
-            if (parent / run_id).is_dir():
-                return RunStore(parent)
-        return None
+        return attached_run_store(self.asset_root, run_id)
 
     def _list_derived_datasets(self, store, pinned, check) -> list[dict[str, Any]]:
         if store is None:
