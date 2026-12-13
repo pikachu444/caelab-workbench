@@ -479,20 +479,23 @@ def _chunk_text_with_spans(
     return chunks
 
 
-def _pdf_page_texts(reader):
+def _pdf_page_texts(reader, *, check_cancelled=None):
     pages = []
     for page in reader.pages:
+        _check_cancel(check_cancelled)
         text = rag._clean_pdf_text(page.extract_text() or "")
         pages.append(text + "\n" if text and not text.endswith("\n") else text)
     return pages
 
 
-def _document_text(raw: bytes, *, pdf: bool):
+def _document_text(raw: bytes, *, pdf: bool, check_cancelled=None):
     """One extraction convention for index validation and archived citations."""
     if not pdf:
         return raw.decode("utf-8"), None
     from pypdf import PdfReader
-    pages = _pdf_page_texts(PdfReader(io.BytesIO(raw)))
+    reader = PdfReader(io.BytesIO(raw))
+    pages = (_pdf_page_texts(reader) if check_cancelled is None
+             else _pdf_page_texts(reader, check_cancelled=check_cancelled))
     return "".join(pages), (0, *accumulate(map(len, pages)))
 
 
@@ -909,6 +912,7 @@ class _SourcePin:
     manifest_sha256: str
     overlay_sha256: str | None
     chunks: Mapping[str, CorpusChunkSpec]
+    sources: Mapping[str, CorpusSourceSpec]
 
     def read(self, relative, digest):
         # Recheck the digest directory and indexes/ itself (possible junctions)
@@ -1065,6 +1069,7 @@ def load_corpus_bundle(root_or_index_dir: str | Path, *, with_vectors: bool | No
     index._source_pin = _SourcePin(
         index_dir, manifest, manifest_sha, overlay_sha,
         MappingProxyType({c.citation: c.corpus_chunk for c in chunks}),
+        MappingProxyType({s.source_id: s for s in manifest.sources}),
     )
     index.approved_sources = {
         source.source_id: {
