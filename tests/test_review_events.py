@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from caelab import assist
+from caelab.artifact_refs import canonical_sha256
 from caelab.assist import discussions as store, review_events as events
 from caelab.assist.contracts import ReassessmentLinkV1
 
@@ -253,6 +254,55 @@ def test_nonclaim_and_multiple_items_are_distinct_and_only_selected_item_is_clos
     assert events.item_statuses(decided)[_RID, "heading"] == "withdrawn"
 
 
+def test_reviewer_request_is_single_use_per_item_even_after_user_keep(case):
+    path, doc = case
+    original, newer = doc["review_requests"]
+    original["disagreements"].append({**original["disagreements"][0], "item_id": "second"})
+    newer["reassessment_of"].append({**newer["reassessment_of"][0], "item_id": "second"})
+    store.atomic_json(path, doc)
+    resolved = _record(path, doc)
+    reopened = _record(path, resolved, actor=events.user_action(), decision="keep")
+    before = path.read_bytes()
+    for decision in ("keep", "resolve", "withdraw"):
+        with pytest.raises(events.ReviewContextMismatch):
+            _record(path, reopened, decision=decision)
+    assert path.read_bytes() == before
+    assert len(list(path.parent.rglob("review_resolution.json"))) == 2
+    remaining = _record(path, reopened, iid="second")
+    assert events.item_statuses(remaining) == {(_RID, _IID): "unresolved", (_RID, "second"): "resolved"}
+    # A repeated completed review must also be rejected during history replay,
+    # even if a new receipt ID and a matching chain have been supplied.
+    duplicate = deepcopy(remaining["review_resolution_events"][0])
+    duplicate["event_id"] = "repeated"
+    previous = remaining["review_resolution_refs"][-1]
+    root = path.parent / "assets"
+    payload = json.loads((root / remaining["review_resolution_refs"][0]["path"]).read_bytes())
+    payload.update(event=duplicate, request_id="repeated", previous_sha256=canonical_sha256(previous))
+    receipt = store._write_immutable_request_json(
+        root, "requests/repeated/review_resolution.json", "review_resolution:repeated",
+        "review_resolution", "cae-review_resolution-v1", payload,
+    )
+    remaining["review_resolution_events"].append(duplicate)
+    remaining["review_resolution_refs"].append(receipt)
+    remaining["review_resolution_head_sha256"] = canonical_sha256(receipt)
+    with pytest.raises(events.ReviewContextMismatch) as failure:
+        events.validate_resolutions(remaining, root)
+    assert failure.value.details["reason"] == "EVIDENCE_SCOPE_MISMATCH"
+
+
+def test_removing_the_latest_user_decision_cannot_silently_restore_resolved(case):
+    path, doc = case
+    resolved = _record(path, doc)
+    reopened = _record(path, resolved, actor=events.user_action(), decision="keep")
+    for key in ("review_resolution_events", "review_resolution_refs", "actual_user_actions"):
+        reopened[key].pop()
+    with pytest.raises(events.ReviewContextMismatch) as failure:
+        events.validate_resolutions(reopened, path.parent / "assets")
+    assert failure.value.details["reason"] == "REFERENCE_HASH_MISMATCH"
+    with pytest.raises(events.ReviewContextMismatch):
+        events.item_statuses(reopened)
+
+
 def test_revision_and_busy_precede_append_and_original_corruption_is_distinct(case):
     path, doc = case
     before = path.read_bytes()
@@ -274,6 +324,7 @@ def test_revision_and_busy_precede_append_and_original_corruption_is_distinct(ca
 @pytest.mark.parametrize("fault", [
     "reason", "decision", "actor", "event_id", "context", "alias", "user_action", "raw", "missing_ref",
     "old_review", "new_review", "reply", "swap", "drop_first", "orphan", "reference_alias",
+    "first_producer", "last_producer", "head",
 ])
 def test_receipts_detect_mutation_on_reopening(case, fault):
     path, doc = case
@@ -303,6 +354,12 @@ def test_receipts_detect_mutation_on_reopening(case, fault):
         refs.pop()
     elif fault == "reference_alias":
         refs[0]["id"] = refs[1]["id"]
+    elif fault == "first_producer":
+        refs[0]["producer"]["id"] = "altered"
+    elif fault == "last_producer":
+        refs[-1]["producer"]["id"] = "altered"
+    elif fault == "head":
+        saved["review_resolution_head_sha256"] = "0" * 64
     elif fault == "old_review":
         saved["review_requests"][0]["disagreements"][0]["reason"] = "Changed"
     elif fault == "new_review":
