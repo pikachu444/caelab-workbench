@@ -32,6 +32,7 @@ class ReviewResponse:
     request_count: int = 0
     usage: dict[str, int] = field(default_factory=dict)
     error_code: str | None = None
+    launch_unconfirmed: bool = False
 
 
 class _Cancelled(Exception):
@@ -57,15 +58,24 @@ def _fixed_messages(messages):
     return system["content"], user["content"]
 
 
+def _sensitive_json(provider, value):
+    # Re-serializing would hide tabs, newlines and escaped credentials again.
+    if isinstance(value, dict):
+        return any(sensitive_literature(provider, key) or _sensitive_json(provider, child)
+                   for key, child in value.items())
+    if isinstance(value, list):
+        return any(_sensitive_json(provider, child) for child in value)
+    return isinstance(value, str) and sensitive_literature(provider, value)
+
+
 def _sensitive(provider, text):
-    # Inspect decoded strings too, including credentials hidden by JSON escapes.
     if sensitive_literature(provider, text):
         return True
     try:
         decoded = _strict_loads(text)
     except ValueError:
         return False  # The system instruction and question may be plain text.
-    return sensitive_literature(provider, canonical_json_bytes(decoded).decode())
+    return _sensitive_json(provider, decoded)
 
 
 def _only(items):
@@ -122,6 +132,7 @@ class _Attempt:
         self.stopped = threading.Event()
         self.gate = threading.Lock()
         self.sent = 0
+        self.launch_unconfirmed = False
         self.usage = {}
 
     def check(self):
@@ -141,16 +152,28 @@ class _Attempt:
 
     def _before_send(self):
         self.check()
-        if self.sent:
+        if self.sent or self.launch_unconfirmed:
             raise ValueError
 
     def _launch(self, *args, **kwargs):
-        # Serialize cancellation with just process creation, never its output.
+        # Process creation itself may block. Freeze the in-flight state for a
+        # cancellation without claiming that the child has already started.
         with self.gate:
             self._before_send()
+            self.launch_unconfirmed = True
+        try:
             child = subprocess.Popen(*args, **kwargs)
+        except Exception:
+            with self.gate:
+                self.launch_unconfirmed = False
+            raise
+        with self.gate:
+            self.launch_unconfirmed = False
             self.sent = 1
-            return child
+            if self.stopped.is_set():
+                self.provider.transport.cancel()
+        # SubscriptionTransport owns the handle, including late cleanup.
+        return child
 
     def _post(self, req, *, timeout):
         # Check the final serialized payload, not just the adapter's inputs.
@@ -219,14 +242,16 @@ class _Attempt:
                 or len(raw.encode()) > MAX_ACTION_MESSAGE_BYTES):
             raise ValueError
         decoded = _strict_loads(raw)
-        if not isinstance(decoded, dict) or sensitive_literature(
-                self.provider, raw, canonical_json_bytes(decoded).decode()):
+        if (not isinstance(decoded, dict) or sensitive_literature(self.provider, raw)
+                or _sensitive_json(self.provider, decoded)):
             raise ValueError
+        canonical_json_bytes(decoded)  # Reject invalid Unicode and non-finite values.
         return ReviewResponse("completed", raw, self.sent, self.usage)
 
     def failure(self, code):
         status = code if code in {"cancelled", "timed_out"} else "failed"
-        return ReviewResponse(status, request_count=self.sent, usage=self.usage, error_code=code)
+        return ReviewResponse(status, request_count=self.sent, usage=self.usage,
+                              error_code=code, launch_unconfirmed=self.launch_unconfirmed)
 
     def run(self, responses):
         try:
