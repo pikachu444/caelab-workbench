@@ -20,7 +20,7 @@ import json
 import os
 import re
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .knowledge import (
     KnowledgeSearchResult, PinnedKnowledgeIndex, citation_fields, citation_id, infer_solver,
@@ -189,6 +189,7 @@ class OpenScienceProvider(ExpertProvider):
     """OpenScience Windows CLI transport (prompt_only default; optional structured_action)."""
 
     id = "openscience"
+    records_answer_transport = True
     name = "OpenScience (ChatGPT 구독)"
 
     def __init__(self, *, structured_action: bool | None = None):
@@ -264,6 +265,8 @@ class OpenScienceProvider(ExpertProvider):
 
 class _NativeToolsCapabilityMixin:
     """Shared ProviderCapabilities & probe-fingerprint computation for tool-capable providers."""
+
+    records_answer_transport = True
 
     def _native_capabilities(self, *, endpoint: str, model: str, ok: bool, reason: str):
         from .provider_steps import (
@@ -646,6 +649,7 @@ class Discussion:
     knowledge_ids: list = field(default_factory=list)  # citation ids actually shown
     solver_id: str = ""
     knowledge_result: KnowledgeSearchResult | None = field(default=None, init=False)
+    knowledge_records: list = field(default_factory=list, init=False)
     native_evidence: dict | None = None
     question_scope: str = "case_analysis"
     evidence_sources: list = field(default_factory=list, init=False)
@@ -659,6 +663,8 @@ class Discussion:
                      cancel_event=None, deadline: float | None = None) -> str:
         self.knowledge_ids = []  # citations are checked against this request only
         self.knowledge_result = None
+        self.knowledge_records = []
+        record_lines = {}
         theory_mode = self._is_theory_mode()
         allowed_tools = set(self.template.allowed_tools)
         self.evidence_sources = []
@@ -702,6 +708,15 @@ class Discussion:
             )
             entries = self.knowledge_result.entries
             if entries:
+                from .provider_steps import sensitive_literature
+
+                entries = [entry for entry in entries if not sensitive_literature(
+                    self.provider, entry.text, entry.topic, citation_id(entry), entry.source_kind, entry.review_status,
+                    json.dumps(citation_fields(entry), ensure_ascii=False))]
+                if len(entries) != len(self.knowledge_result.entries):
+                    self.knowledge_result = replace(self.knowledge_result, entries=entries,
+                                                    status="ok" if entries else "no_material")
+            if entries:
                 self.evidence_sources.append("knowledge")
                 knowledge_shown = True
                 parts += ["", "[근거 — 문헌 지식 팩]"]
@@ -714,6 +729,7 @@ class Discussion:
                 for entry in entries:
                     fields = citation_fields(entry)
                     self.knowledge_ids.append(fields["citation"])
+                    record_lines[len(parts)] = fields["citation"]
                     parts.append(json.dumps({
                         **fields, "source_kind": entry.source_kind,
                         "source_type": source_labels.get(entry.source_kind, entry.source_kind),
@@ -786,6 +802,11 @@ class Discussion:
             parts += ["[읽은 입력 파일 출처]", json.dumps(
                 [{"role": f.get("role"), "source_path": f.get("source_path")} for f in self.native_evidence.get("files", [])],
                 ensure_ascii=False)]
+        offset = 0
+        for i, part in enumerate(parts):
+            if i in record_lines:
+                self.knowledge_records.append((offset, part, record_lines[i]))
+            offset += len(part) + 1
         return "\n".join(parts)
 
     def ask(self, question: str) -> dict:
