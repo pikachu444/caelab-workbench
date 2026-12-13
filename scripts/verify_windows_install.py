@@ -258,7 +258,7 @@ def _running():
     $ErrorActionPreference = 'Stop'
     $active = @(Get-CimInstance Win32_Process -Filter "Name='CAELabWorkbench.exe' OR Name='CAELabPrep.exe'" |
                   Select-Object ProcessId, ExecutablePath)
-    ConvertTo-Json -InputObject $active -Compress
+    ConvertTo-Json -InputObject $active -Compress -EscapeHandling EscapeNonAscii
     """
     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
