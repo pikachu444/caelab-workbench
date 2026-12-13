@@ -84,7 +84,8 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
     monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
     app = QApplication.instance() or QApplication([])
-    case = _case(tmp_path, frd=True)
+    dat = (_FIRST + _LAST).replace("0 0 1000", "1.737286E-12 -2.456363E-11 1000")
+    case = _case(tmp_path, dat, frd=True)
     path = case.assets.parent / "discussion.json"
     doc = discussions.create_discussion(path)
     doc = discussions.attach_evidence(path, case.ev, expected_revision=doc["revision"])
@@ -99,7 +100,49 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     def inspect(dialog):
         from trace_wait import wait_for_trace
         wait_for_trace(dialog)
-        views.append(dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText())
+        from apps.workbench_qt.expert_dat import DatComparison
+
+        detail = dialog.findChild(QPlainTextEdit, "trace_detail_view")
+        views.append(detail.toPlainText())
+        compare = dialog.findChild(DatComparison)
+        assert not compare.button.isEnabled() and compare.output.text().find("−C =") == -1
+        if len(views) > 1:
+            assert compare.isHidden()
+            return QDialog.Accepted
+        assert not compare.isHidden()
+        a, b, c, axis = compare.boxes
+        assert compare.selection() == ("", "", "", "")
+        assert a.count() == 3 and a.findText("EARLY") == -1
+        for box, label in zip(compare.boxes, ("LEFT", "RIGHT", "SUPPORT", "Z")):
+            box.setCurrentText(label)
+
+        def compute(expected):
+            assert compare.button.isEnabled() and not compare.output.text()
+            compare.button.click()
+            assert dialog.property("trace_loading") and not compare.isEnabled()
+            wait_for_trace(dialog)
+            assert expected in compare.output.text()
+
+        compute("LEFT + RIGHT = 1000 N   |   SUPPORT = 1000 N   |   (A+B)−C = 0 N")
+        axis.setCurrentText("X")
+        compute("(A+B)−C = -1.737286E-12 N")
+        axis.setCurrentText("Y")
+        compute("(A+B)−C = 2.456363E-11 N")
+        a.setCurrentText("SUPPORT")
+        assert "서로 다른" in compare.output.text() and not compare.button.isEnabled()
+        b.setCurrentText("LEFT")
+        c.setCurrentText("RIGHT")
+        axis.setCurrentText("Z")
+        compute("(A+B)−C = 1017.9528 N")
+        before = case.copy.read_bytes()
+        try:
+            case.copy.write_bytes(before.replace(b"508.9764", b"608.9764"))
+            compare.button.click()
+            wait_for_trace(dialog)
+            assert compare.isHidden() and not compare.output.text() and not compare.button.isEnabled()
+            assert "당시 전달한 값만" in detail.toPlainText()
+        finally:
+            case.copy.write_bytes(before)
         return QDialog.Accepted
 
     def reopen():
@@ -120,6 +163,24 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
         assert case.run.id in body and "프레임 1" in body
         assert all(label in body for label in ("DAT 최종 프레임", "단계 2", "LEFT", "Z=508.9764",
                                                "RIGHT", "Z=491.0236", "SUPPORT", "Z=1000.0", case.saved["sha256"]))
+        raw = case.copy.read_bytes()
+        rows = raw.decode("ascii").splitlines()
+        left = next(i for i, line in enumerate(rows, 1) if "for set LEFT" in line)
+        assert "DAT 원문과 대조했습니다" in body
+        assert f"집합명 {left}행 · 값 {left + 2}행" in body
+        assert "│ 122.0444  5.146474  508.9764" in body and "EARLY" not in body
+        assert "같은 절점" in body
+        try:
+            case.copy.write_bytes(raw.replace(b"508.9764", b"608.9764"))
+            win.show_trace_drawer()
+            changed = views[-1]
+            assert "당시 전달한 값만" in changed and "Z=508.9764" in changed
+            assert "608.9764" not in changed and "집합명 " not in changed
+            case.copy.unlink()
+            win.show_trace_drawer()
+            assert views[-1] == changed
+        finally:
+            case.copy.write_bytes(raw)
     finally:
         assert win.close()
         dispose_closed_window(win)

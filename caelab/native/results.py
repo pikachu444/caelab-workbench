@@ -429,7 +429,7 @@ def collect_results(run_dir: Path, *, check_cancelled=None) -> dict:
                 "warnings": [f"원래 결과 파일을 읽지 못했습니다: {error}"]}
 
 
-def _collect_dat(path, checkpoint):
+def _collect_dat(path, checkpoint, *, total_force_rows=None):
     from ..solvers.calculix import parse_dat
 
     answer = {"status": "missing", "frame": None, "selection": "final_frame",
@@ -467,6 +467,8 @@ def _collect_dat(path, checkpoint):
     else:
         answer["status"] = "failed" if parsed.errors else "unsupported"
         answer["warnings"].append("DAT의 알려진 전역 절점 변위·힘·합계만 판독합니다. 다른 필드는 원본에서 확인하세요.")
+    if total_force_rows is not None and answer["status"] == "readable":
+        total_force_rows.update(parsed.total_force_rows)
     return answer
 
 
