@@ -199,11 +199,23 @@ def _action_row(event):
     }
 
 
+def _check_reviewer_use(events):
+    """A decision must not reuse a review after the user reopens that item."""
+    used = set()
+    for event in events:
+        actor = event.get("actor")
+        _require(isinstance(actor, dict))
+        if actor.get("kind") == "reviewer":
+            key = (_text(actor.get("reference_id")), _text(event.get("review_id")), _text(event.get("item_id")))
+            _require(key not in used)
+            used.add(key)
+
+
 def _replay(document, root):
     from . import discussions as store
 
     if not any(document.get(k) for k in ("review_requests", "review_resolution_events",
-                                        "review_resolution_refs", "actual_user_actions")):
+                                        "review_resolution_refs", "review_resolution_head_sha256", "actual_user_actions")):
         return {}
     records = _Records(document)
     earlier = set()
@@ -217,18 +229,16 @@ def _replay(document, root):
 
     statuses = {(rid, iid): "unresolved" for iid, rid in records.items.items()}
     events = _index(document["review_resolution_events"], "event_id")
+    _check_reviewer_use(events.values())
     actions = _index(document.get("actual_user_actions", []), "event_id")
     _require(events.keys().isdisjoint(actions))
     refs = document.get("review_resolution_refs", [])
     _require(isinstance(refs, list) and len(refs) == len(events), "REFERENCE_HASH_MISMATCH")
     previous = None
     for (eid, event), ref in zip(events.items(), refs):
-        actor = event.get("actor")
-        _require(isinstance(actor, dict))
-        action = actions.pop(_text(actor.get("reference_id")), None)
+        action = actions.pop(_text(event["actor"].get("reference_id")), None)
         snapshot = records.event_snapshot(event, action, previous)
-        previous = canonical_sha256(snapshot, exclude_keys=())
-        _require(isinstance(ref, dict) and ref.get("sha256") == previous
+        _require(isinstance(ref, dict) and ref.get("sha256") == canonical_sha256(snapshot, exclude_keys=())
                  and ref.get("id") == f"review_resolution:{eid}"
                  and ref.get("path") == f"requests/{eid}/review_resolution.json"
                  and ref.get("role") == "review_resolution" and ref.get("format_id") == "cae-review_resolution-v1",
@@ -239,7 +249,10 @@ def _replay(document, root):
             except (OSError, ValueError, KeyError, TypeError):
                 raise ReviewIntegrityError() from None
             _require(actual == snapshot, "REFERENCE_HASH_MISMATCH")
+        # The next receipt seals the entire reference, including its producer.
+        previous = canonical_sha256(ref, exclude_keys=())
         statuses[event["review_id"], event["item_id"]] = _STATE[event["decision"]]
+    _require(document.get("review_resolution_head_sha256") == previous, "REFERENCE_HASH_MISMATCH")
     _require(not actions)
     return statuses
 
@@ -293,11 +306,13 @@ def record_review_resolution(path, review_id, item_id, *, decision, reason, resp
             }
             action = _action_row(event) if user else None
             refs = document.setdefault("review_resolution_refs", [])
-            snapshot = records.event_snapshot(event, action, refs[-1]["sha256"] if refs else None)
+            _check_reviewer_use((*document["review_resolution_events"], event))
+            snapshot = records.event_snapshot(event, action, document.get("review_resolution_head_sha256"))
             refs.append(store._write_immutable_request_json(
                 root, f"requests/{eid}/review_resolution.json", f"review_resolution:{eid}",
                 "review_resolution", "cae-review_resolution-v1", snapshot,
             ))
+            document["review_resolution_head_sha256"] = canonical_sha256(refs[-1], exclude_keys=())
             if user:
                 document.setdefault("actual_user_actions", []).append(action)
             document["review_resolution_events"].append(event)
