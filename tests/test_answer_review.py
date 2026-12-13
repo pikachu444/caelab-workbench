@@ -267,6 +267,43 @@ def test_literature_cannot_certify_a_measurement_or_an_unquoted_number(claim, bo
     assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
 
 
+@pytest.mark.parametrize("original,fragment", [
+    ("-10 N", "10 N"), ("− 10 N", "10 N"), ("110 N", "10 N"), ("1.25", "1"),
+    ("1,245", "245"), ("0.1e-3 mm", "3 mm"), ("10 kN", "10"), ("2 N/mm²", "2 N"),
+])
+def test_partial_number_in_quote_cannot_change_the_value_or_unit(original, fragment):
+    body = f"🧮 Load = {original}."
+    context, payload = _example(f"Load = {fragment}.", body)
+    quote = payload["segments"][0]["parts"][0]["quoted_spans"][0]
+    start = body.index(fragment)
+    quote.update(start=start, end=start + len(fragment))
+    result = _evaluate(payload, context)
+    assert result["verdict"] == "insufficient" and result["coverage"]["complete"]
+    assert result["claim_checks"][0]["support"] == "not_assessed"
+    assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
+    context, payload = _example(f"Load = {original}.", body)
+    start = body.index(original)
+    payload["segments"][0]["parts"][0]["quoted_spans"][0].update(start=start, end=start + len(original))
+    assert _evaluate(payload, context)["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("number,split", [("20", 1), ("−20", 1), ("20 N", 2), ("2.0", 1)])
+def test_parts_cannot_split_an_answer_number_across_separate_evidence(number, split):
+    answer = f"Coefficient {number}."
+    context, payload = _example(answer, "A = 2 B = 0 C = 20")
+    parts = payload["segments"][0]["parts"]
+    cut = answer.index(number) + split
+    parts.append({**parts[0], "start": cut})
+    parts[0]["end"] = cut
+    if number == "20":
+        parts[0]["quoted_spans"] = [{"citation_id": _CID, "start": 0, "end": 5}]
+        parts[1]["quoted_spans"] = [{"citation_id": _CID, "start": 6, "end": 11}]
+    result = _evaluate(payload, context)
+    assert result["coverage"]["complete"] and result["verdict"] == "insufficient"
+    assert all(c["support"] == "not_assessed" for c in result["claim_checks"])
+    assert "REVIEW_NUMERIC_EVIDENCE_REQUIRED" in result["limitations"]
+
+
 def test_existing_review_contract_negative_fixtures():
     path = Path(__file__).parents[1] / "docs/specs/cae-research/evidence/C/strict-contract-bundle.json"
     golden = json.loads(path.read_text(encoding="utf-8"))["golden"]
