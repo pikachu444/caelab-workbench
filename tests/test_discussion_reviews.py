@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from caelab.artifact_refs import canonical_json_bytes
 from caelab.assist import answer_review, corpus, discussion_reviews, discussions, experts, provider_steps, review_transport
 from caelab.workbench import Workbench
 from test_assist_d20_tools import _ScriptedToolProvider, _ask_theory, _make_sample_corpus
@@ -166,6 +167,184 @@ def test_late_stop_discards_review_before_freezing_the_result(discussion, monkey
     assert artifact["raw"] is None and artifact["review"]["status"] == status
     assert discussions.load_discussion(path) == result
     assert discussions.discussion_issues(path) == []
+
+
+def test_stop_before_first_review_pins_only_the_original_identity(discussion, monkeypatch):
+    path, original, turn = discussion
+    root = path.parent / "assets"
+    sent = wire(monkeypatch)
+    with monkeypatch.context() as guard:
+        guard.setattr(corpus, "_document_text", lambda *a, **kw: pytest.fail("Read after cancellation"))
+        doc = _request(discussion, check_cancelled=lambda: True)
+    review, = doc["review_requests"]
+    assert not sent and review["status"] == "cancelled" and review["request_count"] == 0
+    assert doc["pending_request"] is None and doc["draft_question"] == original["draft_question"]
+    assert dict(doc["turns"][0], answer_review_ids=[]) == turn
+    frozen = discussions._read_request_json(root, review["context_ref"], review["review_id"], "review_context")
+    assert frozen["source"]["preparation_stopped"] is True and frozen["prompt_sha256"] is None
+    assert not {"literature", "citations"}.intersection(frozen["source"])
+    assert discussions.discussion_issues(path) == []
+    for key in ("question", "reply", "provider_id", "provider_model", "template_id"):
+        altered = {**doc["turns"][0], key: "changed"}
+        with pytest.raises(ValueError):
+            discussion_reviews.verify_reviews({**doc, "turns": [altered]}, root)
+
+
+def test_cancel_before_history_does_not_read_literature_or_authorize_a_forged_review(discussion, monkeypatch):
+    path, _, turn = discussion
+    sent = wire(monkeypatch)
+    first = _request(discussion)
+    with monkeypatch.context() as guard:
+        guard.setattr(corpus, "_document_text", lambda *a, **kw: pytest.fail("Source read after cancellation"))
+        stopped = _request((path, first, turn), check_cancelled=lambda: True)
+    old, review = stopped["review_requests"]
+    assert old == first["review_requests"][0] and len(sent) == 1
+    assert review["status"] == review["error_code"] == "cancelled" and review["request_count"] == 0
+    assert stopped["pending_request"] is None and stopped["draft_question"] == first["draft_question"]
+    assert review["request_context_hash"] == old["request_context_hash"]
+    assert review["coverage"]["answer_sha256"] == old["coverage"]["answer_sha256"]
+    assert discussions.discussion_issues(path) == []
+    # A later review may append its ID but cannot change the frozen source identity.
+    later = _request((path, stopped, turn))
+    assert later["review_requests"][:2] == stopped["review_requests"] and len(sent) == 2
+    assert discussions.discussion_issues(path) == []
+    root = path.parent / "assets"
+    ref = review["result_ref"]
+    receipt = root / ref["path"]
+    frozen = json.loads(receipt.read_bytes())
+    assert frozen["raw"] is None
+    # Even matching JSON hashes cannot promote a zero-request preparation stop.
+    for change, raw in [
+        ({"status": "completed", "verdict": "pass", "request_count": 1}, "{}"),
+        ({"status": "completed"}, None), ({"request_count": False}, None), ({"request_count": 1}, None),
+        ({"verdict": "pass"}, None), ({"claim_checks": old["claim_checks"]}, None),
+        ({"modeling_checks": old["modeling_checks"]}, None), ({"coverage": old["coverage"]}, None),
+        ({"disagreements": [{"item_id": "fake"}]}, None), ({"error_code": None}, None),
+        ({"usage": {"total_tokens": 1}}, None), ({}, "{}"),
+    ]:
+        modified = {**frozen, "review": {**frozen["review"], **change}, "raw": raw}
+        data = canonical_json_bytes(modified)
+        receipt.write_bytes(data)
+        modified_ref = dict(ref, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        forged = dict(stopped, review_requests=[old, {**modified["review"], "result_ref": modified_ref}])
+        with pytest.raises(ValueError):
+            discussion_reviews.verify_reviews(forged, root)
+
+
+@pytest.mark.parametrize("stage", ["prepare", "final"])
+@pytest.mark.parametrize("reason", ["cancelled", "timed_out"])
+def test_review_stops_between_real_pdf_pages(tmp_path, monkeypatch, local, stage, reason):
+    from test_literature_citations import _publish
+
+    index, _ = _publish(tmp_path, pdf=True)
+    path = tmp_path / "pdf.json"
+    discussions.create_discussion(path)
+    alias = index.chunks[0].corpus_chunk.citation
+    author = _ScriptedToolProvider([_answer(alias)])
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(tmp_path / "corpus_idx"))
+    monkeypatch.setattr(experts, "get_provider", lambda _: author)
+    turn = _ask_theory(path, "Weak form Boundary")
+    assert turn["citations"]["verified"] == [alias]
+    monkeypatch.delenv("CAELAB_CORPUS_INDEX_DIR")
+    monkeypatch.setattr(experts, "get_provider", lambda _: local)
+    original = discussions.load_discussion(path)
+    sent = wire(monkeypatch)
+    pages = []
+    clean = corpus.rag._clean_pdf_text
+
+    def extract(text):
+        if (stage == "final") == bool(sent):
+            pages.append(text)
+        return clean(text)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(corpus.rag, "_clean_pdf_text", extract)
+        elapsed = 21 if stage == "prepare" else 90
+        scoped.setattr(discussion_reviews, "time", SimpleNamespace(
+            monotonic=lambda: time.monotonic() + (elapsed if pages and reason == "timed_out" else 0)))
+        doc = _request((path, original, turn), check_cancelled=lambda: bool(pages) and reason == "cancelled")
+    assert len(pages) == 1
+    record, = doc["review_requests"]
+    assert record["request_count"] == len(sent) == int(stage == "final")
+    assert record["status"] == record["error_code"] == reason
+    assert record["verdict"] == "insufficient" and not record["claim_checks"]
+    assert json.loads(path.read_bytes())["pending_request"] is None
+    assert discussions.load_discussion(path) == doc and discussions.discussion_issues(path) == []
+
+
+def test_one_source_read_per_turn_in_history_but_fresh_verification_after_response(discussion, monkeypatch):
+    path, _, turn = discussion
+    wire(monkeypatch)
+    first = _request(discussion)
+    second = _request((path, first, turn))
+    sent = wire(monkeypatch)
+    clean = corpus._document_text
+    calls = []
+
+    def extract(*args, **kw):
+        calls.append(len(sent))
+        return clean(*args, **kw)
+
+    monkeypatch.setattr(corpus, "_document_text", extract)
+    last = _request((path, second, turn))
+    assert calls == [0, 1]
+    assert last["review_requests"][-1]["verdict"] == "pass"
+    calls.clear()
+    discussion_reviews.verify_reviews(last, path.parent / "assets")
+    assert calls == [1]
+
+
+def test_changed_source_during_review_keeps_integrity_warning_but_finishes_request(discussion, monkeypatch):
+    path, original, turn = discussion
+    root = path.parent / "assets"
+    citations = json.loads((root / turn["literature_citations_ref"]["path"]).read_bytes())
+    source, = citations["documents"].values()
+    source_path = root / source["source_ref"]["path"]
+    initial = source_path.read_bytes()
+
+    def replace_source(payload):
+        source_path.write_bytes(b"changed")
+        return _reply(payload, dispute=True)
+
+    sent = wire(monkeypatch, replace_source)
+    doc = _request(discussion)
+    record, = doc["review_requests"]
+    assert record["status"] == "failed" and record["error_code"] == "integrity_error"
+    assert record["verdict"] == "insufficient" and not record["claim_checks"] and not record["disagreements"]
+    assert len(sent) == record["request_count"] == 1
+    assert json.loads((root / record["result_ref"]["path"]).read_bytes())["raw"] is None
+    assert json.loads(path.read_bytes())["pending_request"] is None
+    assert doc["draft_question"] == original["draft_question"] and doc["turns"][0]["reply"] == turn["reply"]
+    assert discussions.load_discussion(path) == doc and discussions.discussion_issues(path)
+    source_path.write_bytes(initial)
+    assert discussions.discussion_issues(path) == [] and discussions.load_discussion(path) == doc
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_late_reader_failure_still_closes_review_and_respects_cancel(discussion, monkeypatch, cancel):
+    from pypdf.errors import PdfReadError
+
+    path, _, _ = discussion
+    sent = wire(monkeypatch)
+    stopped = threading.Event()
+    extract = corpus._document_text
+
+    def damaged(*args, **kwargs):
+        if sent:
+            if cancel:
+                stopped.set()
+            raise PdfReadError("reader disconnected")
+        return extract(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(corpus, "_document_text", damaged)
+        doc = _request(discussion, check_cancelled=stopped.is_set)
+    review, = doc["review_requests"]
+    assert review["status"] == ("cancelled" if cancel else "failed")
+    assert review["error_code"] == ("cancelled" if cancel else "integrity_error")
+    assert len(sent) == review["request_count"] == 1 and not review["claim_checks"]
+    assert review["verdict"] == "insufficient" and doc["pending_request"] is None
+    assert discussions.load_discussion(path) == doc and discussions.discussion_issues(path) == []
 
 
 @pytest.mark.parametrize("rights", ["local_only", "partial"])
