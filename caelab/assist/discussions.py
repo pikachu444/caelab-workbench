@@ -20,7 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
-from . import dat_delivery, experts, literature_citations, literature_delivery, relevance
+from . import dat_delivery, experts, literature_citations, literature_delivery, numeric_delivery, relevance
 from .contracts import (
     QUESTION_SCOPES,
     ROLE_POLICY_V1_ID,
@@ -583,7 +583,7 @@ def review_proposal(path, proposal_id, *, expected_revision: int, decision="chec
 
 _REQUEST_ARTIFACT_KEYS = ("request_context_ref", "request_artifact_ref", "request_artifact_sha256",
                           "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref", "dat_delivery_ref",
-                          "literature_citations_ref")
+                          "literature_citations_ref", "numeric_delivery_ref")
 
 
 def _read_request_json(asset_root, ref, turn_id, role):
@@ -703,6 +703,8 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
         pack["literature_citations_ref"] = turn["literature_citations_ref"]
     if "dat_totals" in context:
         pack["dat_delivery_ref"] = turn["dat_delivery_ref"]
+    if "numeric_delivery_version" in context:
+        pack["numeric_delivery_ref"] = turn["numeric_delivery_ref"]
     if canonical_sha256(pack) != stored or turn.get("evidence_materials", materials) != materials:
         raise ValueError("evidence_pack 근거 출처 또는 SHA256 불일치")
 
@@ -783,6 +785,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
 
     if (trace_ref is None and not completed and turn.get("retrieval_trace_ref") is None
             and not turn.get("literature_delivery_ref") and not turn.get("dat_delivery_ref")
+            and not turn.get("numeric_delivery_ref")
             and not (context and context.get("literature_delivery_version") == 1
                      and turn.get("status") not in ("pending", "interrupted"))):
         return issues
@@ -821,8 +824,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
         verified_events = []
         for seq, event_ref in enumerate(events, 1):
             event = _read_request_json(asset_root, event_ref, turn_id, "trace_event")
-            if contents is not None or (context and context.get("literature_delivery_version") == 1):
-                verified_events.append(event)
+            verified_events.append(event)
             if type(event.get("seq")) is not int or event["seq"] != seq or event.get("previous_event_sha256") != previous:
                 raise ValueError("추적 이벤트 순서 또는 연결 해시 불일치")
             if seq == 1 and event.get("request_context_sha256") != (context_ref or {}).get("sha256"):
@@ -848,6 +850,28 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_ca
             item for item in turn.get("provided_materials", []) if isinstance(item, dict) and item.get("source") == "knowledge"
         ]:
             raise ValueError("추적 자료 조각과 제공 근거 불일치")
+        if ((context and "numeric_delivery_version" in context) or "numeric_delivery_ref" in turn
+                or "numeric_delivery_ref" in trace or any("numeric_offer" in e for e in verified_events)):
+            ref = turn["numeric_delivery_ref"]
+            if (type(context["numeric_delivery_version"]) is not int or context["numeric_delivery_version"] != 1
+                    or context["literature_delivery_version"] != 1 or context["question_scope"] != "case_analysis"
+                    or trace["numeric_delivery_ref"] != ref or trace["budget_used"] != turn["budget_used"]
+                    or ref["path"] != f"requests/{turn_id}/numeric-delivery.json"
+                    or ref["format_id"] != "cae-numeric-delivery-v1" or ref["id"] != f"numeric-delivery:{turn_id}"):
+                raise ValueError("수치 전송 기록과 요청 불일치")
+            template = experts.get_template(context["template_id"])
+            policy = build_role_read_policy(template.id, template.allowed_tools)
+            if (turn["capability_limits"]["role_policy_sha256"] != policy.policy_sha256
+                    or turn["capability_limits"]["role_policy_id"] != policy.policy_id):
+                raise ValueError("수치 조회 권한과 요청 불일치")
+            manifest = _read_request_json(asset_root, ref, turn_id, "numeric_delivery")
+            numeric = numeric_delivery.verify(
+                asset_root, manifest, verified_events, context=context, policy=policy,
+                evidence=document["evidences"][turn["evidence_id"]], status=turn["status"],
+                rounds=turn["budget_used"]["rounds"], check_cancelled=check_cancelled,
+            )
+            if contents is not None:
+                contents.update(numeric_delivery=manifest, numeric_citations=numeric)
         if context and ("dat_totals" in context or "dat_delivery_ref" in turn or "dat_delivery_ref" in trace):
             source = context["dat_totals"]
             ref = turn["dat_delivery_ref"]
@@ -1200,8 +1224,11 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         answer_deliveries = []
         dat_deliveries = []
         dat_totals = {}
+        numeric_offers = {}
+        numeric_deliveries = []
+        records_numeric = transport_mode != "prompt_only" and numeric_delivery.enabled(evidence, role_policy)
         last_answer_round = 0
-        records_delivery = "knowledge" in role_policy.allowed_evidence_sources
+        records_delivery = records_numeric or "knowledge" in role_policy.allowed_evidence_sources
         assessment = None
 
         def persist_turn(prepared, *, terminal=None):
@@ -1239,6 +1266,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         **({"literature_citations_version": 1}
                            if "knowledge" in role_policy.allowed_evidence_sources else {}),
                         **({"dat_totals": dat_totals} if dat_totals else {}),
+                        **({"numeric_delivery_version": 1} if records_numeric else {}),
                         **({"assessment_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None),
                                                    "transport_mode": transport_mode}} if semantic else {}),
                         "review_policy_id": review_policy_id,
@@ -1480,10 +1508,26 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                                                     discussion.knowledge_records, prefix_chars, completed_tools)
                 dat_batch = dat_delivery.capture(round_number, user, tool_returns, discussion.dat_record,
                                                  prefix_chars, completed_tools, dat_totals) if dat_totals else ()
+                numeric_batch = numeric_delivery.capture(round_number, tool_returns, completed_tools, numeric_offers)
                 if not stopped.is_set():
                     last_answer_round = round_number
                     answer_deliveries.extend(batch)
                     dat_deliveries.extend(dat_batch)
+                    numeric_deliveries.extend(numeric_batch)
+
+            def prepare_numeric(index, result, projection):
+                # Asset writes run under the caller's live request lock. A late
+                # provider thread cannot publish data into a settled request.
+                offer = on_caller(lambda: numeric_delivery.prepare(
+                    asset_root, request_context_hash=dispatcher.request_context_hash,
+                    role_policy_sha256=role_policy.policy_sha256, tool_result=result, projection=projection,
+                    evidence=evidence, run_store=dispatcher.run_store,
+                    check_cancelled=lambda: checkpoint("provider"),
+                ))
+                checkpoint("provider")
+                if offer is not None:
+                    numeric_offers[index] = offer
+                return offer
             try:
                 checkpoint("prep")
                 if evidence is not None:
@@ -1650,6 +1694,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         assessment=assessment,
                         on_tool_event=lambda event: preserve_tool_event(event, dispatcher),
                         on_answer_delivery=preserve_answer if records_delivery else None,
+                        prepare_numeric=prepare_numeric if records_numeric else None,
                     )
                     tool_results_box[0] = (grounded, dispatcher)
                     checkpoint("provider")
@@ -1742,6 +1787,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         tool_snapshot = tuple(completed_tools)
         delivery_snapshot = tuple(answer_deliveries)
         dat_snapshot = tuple(dat_deliveries)
+        offered_snapshot = dict(numeric_offers)
+        numeric_snapshot = tuple(numeric_deliveries)
         tool_run_info = tool_results_box[0]
         if status in {"cancelled", "timed_out"}:
             try:
@@ -1876,6 +1923,11 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         delivery_pack["dat_delivery_ref"] = _write_immutable_request_json(
                             asset_root, f"requests/{request_id}/dat.json", f"dat-delivery:{request_id}",
                             "dat_delivery", "cae-dat-delivery-v1", {"request_id": request_id, **dat_receipt})
+                    if records_numeric:
+                        numeric_receipt = numeric_delivery.freeze(grounded_events, offered_snapshot, numeric_snapshot)
+                        delivery_pack["numeric_delivery_ref"] = _write_immutable_request_json(
+                            asset_root, f"requests/{request_id}/numeric-delivery.json", f"numeric-delivery:{request_id}",
+                            "numeric_delivery", "cae-numeric-delivery-v1", {"request_id": request_id, **numeric_receipt})
                     final_turn.update(delivery_pack)
                     if initial_ctx_box[0] is None:
                         sources = list(dict.fromkeys(m["source"] for m in materials_list))

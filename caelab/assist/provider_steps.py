@@ -23,7 +23,7 @@ from ..artifact_refs import (
 )
 from . import corpus as corpus_mod
 from . import knowledge
-from . import literature_delivery
+from . import literature_delivery, numeric_delivery
 from .contracts import (
     CorpusChunkSpec,
     QueryPlan,
@@ -1151,6 +1151,7 @@ def run_grounded_request(
     assessment=None,
     on_tool_event: Callable[[dict[str, Any]], None] | None = None,
     on_answer_delivery: Callable | None = None,
+    prepare_numeric: Callable | None = None,
 ) -> GroundedRunResult:
     """Execute bounded multi-round tool-calling loop strictly within cae-read-v1 budgets."""
     caps: ProviderCapabilities = (
@@ -1463,8 +1464,17 @@ def run_grounded_request(
             _check_cancelled(check_cancelled)
             calls_used += 1
             result = dispatcher.dispatch(call, deadline=deadline, check_cancelled=check_cancelled)
+            projection = (dispatcher.take_numeric_projection(result)
+                          if prepare_numeric is not None and call.canonical_name == "evidence.query_field" else None)
             bounded_json, shrunk = result.to_bounded_json()
             event_data = {}
+            if (projection is not None and not shrunk and result.status == "ok"
+                    and not sensitive_literature(provider, bounded_json, call.call_id,
+                                                 json.dumps(call.to_dict(), ensure_ascii=False))):
+                offer = prepare_numeric(calls_used - 1, result, projection)
+                if offer is not None:
+                    bounded_json = offer.wire
+                    event_data["numeric_offer"] = numeric_delivery.dispatch_binding(offer)
             if call.canonical_name == "knowledge.search":
                 # Dispatch is a collection event. A later answer step may see
                 # a smaller result, or never be launched at all.
