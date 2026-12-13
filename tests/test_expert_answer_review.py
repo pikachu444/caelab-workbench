@@ -206,3 +206,64 @@ def test_trace_rejects_stale_read_on_rapid_reselection(app, discussion, monkeypa
         released.set()
         win.reload_document()
         _dispose_expert_window(app, win)
+
+
+def test_trace_destruction_precedes_owner_release_in_real_event_loop(tmp_path):
+    """A local owner can disappear immediately after the nested dialog returns."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = """
+import sys
+from pathlib import Path
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QApplication
+from apps.workbench_qt.expert_window import ExpertWindow
+from caelab.assist import experts
+from shiboken6 import isValid
+
+class Local(experts.ExpertProvider):
+    id, name = 'mock', 'local'
+    def availability(self):
+        return True, ''
+
+experts.get_provider = lambda *_: Local()
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+closed = []
+def reject():
+    dialog = app.activeModalWidget()
+    if dialog is None or dialog.property('trace_loading'):
+        QTimer.singleShot(5, reject)
+        return
+    closed.append(dialog)
+    dialog.reject()
+
+def exercise():
+    for own_delete in (False, True):
+        win = ExpertWindow(Path(sys.argv[1]) / 'discussion.json')
+        win.setAttribute(Qt.WA_DeleteOnClose, own_delete)
+        win.show()
+        for _ in range(2):
+            QTimer.singleShot(0, reject)
+            win.show_trace_drawer()
+            if isValid(closed[-1]):
+                app.exit(2)
+                return
+        if not win.close():
+            app.exit(3)
+            return
+    QTimer.singleShot(20, app.quit)
+
+QTimer.singleShot(0, exercise)
+sys.exit(app.exec() or int(len(closed) != 4))
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], timeout=scaled_timeout(30),
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen", CAELAB_UI_SETTINGS_PATH=str(tmp_path / "ui.ini"),
+                 CAELAB_EXPERT_SETTINGS_PATH=str(tmp_path / "expert.ini")),
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")

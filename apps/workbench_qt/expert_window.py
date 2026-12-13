@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSettings
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer, QSettings
 from PySide6.QtGui import QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -1434,8 +1434,11 @@ class ExpertWindow(QMainWindow):
         try:
             dialog.exec()
         finally:
+            # The caller may close and release the owning window as soon as
+            # exec returns. Finish this dialog's teardown while its owner lives.
             timer.stop()
             dialog.deleteLater()
+            QCoreApplication.sendPostedEvents(dialog, QEvent.Type.DeferredDelete)
 
     def respond_to_review(self, review_id, text):
         if self._operation or not self.path or not self._provider_available or not self.save_document():
