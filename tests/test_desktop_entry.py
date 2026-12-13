@@ -83,3 +83,53 @@ def test_diagnostics_dispatch_has_one_fixed_target_and_keeps_other_arguments(mon
     args = ['--output', 'C:/new-diagnostic']
     assert entry.main(['--caelab-diagnostics', *args]) == 1
     assert calls == [('apps.workbench_qt.bundle_diagnostics', args)]
+
+
+def test_project_probe_rejects_user_folders_and_user_settings(tmp_path, monkeypatch):
+    import pytest
+    from apps.workbench_qt.bundle_diagnostics import check_project
+
+    target = tmp_path / 'ordinary project'
+    target.mkdir()
+    settings = target / '설치 확인 자료' / '작업 환경.ini'
+    monkeypatch.setenv('CAELAB_UI_SETTINGS_PATH', str(settings))
+    with pytest.raises(ValueError, match='isolated CI workspace'):
+        check_project(target, None)
+    assert not list(target.iterdir())
+    isolated = tmp_path / 'caelab-ci-sample'
+    isolated.mkdir()
+    with pytest.raises(ValueError, match='explicit settings file'):
+        check_project(isolated, None)
+    assert not list(isolated.iterdir())
+
+
+def test_hosted_probe_is_bounded_and_ignored_outside_frozen_ci(tmp_path, monkeypatch):
+    import pytest
+    import time
+    from apps.workbench_qt import desktop_entry as entry
+
+    output = tmp_path / "caelab-ci-sample" / "busy-wb"
+    output.mkdir(parents=True)
+    monkeypatch.setattr(entry.sys, "platform", "win32")
+    monkeypatch.setattr(entry.sys, "frozen", False, raising=False)
+    monkeypatch.setenv("CAELAB_CI_PROBE_DIR", str(output))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("CAELAB_CI_RUNNER", "github-hosted")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    entry.finish_install_probe(output)
+    monkeypatch.setattr(entry.sys, "frozen", True)
+    monkeypatch.setenv("CAELAB_CI_RUNNER", "self-hosted")
+    entry.finish_install_probe(output)
+    assert not (output / "ready").exists()
+    monkeypatch.setenv("CAELAB_CI_RUNNER", "github-hosted")
+    monkeypatch.setenv("RUNNER_TEMP", str(output.parent))
+    with pytest.raises(ValueError, match="Invalid hosted"):
+        entry.finish_install_probe(output)
+    assert not (output / "ready").exists()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    with monkeypatch.context() as clock:
+        samples = iter([0, 181])
+        clock.setattr(time, "monotonic", lambda: next(samples))
+        with pytest.raises(TimeoutError):
+            entry.finish_install_probe(output)
+    assert (output / "ready").is_file()

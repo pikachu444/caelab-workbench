@@ -92,6 +92,68 @@ def test_archive_rechecks_license_bytes_even_with_refreshed_inventory(candidate,
     assert_no_publication(tmp_path)
 
 
+@pytest.mark.parametrize('artifact,data', [
+    ('Direct_URL.json', b'{"url":"file:///C:/Users/private-person/src"}'),
+    ('DELVEWHEEL', b'Built with C:/Users/private-person/bin'),
+    ('uv_build.json', b'{}'), ('uv_cache.json', b'{}'),
+    ('RECORD', b'pkg-1.dist-info/direct_url.json,sha256=abc,5\n'),
+    ('RECORD', b'C:/Users/private-person/source.py,sha256=abc,5\n'),
+])
+def test_private_build_metadata_denied_despite_new_hashes(candidate, tmp_path, artifact, data):
+    path, bundle, _, save = candidate
+    private = bundle / '_internal/pkg-1.dist-info' / artifact
+    private.parent.mkdir()
+    private.write_bytes(data)
+    save()
+    with pytest.raises(ValueError, match='Private build metadata|absolute path'):
+        archiver.archive_candidate(path, tmp_path / 'delivery')
+    assert_no_publication(tmp_path)
+
+
+def test_filter_only_build_metadata_and_reconcile_wheel_record(tmp_path):
+    import base64
+    import csv
+    from scripts.bundled_optional_metadata import public_distribution_data
+
+    root = tmp_path / 'site-packages'
+    package = root / 'pkg-1.dist-info'
+    package.mkdir(parents=True)
+    data = {
+        'METADATA': b'Name: pkg\nVersion: 1\nLicense-File: LICENSE,notice\n',
+        'licenses/LICENSE,notice': b'unchanged license',
+        'entry_points.txt': b'[console_scripts]\n',
+        'direct_url.json': b'file:///C:/Users/private-person/src', 'uv_build.json': b'{}',
+        'uv_cache.json': b'{}', 'DELVEWHEEL': b'C:\\Users\\private-person',
+    }
+    rows = []
+    for name, payload in data.items():
+        file = package / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(payload)
+        sha = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode().rstrip('=')
+        rows.append([file.relative_to(root).as_posix(), 'sha256=' + sha, str(len(payload))])
+    rows.append(['pkg-1.dist-info/RECORD', '', ''])
+    record = package / 'RECORD'
+    with record.open('w', newline='', encoding='utf-8') as stream:
+        csv.writer(stream).writerows(rows)
+    old_record = record.read_bytes()
+    toc = [(str(file.relative_to(root)).replace('/', '\\'), str(file), 'DATA')
+           for file in package.rglob('*') if file.is_file()]
+    toc.append(('unrelated/direct_url.json', 'legitimate resource', 'DATA'))
+    actual = {name.replace('\\', '/'): source
+              for name, source, _ in public_distribution_data(toc, tmp_path / 'stage')}
+    assert record.read_bytes() == old_record
+    assert actual.pop('unrelated/direct_url.json') == 'legitimate resource'
+    assert set(actual) == {row[0] for row in [*rows[:3], rows[-1]]}
+    with Path(actual[rows[-1][0]]).open(encoding='utf-8', newline='') as stream:
+        assert list(csv.reader(stream)) == [*rows[:3], rows[-1]]
+    for name in list(data)[:3]:
+        assert Path(actual['pkg-1.dist-info/' + name]).read_bytes() == data[name]
+    (package / 'RECORD.jws').write_bytes(b'signature')
+    with pytest.raises(ValueError, match='signed'):
+        public_distribution_data(toc, tmp_path / 'signed')
+
+
 def test_archive_preserves_every_payload_and_sanitizes_public_record(candidate, tmp_path):
     path, bundle, manifest, _ = candidate
     original = {record['path']: (bundle / record['path']).read_bytes() for record in manifest['inventory']}

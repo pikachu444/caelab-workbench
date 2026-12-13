@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSettings, QPoint
+from PySide6.QtCore import Qt, QTimer, QSettings
 from PySide6.QtGui import QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -1655,13 +1655,13 @@ class ExpertWindow(QMainWindow):
         if self.path is None or not self.isVisible():
             return
         try:
-            # The left edge is outside the answer's frame and would find the heading above it.
-            cursor = self.transcript.cursorForPosition(QPoint(self.transcript.viewport().width() // 2, 0))
             bar = self.transcript.verticalScrollBar()
             key = self._view_key()
-            view = (cursor.position(), self.transcript.cursorRect(cursor).top(), bar.maximum() - bar.value() <= 32)
             if self.transcript.restored_anchor is not None:  # A resize may have clamped the scrollbar.
                 view = (*self.transcript.restored_anchor, False)
+            else:
+                cursor = self.transcript.reading_cursor()
+                view = (cursor.position(), self.transcript.cursorRect(cursor).top(), bar.maximum() - bar.value() <= 32)
             block, column = self.transcript.place(view[0])
             for name, value in zip(('anchor', 'offset', 'follow', 'block', 'column'), (*view, block, column)):
                 self.view_settings.setValue(f'{key}/{name}', value)
@@ -1686,21 +1686,23 @@ class ExpertWindow(QMainWindow):
         self.transcript.restored_anchor = None  # Never carry another document's position.
         self.transcript.follow_tail = self._pending_view[2]
         if self.isVisible():
-            QTimer.singleShot(0, self._restore_view_state)
+            self._restore_view_state()
 
     def _restore_view_state(self):
         if self._pending_view is not None:
             position, offset, follow = self._pending_view
+            self._pending_view = None
             if self._pending_place is not None:
                 # Attachment warnings present when saving may not be shown yet.
                 position = self.transcript.position_at(*self._pending_place, position)
             self.transcript.restore_anchor(position, offset, follow)
-            self._pending_view = None
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         self._sync_composer_layout()
-        QTimer.singleShot(0, self._restore_view_state)
+        # Restore before the first input or close. ChatBrowser keeps this
+        # text position through subsequent layout and scroll-range changes.
+        self._restore_view_state()
 
     def closeEvent(self, event):  # noqa: N802
         if self._operation:

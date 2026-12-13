@@ -28,7 +28,7 @@ from .contracts import (
     build_role_read_policy,
 )
 from .knowledge import extract_citations, pin_knowledge_index, verify_citations
-from .query_language import build_retrieval_decision, prepare_query
+from .query_language import build_retrieval_decision, extract_query_scope, prepare_query
 
 REQUEST_TIMEOUT_SECONDS = 85.0  # backward compatibility alias for administrative wait boundary
 PREPARATION_TIMEOUT_SECONDS = 20.0  # policy default budget for verification, availability, and prompt building
@@ -752,7 +752,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
             if canonical_sha256(decisions) != trace["retrieval_decisions_sha256"]:
                 raise ValueError("문헌 관련성 판정 기록 불일치")
             for decision in decisions:
-                if decision.get("assessment_profile_id") != relevance.PROFILE_ID:
+                if decision.get("assessment_profile_id") not in relevance.PROFILE_IDS:
                     continue
                 ref = decision.get("assessment_trace_ref")
                 if ref:
@@ -1064,13 +1064,14 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 if retrieval_assessment_profile_ref is _PROFILE_UNSET:
                     profile_ref = copy.deepcopy((document.get("draft_context") or {}).get("retrieval_assessment_profile_ref"))
                     # A saved preference is not permission for an extra call from an unaware client.
-                    if profile_ref and profile_ref["profile_id"] == relevance.PROFILE_ID:
+                    if profile_ref and profile_ref["profile_id"] in relevance.PROFILE_IDS:
                         profile_ref = None
                 else:
                     profile_ref = copy.deepcopy(retrieval_assessment_profile_ref)
-                semantic = profile_ref == relevance.profile_ref() and "knowledge" in role_policy.allowed_evidence_sources
+                current_provider_profile = relevance.is_current_profile(profile_ref)
+                semantic = current_provider_profile and "knowledge" in role_policy.allowed_evidence_sources
                 local = provider_steps.BUILTIN_RETRIEVAL_PROFILES.get(profile_ref["profile_id"]) if profile_ref else None
-                stale_profile = bool(profile_ref and profile_ref != relevance.profile_ref()
+                stale_profile = bool(profile_ref and not current_provider_profile
                                      and (not local or local["content_sha256"] != profile_ref["content_sha256"]))
                 query_plan = prepare_query(
                     question,
@@ -1429,6 +1430,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
 
                 if semantic and k_res is not None:
                     assessment = relevance.RelevanceSession(
+                        profile_id=profile_ref["profile_id"],
                         provider=provider, transport=transport_mode, plan=used_plan, facets=facets_arg,
                         index=index, asset_root=asset_root, write_artifact=write_assessment, on_caller=on_caller,
                         checkpoint=lambda: checkpoint("provider"), deadline=provider_deadline_box[0],
@@ -1465,6 +1467,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         corpus_root=corpus_dir,
                         corpus_revision=context["corpus_revision"],
                         pinned_index=pinned,
+                        original_scope=extract_query_scope(used_plan, facets_arg) if k_res is not None else None,
                     )
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "

@@ -10,7 +10,7 @@ from PyInstaller.building.utils import format_binaries_and_datas
 
 source = Path(SPECPATH).resolve().parent
 sys.path.insert(0, str(source))
-from scripts.bundled_optional_metadata import collect_optional_metadata
+from scripts.bundled_optional_metadata import collect_optional_metadata, public_distribution_data
 from scripts.windows_bundle_licenses import collect_notices
 
 datas = [
@@ -125,8 +125,8 @@ executable = EXE(
 collect_targets = [
     executable,
     analysis.binaries,
-    analysis.datas,
 ]
+bundle_datas = analysis.datas
 
 if _has_prep:
     prep_analysis = Analysis(
@@ -163,12 +163,12 @@ if _has_prep:
         prep_executable,
         analysis.binaries,
         extra_bins,
-        analysis.datas,
-        extra_datas,
     ]
+    bundle_datas = [*analysis.datas, *extra_datas]
 
 bundle = COLLECT(
     *collect_targets,
+    public_distribution_data(bundle_datas, Path(workpath) / "public-metadata"),
     strip=False,
     upx=False,
     name="CAELabWorkbench",

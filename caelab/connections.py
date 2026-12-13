@@ -320,6 +320,30 @@ def _installer_manifest(manifest_path: Path | None = None) -> tuple[dict | None,
     return manifest, ""
 
 
+def _prepomax_solver(registry: dict, manifest_result) -> str | None:
+    """Use only the solver shipped inside an explicitly selected Windows PrePoMax."""
+    pre = next(p for p in PROGRAMS if p.id == "prepomax")
+    raw = os.environ.get(pre.env_var)
+    if raw is not None and not Path(raw).is_absolute():
+        return None
+    status = _status(pre, registry, "", "windows", manifest_result)
+    if not status.available or status.source not in {"environment", "registry"}:
+        return None
+    exe = Path(status.path)
+    if exe.name.lower() != "prepomax.exe" or status.execution_environment != "native":
+        return None
+    solver = exe.parent / "Solver" / "ccx_dynamic.exe"
+    try:
+        root = exe.parent.resolve(strict=True)
+        if (exe.resolve(strict=True) != root / exe.name
+                or solver.resolve(strict=True) != root / "Solver" / solver.name
+                or not solver.is_file()):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return str(solver)
+
+
 def _status(spec: ProgramSpec, registry: dict, registry_error: str, host: str,
             manifest_result: tuple[dict | None, str] | None = None) -> ProgramStatus:
     status = ProgramStatus(spec, host_os=host)
@@ -371,6 +395,12 @@ def _status(spec: ProgramSpec, registry: dict, registry_error: str, host: str,
         status.source = "registry" if candidate else "PATH"
         if not candidate:
             candidate = next((value for name in spec.executables if (value := shutil.which(name))), None)
+            if (not candidate and spec.id == "calculix" and host == "windows"
+                    and status.execution_environment == "native" and isinstance(registered, dict)
+                    and "path" not in registered):
+                candidate = _prepomax_solver(registry, manifest_result)
+                if candidate:
+                    status.source = "prepomax"
     if not isinstance(candidate, str) or not candidate.strip():
         status.reason = f"{spec.name} 실행 파일을 찾지 못했습니다 ({status.source})."
         return status

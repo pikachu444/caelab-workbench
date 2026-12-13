@@ -80,6 +80,9 @@ def test_generated_install_policy_separates_versions_workspace_and_settings(cand
         assert forbidden not in text
     assert 'CloseApplications=no' in text and 'RestartApplications=no' in text
     assert 'function PrepareToInstall' in text and 'function InitializeUninstall' in text
+    assert "WHERE Name = ''CAELabWorkbench.exe'' OR Name = ''CAELabPrep.exe''" in text
+    assert "Log('CAELab active process: ' + String(Processes.ItemIndex(0).Name))" in text
+    assert text.count(':= WorkbenchUseError();') == 2
     assert 'if Processes.Count = 0 then' in text and 'except' in text
     assert '@@' not in text
 

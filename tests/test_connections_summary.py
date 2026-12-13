@@ -53,6 +53,102 @@ def test_statuses_report_all_programs():
         assert by_id["calculix"].available
 
 
+@pytest.fixture
+def prepomax_bundle(tmp_path, monkeypatch):
+    root = tmp_path / "구조 해석" / "PrePoMax v3.0.0"
+    solver = root / "Solver" / "ccx_dynamic.exe"
+    solver.parent.mkdir(parents=True)
+    pre = root / "PrePoMax.exe"
+    for f in (pre, solver):
+        f.touch()
+        f.chmod(0o755)
+    monkeypatch.setattr("caelab.connections.host_platform", lambda: "windows")
+    monkeypatch.setattr("caelab.connections.shutil.which", lambda _: None)
+    monkeypatch.delenv("CAELAB_CCX", raising=False)
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setenv("CAELAB_PREPOMAX", str(pre))
+    return pre, solver
+
+
+def _ccx_status(registry=None):
+    return next(s for s in program_statuses(registry) if s.spec.id == "calculix")
+
+
+def test_windows_prepomax_solver_discovery_is_read_only(prepomax_bundle, monkeypatch):
+    pre, solver = prepomax_bundle
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("Discovery launched a process"))
+    before = dict(os.environ)
+    status = _ccx_status()
+    assert status.available and status.path == str(solver) and status.source == "prepomax"
+    assert find_program(status.spec) == status.path and status.runtime_env == {}
+    assert dict(os.environ) == before
+    pre.unlink()
+    assert not _ccx_status().available
+
+
+def test_moved_prepomax_registry_and_solver_precedence(prepomax_bundle, monkeypatch, tmp_path):
+    pre, solver = prepomax_bundle
+    monkeypatch.delenv("CAELAB_PREPOMAX")
+    monkeypatch.chdir(tmp_path)
+    registry = pre.parent.parent / "registry.json"
+    data = {"root": "old", "programs": {"prepomax": {"path": f"old/{pre.parent.name}/{pre.name}"}},
+            "runtime_env": {"prepomax": {"PRE_ONLY": "1"}, "calculix": {"CCX_ONLY": "1"}}}
+    registry.write_text(json.dumps(data))
+    status = _ccx_status(registry)
+    assert status.available and status.path == str(solver) and status.runtime_env == {"CCX_ONLY": "1"}
+    other = tmp_path / "ccx.exe"
+    other.touch()
+    monkeypatch.setattr("caelab.connections.shutil.which", lambda name: str(other) if name == "ccx" else None)
+    assert _ccx_status(registry).path == str(other)
+    data["programs"]["calculix"] = {"path": str(tmp_path / "missing.exe")}
+    registry.write_text(json.dumps(data))
+    assert not _ccx_status(registry).available
+    monkeypatch.setenv("CAELAB_CCX", str(other))
+    assert _ccx_status(registry).source == "environment" and _ccx_status(registry).path == str(other)
+    monkeypatch.setenv("CAELAB_CCX", "")
+    assert not _ccx_status(registry).available
+
+
+@pytest.mark.parametrize("value", ["", None, 0, "missing.exe"])
+def test_invalid_explicit_solver_does_not_select_prepomax(prepomax_bundle, tmp_path, value):
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"programs": {"calculix": {"path": value}}}))
+    assert not _ccx_status(registry).available
+    registry.write_text("{")
+    assert not _ccx_status(registry).available
+
+
+def test_no_prepomax_inference_from_cwd_path_or_non_windows(prepomax_bundle, monkeypatch):
+    pre, solver = prepomax_bundle
+    monkeypatch.chdir(pre.parent)
+    monkeypatch.setenv("CAELAB_PREPOMAX", pre.name)
+    assert not _ccx_status().available
+    monkeypatch.delenv("CAELAB_PREPOMAX")
+    monkeypatch.setattr("caelab.connections.shutil.which", lambda n: str(pre) if n == "PrePoMax.exe" else None)
+    assert not _ccx_status().available
+    wrapper = pre.with_name("wrapper.exe")
+    wrapper.touch()
+    monkeypatch.setenv("CAELAB_PREPOMAX", str(wrapper))
+    assert not _ccx_status().available
+    monkeypatch.setenv("CAELAB_PREPOMAX", str(pre))
+    monkeypatch.setattr("caelab.connections.host_platform", lambda: "linux")
+    assert not _ccx_status().available
+    monkeypatch.setattr("caelab.connections.host_platform", lambda: "windows")
+    solver.unlink()
+    assert not _ccx_status().available
+    solver.mkdir()
+    assert not _ccx_status().available
+
+
+def test_prepomax_solver_must_stay_in_the_selected_install(prepomax_bundle, monkeypatch, tmp_path):
+    _, solver = prepomax_bundle
+    outside = tmp_path / solver.name
+    outside.touch()
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda p, *a, **kw: outside if p == solver else real_resolve(p, *a, **kw))
+    assert not _ccx_status().available
+
+
 def test_launch_command_requires_availability():
     spec = ProgramSpec("dummy", "Dummy", "solver", "CAELAB_DUMMY_XYZ", ("dummy-xyz",))
     from caelab.connections import ProgramStatus
