@@ -1,1 +1,3 @@
 CAELab_Install_And_Run.bat text eol=crlf
+docs/tutorials/assets/poisson/manual.md text eol=lf
+docs/tutorials/assets/poisson/manifest.json text eol=lf

@@ -583,6 +583,7 @@ class ExpertWindow(QMainWindow):
         draft = self.question.toPlainText()
         scope = self._current_scope()
         role_id = self.role.currentData()
+        profile_ref = self._current_retrieval_profile_ref()
         framing = self._native_analysis_framing
         self.new_document()
         if self.path is not None:
@@ -590,6 +591,7 @@ class ExpertWindow(QMainWindow):
             if draft and not self.question.toPlainText():
                 self.question.setPlainText(draft)
             self._sync_scope_and_role_widgets(scope, template_id=role_id)
+            self._sync_retrieval_profile_widget(profile_ref)
             self._sync_draft_context_in_document()
             self.render()
         return self.path is not None

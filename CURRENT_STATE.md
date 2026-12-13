@@ -24,8 +24,10 @@
 - **Windows**. 통합 패키지에서 고지와 라이선스 원문을 수집하고 Qt Virtual Keyboard를 제외한다. 공개 업로드는 차단한 상태다(#141). 자가 진단은 10초 이상 소요를 별도 표시하고, Qt 이벤트 루프의 120초 제한과 호출 측 180초 제한을 구분한다(#132). 한글 경로와 CP949 환경의 인코딩 문제를 수정하고 조립체 시험 설명을 정정했다(#125, #133).
 
 - **출력 한도**. 실제 로컬 Qwen3 4B와 llama.cpp에서 512토큰으로 제한한 답변이 인용 ID를 포함한 채 중간에 끊기는 경우를 재현했다. 같은 요청 5개를 수정 전후에 대조했다. 수정 후에는 모두 중단 사유·호출 횟수·토큰 사용량을 기록했고, 잘린 답변이나 승인된 인용은 남지 않았다. 출력 한도에서 끊긴 도구 호출도 실행하지 않는다. 실제 모델이 문헌 판정과 답변을 끝까지 마치는 경로와 답변 품질은 아직 미확인이다.
-- **실제 AI 판정의 한계**. 로컬 Qwen3 4B와 llama.cpp b12977에서 생성 길이 제한을 풀고 사고 모드와 대화 템플릿 조합 4개를 대조했다. 모두 첫 판정에서 60초가 지났다. 재열기 후 원문과 해시가 일치했고 승인된 인용은 없었다. 별도 서버 시험에서 JSON 형식만 강제하자 원문의 첫 글자만 인용했다. 직접 인용문을 요구한 한 응답도 문제 이름만 골랐다. 수식의 근거를 제시한 답변은 확인하지 못했다.
-  - 재현에는 [원문](https://github.com/pikachu444/caelab-workbench/blob/04ab9be8126c29f41d37ac799959600cb53b9248/README.md#L53-L54)에서 `Poisson 문제`부터 다음 줄 수식의 닫는 백틱까지 사용했다(UTF-8, LF, 끝 개행 없음, 36바이트, SHA-256 `bdd3dd2182e23a9b46fadb43c4656015933ae9ef2486db97c064b65db8b2e6a2`). [색인 도구](scripts/build_knowledge_index.py)의 `--manifest`, `--output`, `--build`로 검토한 Markdown 문서를 색인하고 `--verify-only`로 확인한다. 이론·문헌 자문에서 AI 문헌 관련성 판정을 켜고 “What is the Poisson equation?”을 질문했다. 판정과 답변을 합해 최대 4회, 60초다.
+- <a id="local-assessment-check"></a>**첫 질문의 문헌 판정**. 빈 전문가 창에서 첫 질문을 저장할 때 사용자가 선택한 판정 방식이 초기화되는 문제를 수정했다. Qt offscreen과 모의 공급자로 첫 저장 취소·재시도, 판정 선택 시 2회와 해제 시 1회 호출, 대화 재열기를 확인했다. [색인 연결과 예제 질문](docs/tutorials/workbench_quickstart.md#local-literature)에 재현용 원문과 출처를 함께 제공한다.
+- **실제 AI 판정의 한계**. `Workbench.open_expert_discussion`으로 새 파일을 만들고 `ask_expert_discussion`에 이론 질문과 `cae-provider-relevance-v1`을 지정했다. 이 시험은 독립 창을 거치지 않았다. `local_llm`으로 별도 루프백 포트의 llama.cpp b12977과 Qwen3 4B를 사용했다. 512토큰 제한을 풀고 문맥 8,192, 온도 0.2, 판정과 답변 합계 4회·60초로 설정했다. 네 경우 모두 첫 판정에서 시간이 초과됐다. 재열기 후 원문과 해시가 일치했고 승인된 인용은 없었다.
+  - 임시 대화 템플릿 네 조합은 빈 사고 블록을 닫고 reasoning off·budget 0, 닫힌 블록과 시스템 메시지의 `/no_think` 및 reasoning off, 열린 블록과 `/no_think` 및 reasoning on·deepseek·budget 0, 블록 없는 assistant 접두어와 `/no_think` 및 reasoning off다. 일반 Ollama 설정의 시험 결과와 구분한다.
+  - 별도 서버 시험에서 JSON 형식만 강제하자 원문의 첫 글자만 인용했다. 직접 인용문을 요구한 한 응답도 문제 이름만 골랐다. 수식을 뒷받침하는 완결된 답변은 확인하지 못했다.
 - **외부 프로그램 실행**. Ubuntu의 가상 화면에서 저장된 프로젝트를 다시 열고 Workbench의 `open_native_results`로 실제 ParaView를 실행했다. 선택된 재해석의 `results.pvd`를 불러온 뒤 Apply와 두 번째 단계 표시, 정상 종료를 확인했다. 이 검사는 Windows 데스크톱 인수와 별개다.
 
 <a id="solver-controls"></a>

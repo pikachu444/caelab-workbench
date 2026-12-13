@@ -113,6 +113,33 @@ CalculiX 상자에서 해석 창을 열어 현재 입력과 단위를 확인한 
 
 답변의 출처와 입력·단위·결과 프레임을 원자료와 대조하세요. **제안 검토**에서는 원본 변경 여부를 확인하거나 제안을 거절할 수 있습니다. 실제 수정은 전용 프로그램에서 수행하고 새 덱을 등록해 다시 계산합니다. 전문가 답변이 원본 수정이나 재해석을 자동 실행하지 않습니다.
 
+<a id="local-literature"></a>
+### 로컬 모델로 문헌 판정 확인하기
+
+아래 예제는 저장소의 [포아송 방정식 발췌문](assets/poisson/manual.md)과 [출처·해시](assets/poisson/manifest.json)를 사용합니다. 검토한 문서를 색인한 뒤 전문가 창이 같은 색인을 읽도록 지정합니다. 기본 검색과 AI 문헌 관련성 판정은 별개입니다. 판정을 선택하면 질문과 검색한 문헌이 공급자에게 전달되고 답변 전에 추가 요청이 발생할 수 있습니다.
+
+저장소 루트에서 새 PowerShell을 열고 실행하세요. 예제는 PC에서 이미 실행 중인 OpenAI 호환 로컬 서버가 `http://127.0.0.1:11434/v1`에 `qwen3:4b`를 제공한다고 가정합니다. 다른 서버를 쓰면 주소와 모델 이름을 그 서버에 맞춥니다. 아래 설정은 현재 PowerShell과 여기서 연 프로그램에만 적용됩니다.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+$index = Join-Path $env:TEMP ('caelab-poisson-' + [guid]::NewGuid())
+& $python scripts/build_knowledge_index.py --manifest docs/tutorials/assets/poisson/manifest.json --output $index --build
+if ($LASTEXITCODE -ne 0) { throw '색인 생성 실패' }
+& $python scripts/build_knowledge_index.py --output $index --verify-only
+if ($LASTEXITCODE -ne 0) { throw '색인 검증 실패' }
+$env:CAELAB_CORPUS_INDEX_DIR = $index
+$env:CAELAB_KNOWLEDGE_SOLVER = $null
+$env:CAELAB_EXPERT_API_KEY = $null
+$env:CAELAB_EXPERT_PROVIDER = 'local_llm'
+$env:CAELAB_EXPERT_ENDPOINT = 'http://127.0.0.1:11434/v1'
+$env:CAELAB_EXPERT_MODEL = 'qwen3:4b'
+& $python -m apps.workbench_qt.expert_window
+```
+
+1. 검증 결과에서 `verified`와 `poisson`의 `approved`를 확인합니다. `CAELAB_CORPUS_INDEX_DIR`는 `current.json`이 있는 출력 폴더를 가리킵니다.
+2. **이론·문헌 자문 (첨부 없이)**와 **AI 문헌 관련성 판정**을 선택하고 “What is the Poisson equation?”을 보냅니다. 첫 전송에서 저장할 새 대화 파일을 지정합니다. 저장을 취소하면 질문과 선택이 유지됩니다.
+3. 대화를 다시 열고 공급자 요청 중 문헌 판정 횟수와 원문을 확인합니다. 수식 전체가 답변을 뒷받침하는지 대조하세요. 시간 초과 시 원문이 남아 있어도 답변이나 인용이 승인됐다는 뜻은 아닙니다. [로컬 모델 시험 범위](../../CURRENT_STATE.md#local-assessment-check)를 참고하세요.
+
 ## 5. 저장과 이어서 작업하기
 
 부모 프로젝트의 **저장**으로 프로그램·파일·연결을 보존합니다. 전문가 대화는 해당 창에서 저장합니다. 기본 프로젝트 `project.json`과 함께 만들어지는 `project.runs` 실행 기록 폴더도 보관하세요. 프로젝트 JSON만 복사하면 계산·대화·보존 자료가 누락될 수 있습니다.

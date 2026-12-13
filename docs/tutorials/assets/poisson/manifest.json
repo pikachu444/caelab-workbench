@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "corpus_id": "public-poisson",
+  "revision": "04ab9be8126c",
+  "sources": [
+    {
+      "source_id": "poisson",
+      "source_kind": "solver_manual",
+      "title": "CAELab SciPy 2D PDE API",
+      "edition": "04ab9be8126c",
+      "commit": "04ab9be8126c29f41d37ac799959600cb53b9248",
+      "uri": "https://github.com/pikachu444/caelab-workbench/blob/04ab9be8126c29f41d37ac799959600cb53b9248/README.md#L53-L54",
+      "local_relative_path": "manual.md",
+      "sha256": "bdd3dd2182e23a9b46fadb43c4656015933ae9ef2486db97c064b65db8b2e6a2",
+      "byte_length": 36,
+      "license": {
+        "id": "Apache-2.0",
+        "source_uri": "https://github.com/pikachu444/caelab-workbench/blob/04ab9be8126c29f41d37ac799959600cb53b9248/LICENSE",
+        "redistribution": "allowed"
+      },
+      "solver_scope": [
+        "scipy"
+      ],
+      "parser": {
+        "id": "markdown-line-v1",
+        "version": "1.0"
+      },
+      "extraction_quality": "verified",
+      "review_status": "approved"
+    }
+  ]
+}

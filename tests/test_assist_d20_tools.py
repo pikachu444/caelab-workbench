@@ -1138,29 +1138,43 @@ def test_d20_no_implicit_calls_for_stale_deselected_or_missing_sources(tmp_path,
     assert not discussions.discussion_issues(path)
 
 
-def test_d20_expert_selector_roundtrip_and_explicit_deselection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first_choice", [None, True, False], ids=["existing", "first-send", "first-deselect"])
+def test_d20_expert_selector_roundtrip_and_explicit_deselection(tmp_path, monkeypatch, first_choice):
     from PySide6.QtCore import QSettings
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QFileDialog
     from apps.workbench_qt.expert_window import ExpertWindow
 
     app = QApplication.instance() or QApplication([])
     path, ref = _assessment_setup(tmp_path, monkeypatch)
+    first_save = first_choice is not None
+    if first_save:
+        path = tmp_path / "first-question.json"
+        choices = iter(["", str(path)])
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (next(choices), ""))
     provider = _PromptAssessor(lambda request: json.dumps(_assessment_reply(request)))
     monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
     monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
     monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
     settings = QSettings(str(tmp_path / "view.ini"), QSettings.IniFormat)
-    for select, expected_rounds in [(True, 2), (False, 1)]:
-        win = ExpertWindow(path, view_settings=settings)
+    enabled = first_choice is not False
+    for first, select in [(True, enabled), (False, False)]:
+        win = ExpertWindow(None if first_save and first else path, view_settings=settings)
         try:
             selector = win.retrieval_profile_combo
-            if select:
+            if first:
                 win.scope_combo.setCurrentIndex(win.scope_combo.findData("theory"))
                 selector.setCurrentIndex(next(i for i in range(selector.count()) if selector.itemData(i) == ref))
             else:
-                assert selector.currentData() == ref and len(provider.prompts) == 2
+                assert selector.currentData() == (ref if enabled else None)
+                assert len(provider.prompts) == (2 if enabled else 1)
+            if not select:
                 selector.setCurrentIndex(0)
             win.question.setPlainText("penalty contact")
+            if first_save and first:
+                win.ask()  # Cancel the file dialog before retrying the same question.
+                assert not win._operation and not provider.prompts and not path.exists()
+                assert win.question.toPlainText() == "penalty contact"
+                assert selector.currentData() == (ref if select else None)
             win.ask()
             deadline = time.monotonic() + 5.0
             while win._operation and time.monotonic() < deadline:
@@ -1168,11 +1182,16 @@ def test_d20_expert_selector_roundtrip_and_explicit_deselection(tmp_path, monkey
                 time.sleep(0.01)
             assert not win._operation
             saved = discussions.load_discussion(path)
-            assert saved["turns"][-1]["budget_used"]["rounds"] == expected_rounds
+            turn = saved["turns"][-1]
+            assert turn["question"] == "penalty contact"
+            assert turn["budget_used"]["rounds"] == (2 if select else 1)
+            assert turn["budget_used"].get("assessment_calls", 0) == int(select)
+            assert saved["draft_context"]["question_scope"] == "theory"
+            assert saved["draft_context"]["template_id"] == "theory"
             assert saved["draft_context"]["retrieval_assessment_profile_ref"] == (ref if select else None)
         finally:
             _dispose_expert_window(app, win)
-    assert len(provider.prompts) == 3 and not discussions.discussion_issues(path)
+    assert len(provider.prompts) == (3 if enabled else 2) and not discussions.discussion_issues(path)
 
 
 @pytest.mark.parametrize("mode", ["unknown", "outside", "duplicate", "extra", "secret", "failed"])
