@@ -1,6 +1,7 @@
 """Windows product matrix and configurable test time budgets."""
 
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -26,13 +27,7 @@ def test_windows_product_ci_runs_offscreen_and_checks_deep_paths():
     commands = [step["run"] for step in windows["steps"] if "run" in step]
     regression, = (cmd for cmd in commands if "python -m pytest" in cmd)
     assert "-n 4 --dist loadfile" in regression
-    assert "-o faulthandler_timeout=${{ matrix.dump_after }}" in regression
-    cases = windows["strategy"]["matrix"]["include"]
-    assert len(cases) == len(expected_python)
-    delays = {entry["python"]: entry["dump_after"] for entry in cases}
-    assert delays == {"3.11": 900, "3.12": 120, "3.13": 120}
-    # Four consecutive waits belong to the same Prony workflow test.
-    assert delays["3.11"] > (30 + 240 + 60 + 60) * float(windows["env"]["CAELAB_TEST_TIMEOUT_SCALE"])
+    assert "-o faulthandler_timeout=" in regression
     deep_job = jobs["windows-deep-paths"]
     assert deep_job["runs-on"] == "windows-latest"
     assert 0 < deep_job["timeout-minutes"] <= 25
@@ -40,7 +35,12 @@ def test_windows_product_ci_runs_offscreen_and_checks_deep_paths():
     deep, = (step["run"] for step in deep_job["steps"] if "--basetemp" in step.get("run", ""))
     assert ".PadRight(118," in deep and "$base.Length -ne 118" in deep
     assert "'--basetemp', $base" in deep
-    assert "'faulthandler_timeout=120'" in deep
+    assert "'-o', 'faulthandler_timeout=" in deep
+    for job, command in ((windows, regression), (deep_job, deep)):
+        # Four consecutive waits belong to the same Prony workflow test.
+        normal_wait = (30 + 240 + 60 + 60) * float(job["env"]["CAELAB_TEST_TIMEOUT_SCALE"])
+        delay, = re.findall(r"faulthandler_timeout=(\d+)", command)
+        assert normal_wait < int(delay) < job["timeout-minutes"] * 60
     for module in (
         "test_wb02_windows_long_paths", "test_material_service", "test_material_prony_trs", "test_material_study_gui",
         "test_mdo_phase3_service", "test_mdo_phase3_gui", "test_multipart_assembly_usecases",
