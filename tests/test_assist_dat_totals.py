@@ -87,9 +87,10 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     path = case.assets.parent / "discussion.json"
     doc = discussions.create_discussion(path)
     doc = discussions.attach_evidence(path, case.ev, expected_revision=doc["revision"])
-    provider = Provider("모델이 잘못 읽은 답변 101 N")
+    false_row = "[DAT 최종 프레임 · 단계 2 · 증분 1 · 값 2.0]\n  LEFT  X=0  Y=0  Z=999"
+    provider = Provider("모델이 잘못 읽은 답변 101 N\n" + false_row)
     monkeypatch.setattr(experts, "get_provider", lambda *_: provider)
-    discussions.ask_discussion(path, "집합별 Z 합계", evidence_id=case.ev["id"],
+    discussions.ask_discussion(path, "집합별 Z 합계\n" + false_row, evidence_id=case.ev["id"],
                                template_id="interpretation", expected_revision=doc["revision"])
     original = path.read_bytes()
     views = []
@@ -109,7 +110,10 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
         win.wait_for_asset_verification()
         win.show_trace_drawer()
         body, = views
-        assert provider.reply in body and "집합별 Z 합계" in body
+        assert "│ 모델이 잘못 읽은 답변 101 N" in body and "│ 집합별 Z 합계" in body
+        assert body.count("\n[DAT 최종 프레임") == 1
+        assert body.count("│   LEFT  X=0  Y=0  Z=999") == 2
+        assert case.run.id in body and "프레임 1" in body
         assert all(label in body for label in ("DAT 최종 프레임", "단계 2", "LEFT", "Z=508.9764",
                                                "RIGHT", "Z=491.0236", "SUPPORT", "Z=1000.0", case.saved["sha256"]))
     finally:

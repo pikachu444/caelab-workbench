@@ -1202,7 +1202,15 @@ class ExpertWindow(QMainWindow):
             lines.append('')
             totals = trace.get('dat_totals')
             if totals:
-                lines.extend(('[질문]', turn['question'], '', '[답변]', turn.get('reply') or '—', ''))
+                # Free text may itself contain a pasted data table. Identify every
+                # quoted line so it cannot impersonate the host's recorded rows.
+                for heading, text in (('[질문]', turn['question']), ('[답변]', turn.get('reply') or '—')):
+                    lines.append(heading)
+                    lines.extend('│ ' + line for line in text.splitlines())
+                    lines.append('')
+                attached = self.document['evidences'][turn['evidence_id']]
+                label = ' '.join(_evidence_name(attached).splitlines())
+                lines.extend((f"[첨부 자료] {label}", f"  실행 {totals['run_id']}", ''))
                 frame = totals['frame']
                 coordinates = ' · '.join(f'{label} {frame[key]}' for key, label in (
                     ('step', '단계'), ('increment', '증분'), ('value', '값')) if frame.get(key) is not None)
@@ -1231,7 +1239,9 @@ class ExpertWindow(QMainWindow):
                         source.append(f'{start}–{end}{unit}' if end is not None and end != start else f'{start}{unit}')
                 if measured:
                     source.append(f"SHA-256 {chunk['text_sha256']}")
-                lines.extend((' · '.join(str(value) for value in source if value), chunk['text'], ''))
+                lines.append(' · '.join(' '.join(str(value).splitlines()) for value in source if value))
+                lines.extend('│ ' + line for line in chunk['text'].splitlines())
+                lines.append('')
 
             if 'literature_delivery' in trace:
                 sent = {chunk['citation_id']: chunk for chunk in trace['chunks']}

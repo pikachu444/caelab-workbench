@@ -1986,7 +1986,8 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
         win.wait_for_asset_verification()
         win.show_trace_drawer()
         detail = views[-1][1]
-        assert material["text"].strip() in detail and material["citation_id"] in detail
+        quoted = [line.removeprefix("│ ") for line in detail.splitlines() if line.startswith("│ ")]
+        assert quoted == material["text"].splitlines() and material["citation_id"] in detail
         assert material["text_sha256"] in detail and "제공된 ID: []" in detail
         assert material["edition"] in detail and f"{material['line_end']}행" in detail
         assert "insufficient" in detail
