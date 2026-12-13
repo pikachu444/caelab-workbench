@@ -1474,7 +1474,7 @@ def run_grounded_request(
                 offer = prepare_numeric(calls_used - 1, result, projection)
                 if offer is not None:
                     bounded_json = offer.wire
-                    event_data["numeric_offer"] = numeric_delivery.dispatch_binding(offer)
+                    event_data["numeric_offer"] = numeric_delivery.dispatch_binding(offer, call, calls_used - 1, rounds)
             if call.canonical_name == "knowledge.search":
                 # Dispatch is a collection event. A later answer step may see
                 # a smaller result, or never be launched at all.

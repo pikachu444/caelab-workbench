@@ -159,6 +159,32 @@ def test_registered_result_readers_keep_literature_and_numeric_aliases_apart(tmp
     assert not turn["citations"]["verified"]
 
 
+@pytest.mark.parametrize("limit", [1, 1000])
+def test_normalized_field_preserves_actual_selection_and_query(tmp_path, monkeypatch, limit):
+    case = _case(tmp_path)
+    selection = {"kind": "node_ids", "ids": [40]}
+    call = _field(field_id=" DISP ", selection=selection, limit=limit, component="D1", operator="identity")
+    path, turn = _ask(case, monkeypatch, _ScriptedToolProvider([_step(call), _final()]))
+    assert turn["status"] == "completed"
+    trace = _trace(path)
+    visible, = trace["numeric_citations"].values()
+    ref = visible["record"]["source"]["source_result_ref"]
+    assert ref["field_id"] == "DISP" and ref["component"] == "D1"
+    assert {k: v for k, v in ref["selection"].items() if k != "revision_sha256"} == selection
+    assert next(e["call"] for e in trace["events"] if "numeric_offer" in e) == call.to_dict()
+
+
+def test_oversized_batch_failure_preserves_earlier_receipt(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    calls = [_step(_field()), _step(*[_field(str(index)) for index in range(4)])]
+    path, turn = _ask(case, monkeypatch, _ScriptedToolProvider(calls))
+    assert turn["status"] == "failed"
+    trace = _trace(path)
+    assert any(e.get("requested_calls") == 4 and e["status"] == "budget_exhausted" for e in trace["events"])
+    assert len(trace["numeric_delivery"]["dispatches"]) == len(trace["numeric_delivery"]["deliveries"]) == 1
+    assert not trace["numeric_citations"]
+
+
 @pytest.mark.parametrize("scenario", ["never_requested", "wrong_tool", "duplicate_call", "masked", "aggregate", "v1"])
 def test_no_numeric_authority_from_unrelated_or_incomplete_result(tmp_path, monkeypatch, scenario):
     case = _case(tmp_path)
@@ -244,12 +270,17 @@ def test_tampered_wire_dispatch_round_and_identity_fail_even_with_rehashed_envel
         return numeric_delivery.verify(case.assets, manifest, events, context=context, policy=role, evidence=case.ev,
                                        status="completed", rounds=2)
 
-    for mutation in ("dispatch", "round", "tool", "position", "mask", "alias", "text", "missing"):
+    for mutation in ("dispatch", "round", "tool", "position", "mask", "alias", "text", "missing",
+                     "order", "query", "bool_limit", "limit", "kind", "explicit_kind"):
         manifest, events = deepcopy((trace["numeric_delivery"], trace["events"]))
         event, = [e for e in events if e["stage"] == "tool_dispatch"]
         record, = manifest["deliveries"]
         if mutation == "dispatch":
             event["call"]["arguments"]["selection"]["ids"][0] = 90
+        elif mutation in ("query", "bool_limit", "limit"):
+            event["call"]["arguments"]["limit"] = {"query": 1, "bool_limit": True, "limit": 1001}[mutation]
+        elif mutation in ("kind", "explicit_kind"):
+            event["call"]["arguments"]["selection"]["kind"] = "node_ids" if mutation == "explicit_kind" else "cells"
         elif mutation == "round":
             record["round"] = 1
         elif mutation == "tool":
@@ -264,9 +295,10 @@ def test_tampered_wire_dispatch_round_and_identity_fail_even_with_rehashed_envel
                 wire["data"]["validity"] = [False]
             elif mutation == "alias":
                 wire["data"]["numeric_citation"]["alias"] = "N-ffffffffffffffff"
-            else:
+            elif mutation == "text":
                 wire["data"]["numeric_citation"]["display"] += " 3 mm"
-            altered = canonical_json_bytes(wire).decode()
+            altered = (json.dumps(dict(reversed(wire.items())), ensure_ascii=False)
+                       if mutation == "order" else canonical_json_bytes(wire).decode())
             digest = hashlib.sha256(altered.encode()).hexdigest()
             manifest["wires"] = {digest: altered}
             record["wire_sha256"] = digest
