@@ -881,6 +881,10 @@ class NewStudyDialog(QDialog):
         for desc in self._registry.list_models():
             self.model_combo.addItem(f"{desc.name} ({desc.model_id})", desc.model_id)
 
+        # Preserve the original default, including when plugins change the order.
+        default = self.model_combo.findData("B-VIS-TRS-1")
+        if default >= 0:
+            self.model_combo.setCurrentIndex(default)
         form.addRow("연구 이름", self.name_edit)
         form.addRow("재료 모델", self.model_combo)
         layout.addLayout(form)
@@ -894,6 +898,18 @@ class NewStudyDialog(QDialog):
 
     def selected_study_spec(self) -> tuple[str, str]:
         return self.name_edit.text().strip(), str(self.model_combo.currentData())
+
+
+def choose_new_study(parent, *, project_name=None):
+    dialog = NewStudyDialog(parent)
+    if project_name is not None:
+        dialog.name_edit.setText(f"{project_name} 재료 연구")
+        buttons = dialog.findChild(QDialogButtonBox)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("연구 만들기")
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    name, model = dialog.selected_study_spec()
+    return (name, model) if name and dialog.model_combo.currentIndex() >= 0 else None
 
 
 class PrepMaterialApplyDialog(QDialog):
@@ -2187,9 +2203,17 @@ class MaterialStudyWindow(QMainWindow):
         for exp in experiments:
             temp = exp.conditions.get("temperature_K")
             t_txt = f" · {temp:.2f} K" if isinstance(temp, (int, float)) else ""
-            self.plot_selector.addItem(
-                f"{_experiment_label(exp)} · {_ko_split(exp.split)}{t_txt}", ("exp", exp.experiment_id)
-            )
+            label = f"{_experiment_label(exp)} · {_ko_split(exp.split)}{t_txt}"
+            allowed = self._holdout_channels(self._active_eval_artifact, exp.experiment_id) if exp.split == "holdout" else None
+            channels = [c for c in exp.channels if allowed is None or c.observable_id in allowed]
+            if len({ch.observable.quantity_kind for ch in channels}) > 1:
+                for channel in channels:
+                    self.plot_selector.addItem(
+                        f"{label} · {_ko_observable(channel.observable_id)}",
+                        ("channel", exp.experiment_id, channel.observable_id),
+                    )
+            else:
+                self.plot_selector.addItem(label, ("exp", exp.experiment_id))
         for idx in range(self.plot_selector.count()):
             if self.plot_selector.itemData(idx) == current:
                 self.plot_selector.setCurrentIndex(idx)
@@ -2239,9 +2263,14 @@ class MaterialStudyWindow(QMainWindow):
         use_log_x = True
         plotted_residual = False
 
-        for exp in self.service.experiments():
+        experiments = self.service.experiments()
+        repeats = defaultdict(int)
+        for exp in experiments:
+            if exp.split != "holdout" or self._holdout_channels(art, exp.experiment_id):
+                repeats[exp.split, exp.conditions.get("temperature_K")] += 1
+        for exp in experiments:
             eid, split = exp.experiment_id, exp.split
-            if selected is None or (selected[0] == "exp" and selected[1] != eid):
+            if selected is None or (selected[0] in {"exp", "channel"} and selected[1] != eid):
                 continue
             allowed = self._holdout_channels(art, eid) if split == "holdout" else None
             if allowed is not None and not allowed:
@@ -2251,8 +2280,12 @@ class MaterialStudyWindow(QMainWindow):
             split_counts[split] += 1
             temp = exp.conditions.get("temperature_K")
             temp_label = f"{temp:.2f} K" if isinstance(temp, (int, float)) else _experiment_label(exp)
+            if isinstance(temp, (int, float)) and repeats[split, temp] > 1:
+                temp_label = f"{temp_label} · {_experiment_label(exp)}"
             for ch_idx, ch in enumerate(exp.channels):
                 obs_id = ch.observable_id
+                if selected[0] == "channel" and selected[2] != obs_id:
+                    continue
                 if allowed is not None and obs_id not in allowed:
                     continue
                 if selected == ("family", "dma") and obs_id not in _DMA_OBSERVABLES:
@@ -2310,7 +2343,8 @@ class MaterialStudyWindow(QMainWindow):
                         plotted_residual = True
 
         if axis_x is not None:
-            x_name = {"frequency": "주파수", "angular_frequency": "각주파수", "time": "시간", "strain": "변형률"}.get(
+            x_name = {"frequency": "주파수", "angular_frequency": "각주파수", "time": "시간", "strain": "변형률",
+                      "axial_strain": "축 변형률", "shear_strain": "전단변형률"}.get(
                 axis_x.quantity_kind, "좌표"
             )
             curve_name = (
@@ -2587,16 +2621,17 @@ class MaterialStudyWindow(QMainWindow):
     def on_new_study(self) -> None:
         if self._busy_op is not None:
             return
-        name, ok = QInputDialog.getText(self, "새 재료 연구", "연구 이름:", text="새 점탄성 재료 보정")
-        if not ok or not name.strip():
+        selected = choose_new_study(self)
+        if selected is None:
             return
+        name, model = selected
         dest, _ = QFileDialog.getSaveFileName(self, "새 연구 파일 위치", "material_study.caemat.json", "재료 연구 (*.caemat.json)")
         if not dest:
             return
         if not dest.endswith(".caemat.json"):
             dest = dest.removesuffix(".json") + ".caemat.json"
         try:
-            new_svc = CalibrationStudyService.create(dest, name=name.strip(), model="B-VIS-TRS-1", adapter="1.0.0")
+            new_svc = CalibrationStudyService.create(dest, name=name, model=model)
             self.service.close()
             self.service = new_svc
             self._generation += 1

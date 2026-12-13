@@ -14,11 +14,12 @@ import uuid
 import numpy as np
 import pytest
 
-from PySide6.QtWidgets import QApplication, QDialog, QFormLayout, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QMessageBox
 
 from apps.workbench_qt.material_study import (
     ExperimentImportDialog,
     MaterialStudyWindow,
+    NewStudyDialog,
     PrepMaterialApplyDialog,
 )
 from apps.workbench_qt.project_window import ProjectWindow
@@ -294,6 +295,7 @@ class _LoopbackPrepServer:
                 elif method == "document.cards":
                     result = {"handle": dict(outer.handle), "cards": list(outer.cards)}
                 elif method == "material.prepare_apply":
+                    outer.evaluation_digest = params["evaluation_digest"]
                     p = params.get("parameters") or {}
                     e_val = float(p.get("E", {}).get("value", 210000.0))
                     nu_val = float(p.get("nu", {}).get("value", 0.3))
@@ -322,7 +324,9 @@ class _LoopbackPrepServer:
                     result = {
                         "status": "committed",
                         "reason_codes": [],
-                        "applied_hashes": {"card_sha256": hashlib.sha256(b"committed").hexdigest()},
+                        "applied_hashes": params["candidate_hashes"],
+                        "evaluation_digest": outer.evaluation_digest,
+                        "provenance": params["provenance"],
                         "handle_after": dict(outer.handle),
                         "command_id": "cmd-mat-101",
                     }
@@ -433,7 +437,19 @@ def test_project_window_research_box_launch_and_toolbox(tmp_path: Path, monkeypa
     monkeypatch.setattr(window.workbench.jobs, "launch", fake_launch)
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Save)
     box = window.add_box("research", "caelab_material_study")
+    monkeypatch.setattr(NewStudyDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
     window.open_box(box)
+    assert not launches and not window.project.nodes[box.node_id].files
+    assert not (window.project.run_store / "materials" / box.node_id).exists()
+
+    def choose_elastic(dialog):
+        assert dialog.model_combo.currentData() == "B-VIS-TRS-1"
+        dialog.model_combo.setCurrentIndex(dialog.model_combo.findData("A-ELA-ISO-1"))
+        dialog.name_edit.setText("탄성 동정")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(NewStudyDialog, "exec", choose_elastic)
+    window.open_selected()
 
     assert len(launches) == 1
     req = launches[0]
@@ -442,6 +458,24 @@ def test_project_window_research_box_launch_and_toolbox(tmp_path: Path, monkeypa
     assert "--project" in req.argv and "--node" in req.argv
     mat_ref = window.project.nodes[box.node_id].files["material_study"]
     assert Path(mat_ref.path).is_file()
+    with CalibrationStudyService.open(mat_ref.path) as opened:
+        assert opened._descriptor().model_id == "A-ELA-ISO-1" and opened.name == "탄성 동정"
+        original_id = opened.study_id
+        csv_file = tmp_path / "tensile.csv"
+        _write_uniaxial_csv(csv_file, E=210_000, nu=.30)
+        _seed_elastic_study(opened, csv_file)
+        evaluation = opened.evaluate({"E": 210000., "nu": .30, "rho": 7.85e-9},
+                                     expected_revision=opened.snapshot().document_revision)
+        opened.save(view_state={"selected_eval_id": evaluation.evaluation_id})
+    monkeypatch.setattr(NewStudyDialog, "exec", lambda self: pytest.fail("opened an existing study as new"))
+    window._dirty = False
+    assert window.open_project(proj_file, confirm=False)
+    window.open_box(window.boxes[box.node_id])
+    assert len(launches) == 2
+    target = window.project.nodes[box.node_id].files["material_study"]
+    with CalibrationStudyService.open(target.path) as reopened:
+        assert reopened.study_id == original_id
+        assert reopened.evaluation(evaluation.evaluation_id).physical_parameters["E"] == 210000.
 
     window._dirty = False
     window.close()
@@ -733,6 +767,17 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
 
     win = MaterialStudyWindow(study_path=study_path)
     try:
+        plotted = {}
+        for index in range(win.plot_selector.count()):
+            win.plot_selector.setCurrentIndex(index)
+            channel = win.plot_selector.currentData()
+            assert channel[:2] == ("channel", "u_train")
+            assert len(win.ax_curve.lines) == 2 and len(win.ax_resid.lines) >= 1
+            assert all(data[2] == channel[2] for data in win._plot_channels.values())
+            plotted[channel[2]] = (win.ax_curve.get_ylabel(), np.array(win.ax_curve.lines[1].get_ydata()))
+        assert "MPa" in plotted["axial_stress"][0]
+        assert "횡방향 변형률" in plotted["transverse_strain"][0] and "MPa" not in plotted["transverse_strain"][0]
+        np.testing.assert_allclose(plotted["transverse_strain"][1], -.30 * plotted["axial_stress"][1] / 210000.)
         imp = ExperimentImportDialog(u_csv, win)
         kinds = [imp.kind_combo.itemData(i) for i in range(imp.kind_combo.count())]
         assert kinds == ["uniaxial", "shear"]

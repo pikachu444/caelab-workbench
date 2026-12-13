@@ -2616,13 +2616,14 @@ class ProjectWindow(QMainWindow):
         if mat_ref is None:
             study_path = (self.project.run_store / "materials" / node_id / "study.caemat.json").resolve()
             if not study_path.exists():
+                from .material_study import choose_new_study
+
+                selected = choose_new_study(self, project_name=self.project.name)
+                if selected is None:
+                    return None
+                name, model = selected
                 study_path.parent.mkdir(parents=True, exist_ok=True)
-                with CalibrationStudyService.create(
-                    study_path,
-                    name=f"{self.project.name} 재료 연구",
-                    model="B-VIS-TRS-1",
-                    adapter="1.0.0",
-                ):
+                with CalibrationStudyService.create(study_path, name=name, model=model):
                     pass
             self.workbench.set_node_file(self.project, node_id, study_path, role="material_study")
             if not self.save_project():
@@ -2662,6 +2663,8 @@ class ProjectWindow(QMainWindow):
                 launch = self.workbench.open_native_expert(self.project, box.node_id)
             elif box.kind == "research":
                 launch = self._open_native_material_study(box.node_id)
+                if launch is None:
+                    return
             elif box.kind == "results" and self.workbench.resolve_evidence_run(self.project, box.node_id):
                 launch = self.workbench.open_native_results(self.project, box.node_id)
             else:
