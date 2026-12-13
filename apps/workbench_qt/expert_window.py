@@ -6,7 +6,6 @@ import copy
 import html
 import hashlib
 import inspect
-import json
 import os
 import queue
 import sys
@@ -23,7 +22,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
-from caelab.assist import experts, provider_steps
+from caelab.assist import discussions, experts, provider_steps
 from caelab.workbench import Workbench
 from .theme import (UI_FONT_STACK, MONO_FONT_STACK, build_stylesheet, current_theme_mode, get_palette,
                     register_theme_listener, status_badge_style, theme_toggle_label, toggle_theme_mode)
@@ -234,7 +233,7 @@ class ExpertWindow(QMainWindow):
         self.retrieval_profile_combo.setAccessibleName('근거 관련성 판정 프로필')
         self.retrieval_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.retrieval_profile_combo.setMinimumContentsLength(14)
-        self.retrieval_profile_combo.setToolTip('문헌 검색 후보에 적용할 검증 프로필(retrieval_assessment_profile_ref)을 선택합니다.')
+        self.retrieval_profile_combo.setToolTip('문헌 검색 후보의 관련성을 판정할 방법을 선택합니다.')
         for idx, entry in enumerate(provider_steps.list_retrieval_profiles()):
             self.retrieval_profile_combo.addItem(entry['label'], entry['ref'])
             if entry.get('tooltip'):
@@ -584,6 +583,7 @@ class ExpertWindow(QMainWindow):
         draft = self.question.toPlainText()
         scope = self._current_scope()
         role_id = self.role.currentData()
+        profile_ref = self._current_retrieval_profile_ref()
         framing = self._native_analysis_framing
         self.new_document()
         if self.path is not None:
@@ -591,6 +591,7 @@ class ExpertWindow(QMainWindow):
             if draft and not self.question.toPlainText():
                 self.question.setPlainText(draft)
             self._sync_scope_and_role_widgets(scope, template_id=role_id)
+            self._sync_retrieval_profile_widget(profile_ref)
             self._sync_draft_context_in_document()
             self.render()
         return self.path is not None
@@ -1155,7 +1156,8 @@ class ExpertWindow(QMainWindow):
         layout.addWidget(detail_view, 1)
 
         def _render_turn(_idx=None):
-            turn = turn_combo.currentData()
+            index = turn_combo.currentIndex()
+            turn = turns[index] if 0 <= index < len(turns) else None
             if not isinstance(turn, dict):
                 summary_label.setText('대화 기록이 아직 없습니다.')
                 detail_view.setPlainText('')
@@ -1166,6 +1168,8 @@ class ExpertWindow(QMainWindow):
             ver_level = caps.get('verification_level') or limits.get('verification_level') or 'contract-verified'
             probe_status = caps.get('probe_status', 'not_run')
             transport = caps.get('transport_mode') or limits.get('transport_mode') or 'prompt_only'
+            assessment = (f" (문헌 관련성 판정 {budget['assessment_calls']}회 포함)"
+                          if 'assessment_calls' in budget else '')
             badge_text = (
                 '검증 수준: 실공급자 검증 완료 (live-provider-verified)'
                 if ver_level == 'live-provider-verified' and probe_status == 'passed'
@@ -1175,10 +1179,18 @@ class ExpertWindow(QMainWindow):
                 f"{badge_text}\n"
                 f"공급자: {turn.get('provider_id')} · 모델: {turn.get('provider_model') or '-'} · "
                 f"전송 방식: {transport} · 도구 시험: {probe_status}\n"
-                f"예산 사용: 반복 {budget.get('rounds', 0)}회 / 4회, "
+                f"공급자 요청 {budget.get('rounds', 0)}회 / 4회{assessment}, "
                 f"도구 호출 {budget.get('tool_calls', 0)}회 / 6회, "
                 f"총 {budget.get('total_seconds', 0.0):.2f}초 / 85초"
             )
+            trace = {}
+            if turn.get('tool_trace_ref') or turn.get('provided_materials'):
+                try:
+                    trace = discussions.verified_turn_trace(self.document, turn, self.assets)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    summary_label.setText('무결성 확인 실패')
+                    detail_view.setPlainText(str(exc))
+                    return
             lines = []
             cites = turn.get('citations') or {}
             lines.append('[인용 검증]')
@@ -1193,26 +1205,20 @@ class ExpertWindow(QMainWindow):
                     f"미충족: {dec.get('missing_evidence', [])} | 한계: {dec.get('limitations', [])}"
                 )
             lines.append('')
+            for chunk in trace.get('chunks', ()):
+                source = [chunk['citation_id'], chunk.get('topic'), chunk.get('edition')]
+                for field, unit in (('page', '쪽'), ('line', '행'), ('char', '자')):
+                    start, end = chunk.get(field + '_start'), chunk.get(field + '_end')
+                    if start is not None:
+                        source.append(f'{start}–{end}{unit}' if end is not None and end != start else f'{start}{unit}')
+                lines.extend((' · '.join(str(value) for value in source if value), chunk['text'], ''))
             lines.append('[추적 이벤트 체인 (trace.json)]')
-            trace_ref = turn.get('tool_trace_ref')
-            if self.assets and isinstance(trace_ref, dict) and isinstance(trace_ref.get('path'), str):
-                trace_file = self.assets / trace_ref['path']
-                if trace_file.is_file():
-                    try:
-                        trace_obj = json.loads(trace_file.read_text(encoding='utf-8'))
-                        for ev_ref in trace_obj.get('events') or []:
-                            ev_path = self.assets / ev_ref.get('path', '')
-                            if ev_path.is_file():
-                                ev = json.loads(ev_path.read_text(encoding='utf-8'))
-                                lines.append(
-                                    f"  seq={ev.get('seq')} stage={ev.get('stage')} status={ev.get('status')} "
-                                    + (f"call={ev.get('call')} err={ev.get('error')}" if 'call' in ev else '')
-                                )
-                    except Exception as exc:
-                        lines.append(f"  추적 파일 읽기 오류: {exc}")
-                else:
-                    lines.append('  추적 파일이 디스크에 없습니다.')
-            else:
+            for ev in trace.get('events', ()):
+                lines.append(
+                    f"  seq={ev.get('seq')} stage={ev.get('stage')} status={ev.get('status')} "
+                    + (f"call={ev.get('call')} err={ev.get('error')}" if 'call' in ev else '')
+                )
+            if not trace.get('events'):
                 lines.append('  기록된 추적 참조가 없습니다.')
             detail_view.setPlainText('\n'.join(lines))
 
@@ -1530,7 +1536,8 @@ class ExpertWindow(QMainWindow):
     def _poll(self):
         if getattr(self, '_closed', False):
             return
-        labels = {'preparation': '자료 준비 중…', 'provider': '모델 응답을 기다리는 중…'}
+        labels = {'preparation': '자료 준비 중…', 'retrieval_assessment': '문헌 관련성 판정 중…',
+                  'provider': '모델 응답을 기다리는 중…'}
         while True:
             try:
                 token, stage = self._stage_mailbox.get_nowait()

@@ -1,5 +1,66 @@
 # 현재 상태
 
+## 설계 변경부터 결과 검토까지 — 2026-12-13 로컬 통합 후보
+
+원격 `main`의 `04ab9be`에서 시작했다. 아래 표는 로컬 검증 범위다. Windows 실화면 인수와 설치본 공개는 남아 있다.
+
+PR #144의 첫 Windows CI에서 시스템 tar가 한글 설치 경로를 잃는 문제가 재현됐다.
+Windows 호스트는 Python의 `tarfile`과 `data` 필터로 압축을 풀며 필터가 없으면 중단한다.
+Linux 벤더 패키지 처리와 Windows 자동 설치 미지원 범위는 그대로다.
+Python 3.12에서 입력 변경 감지 배치의 종료 통지가 10초를 넘긴 사례도 있어
+이 검사의 대기에 기존 CI 배율을 적용했다. 실패 상태와 프로세스 미실행, 원본 변경 검사는 유지한다.
+문헌 판정과 답변의 HTTP 대기 시간은 전송 직전 남은 시간과 60초 중 작은 값으로 정한다.
+Windows Python 3.11에서 재현한 부동소수점 오차와 잔여 시간이 0.2초보다 짧은 경우를 함께 검사한다.
+
+### 통합 후보 `a45c5fb` 검증
+
+| 환경 | 확인한 결과 |
+|---|---|
+| Windows, Python 3.13.5, Qt offscreen | 전체 4,366건 중 4,328건 통과, 실패·오류 0건, 38건 건너뜀. UC1 6부품 체결, UC2 5부품 충돌 3가지 출력 간격, UC3 재료 동정, UC4 4변수 최적화가 모두 실행됐다. 건너뛴 항목에는 Windows용 CalculiX, 별도 Linux OpenRadioss, FEniCSx·Code_Aster·Salome, 심볼릭 링크 권한 등이 필요하다. |
+| Ubuntu 24.04, Python 3.12, WSL | Windows에서 건너뛴 검사 중 같은 19건을 실행해 모두 통과했다. 7부품 조립체, CalculiX 최적화·변환·실행·결과 전달, POSIX 실행과 심볼릭 링크가 포함된다. 별도로 Xvfb에서 첫 질문과 판정을 모의 공급자로 확인한 5건이 통과했다. |
+| Windows 통합 배포 후보 | Portable ZIP과 Inno Setup 7.1.1로 만든 설치 파일을 따로 풀었다. 각각 8,823개 파일의 해시와 고지를 대조했고 두 실행 파일에 포함된 코드 각 116개를 원본과 비교했다. 두 추출본 모두 Prep 작업자·등록 정보·Workbench Qt 및 VTK 진단을 통과했다. VTK에는 테스트용 Mesa를 사용했다. 실제 설치·업데이트·복구, Prep 단독판, 배포 페이지에서 대응 소스를 제공하는 절차는 미확인이다. |
+
+두 환경에서 모두 남은 19건은 별도 OpenRadioss 설치가 필요한 15건과 FEniCSx, Code_Aster, Salome, OpenCourant 비틀림 예제 각 1건이다. Windows의 38건 건너뜀은 원래대로 집계했다.
+
+[OpenCourant 검사](tests/test_radioss_runs.py)는 Windows에서 실행·GUI·판독 관련 54건을 별도로 확인했고 최종 전체 회귀에도 포함했다. 전문가 창을 수정하기 전 Ubuntu에서 CI에 고정된 Linux용 20261011 배포본의 해시를 확인한 뒤 `-k actual_radioss` 5건이 통과했다. 이 중 2건은 Xvfb의 Qt 창에서 해석을 시작하고 프로젝트를 다시 연 검사다.
+
+### 주요 동작과 한계
+
+- **최적화와 결과 전달(D32, #130)**. 프로젝트에서 적용본을 별도로 재해석하면 기존 CalculiX 노드에 실행이 남는다. 설계점 일반 실행으로 현재 재해석을 덮어쓸 수 없다. 대기 중 원본·INCLUDE가 바뀌면 실행을 중단하고, 상위 문서·단위·프로젝트 연결이 달라지면 이력 조회와 현재 결과 열기를 구분한다. 이전에 선택한 실행은 유지된다.
+- **실제 계산**. Ubuntu에서 Prep `cab52b4`와 Gmsh 4.15.2로 만든 7부품 조립체를 CalculiX 2.21로 해석했다. 6개 설계점으로 다항 응답면을 학습하고 차분 진화로 찾은 개스킷 탄성계수 3,998.94 MPa 후보를 실제로 계산했다. 하중부 평균 변위 D3는 예측 −0.0027022 mm, 확인 −0.00270111 mm였다. 적용·재해석·프로젝트 재열기 후 같은 실행의 PVD와 자문용 프레임을 확인했다. 접합면 10개를 공유 절점으로 연결한 검산 모델이다. 볼트 예압과 마찰 접촉은 포함하지 않았다.
+- **후처리**. 재열기 후 직접 선택한 실행의 PVD를 Ubuntu의 ParaView 5.13(`pvpython`, Xvfb)으로 읽어 렌더링했다. 두 단계 모두 13,155절점, 57,216요소였다. 하중부 23개 절점의 평균 D3는 각각 −0.0013505561, −0.0027011117 mm로 최종 단계는 MDO 기록과 일치했다. Windows에서 실제 CAD·PrePoMax 창과 ParaView 창을 거치는 전 과정은 아직 확인하지 않았다.
+- **설계 재현**. 기준 및 적용 실행의 입력 덱·상대 INCLUDE, FRD·DAT, PVD·VTU를 각각 실행 기록의 SHA-256과 대조했다. 로컬 결과 ZIP에서 각 설계의 입력 두 파일만 빈 폴더에 풀어 Ubuntu의 CalculiX 2.21로 재실행했다. 두 설계 모두 DAT 1,708행과 FRD에서 날짜·시각을 뺀 153,934행이 원래 결과와 일치했다. 두 단계 모두 LEFT와 RIGHT 반력의 합은 SUPPORT와 일치하며 총 하중을 상쇄했다(허용 오차 0.001 N).
+- **전문가 자문(D20)**. 기존 로컬 판정 방식은 유지한다. 사용자가 AI 판정을 선택하면 답변과 같은 공급자·모델에 별도 요청하고 그 호출도 예산에 포함한다. 검색을 마친 뒤 판정 중 취소하거나 시간이 초과돼도 완료된 도구 호출과 근거를 보존한다. 로컬 HTTP 모의 공급자로 판정과 답변을 각각 한 번씩 요청했다. 별도 회귀 검사에서는 저장된 판정 기록을 변경하면 무결성 오류가 표시됐다. 실제 Ollama 0.40.16의 기본 `qwen3:4b`는 공개 README의 Poisson 설명을 이용한 3회 모두 판정 요청 중 60초를 소진했다. 답변 호출은 없었고 근거는 미승인 상태로 남았다.
+- **Windows**. 통합 패키지에서 고지와 라이선스 원문을 수집하고 Qt Virtual Keyboard를 제외한다. 공개 업로드는 차단한 상태다(#141). 자가 진단은 10초 이상 소요를 별도 표시하고, Qt 이벤트 루프의 120초 제한과 호출 측 180초 제한을 구분한다(#132). 한글 경로와 CP949 환경의 인코딩 문제를 수정하고 조립체 시험 설명을 정정했다(#125, #133).
+
+- **출력 한도**. 실제 로컬 Qwen3 4B와 llama.cpp에서 512토큰으로 제한한 답변이 인용 ID를 포함한 채 중간에 끊기는 경우를 재현했다. 같은 요청 5개를 수정 전후에 대조했다. 수정 후에는 모두 중단 사유·호출 횟수·토큰 사용량을 기록했고, 잘린 답변이나 승인된 인용은 남지 않았다. 출력 한도에서 끊긴 도구 호출도 실행하지 않는다. 실제 모델이 문헌 판정과 답변을 끝까지 마치는 경로와 답변 품질은 아직 미확인이다.
+- <a id="local-assessment-check"></a>**첫 질문의 문헌 판정**. 빈 전문가 창에서 첫 질문을 저장할 때 사용자가 선택한 판정 방식이 초기화되는 문제를 수정했다. Qt offscreen과 모의 공급자로 첫 저장 취소·재시도, 판정 선택 시 2회와 해제 시 1회 호출, 대화 재열기를 확인했다. [색인 연결과 예제 질문](docs/tutorials/workbench_quickstart.md#local-literature)에 재현용 원문과 출처를 함께 제공한다.
+- **실제 로컬 답변**. `a45c5fb`에서 [Qwen2.5 1.5B Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf)와 llama.cpp b12977을 임시로 연결했다. 내장 템플릿, 문맥 8,192, 온도 0.2, 시드 42로 Workbench에서 4건 모두 답변을 끝내고 대화를 다시 열었다. 기본 질문에는 k=1인 특수형을, AI 판정을 선택한 질문에는 원문의 −div(k∇u) = f를 답했다. 별도 관련성 판정 1회는 응답 검증에 실패했다. 두 도구 요청에서 모델이 문서 제목을 판본으로 지정해 검색 결과가 없었다. 처음 제공된 발췌문과 답변은 보존됐고 검증된 인용은 0건이다. 답변 생성과 근거 검증을 구분해야 한다.
+- **Qwen3 4B의 시간 초과**. `Workbench.open_expert_discussion`으로 새 파일을 만들고 `ask_expert_discussion`에 이론 질문과 `cae-provider-relevance-v1`을 지정했다. 이 시험은 독립 창을 거치지 않았다. `local_llm`으로 별도 루프백 포트의 llama.cpp b12977과 Qwen3 4B를 사용했다. 512토큰 제한을 풀고 문맥 8,192, 온도 0.2, 판정과 답변 합계 4회·60초로 설정했다. 네 경우 모두 첫 판정에서 시간이 초과됐다. 재열기 후 원문과 해시가 일치했고 승인된 인용은 없었다.
+  - 임시 대화 템플릿 네 조합은 빈 사고 블록을 닫고 reasoning off·budget 0, 닫힌 블록과 시스템 메시지의 `/no_think` 및 reasoning off, 열린 블록과 `/no_think` 및 reasoning on·deepseek·budget 0, 블록 없는 assistant 접두어와 `/no_think` 및 reasoning off다. 일반 Ollama 설정의 시험 결과와 구분한다.
+  - 별도 서버 시험에서 JSON 형식만 강제하자 원문의 첫 글자만 인용했다. 직접 인용문을 요구한 한 응답도 문제 이름만 골랐다. 수식을 뒷받침하는 완결된 답변은 확인하지 못했다.
+- **외부 프로그램 실행**. Ubuntu의 가상 화면에서 저장된 프로젝트를 다시 열고 Workbench의 `open_native_results`로 실제 ParaView를 실행했다. 선택된 재해석의 `results.pvd`를 불러온 뒤 Apply와 두 번째 단계 표시, 정상 종료를 확인했다. 이 검사는 Windows 데스크톱 인수와 별개다.
+
+<a id="solver-controls"></a>
+
+### 실제 솔버 검산 결과 (#129, #130)
+
+| 문제와 출처 | 기준값과 허용 오차 | 로컬 실행 결과 |
+|---|---|---|
+| CalculiX 2.21, 두꺼운 원통의 내압. [Lamé 평면변형률 해](https://www.opengeosys.org/docs/benchmarks/small-deformations/pressure_bc/pressure_bc.pdf#page=1), [C3D8의 P6 면](https://github.com/Dhondtguido/CalculiX/blob/99ef753d0903cd3cb2ac090080085740ff422222/doc/CalculiX.tex#L17797) | 내·외반경 10, 20 mm, 내압 10 MPa, E = 210,000 MPa, ν = 0.3. 내·외면 반경 방향 변위는 각각 0.000907936508, 0.000577777778 mm. 모든 경계 절점의 상대 오차 0.5% 이내 | 1/4 원통의 VTU에서 내면 0.000907184059~0.000907185198 mm, 외면 0.000577401508~0.000577402347 mm. 최대 오차 0.083% 미만 |
+| OpenCourant 20261011, 두 판의 접촉 전 운동. [절점 하중](https://www.2023.help.altair.com/2023/hwsolvers/rad/topics/solvers/rad/cload_starter_r.htm), [T01 전역 이력](https://help.altair.com/hwsolvers/rad/topics/solvers/rad/time_histories_overview_starter_r.htm) | 상판 질량 m = 7.8×10⁻⁸ Mg, 시간 t의 단위는 s. Pz = −7.8×10⁻⁵ − 30t², K = Pz²/(2m), 외력 일 W = K − 0.039. 절대 오차 한도는 운동량 10⁻¹⁰ Mg·mm/s, 에너지와 일 각각 10⁻⁷ N·mm | 0.5 ms 이전 5개 표본 통과. 0.40097 ms에서 Pz = −8.282331×10⁻⁵ Mg·mm/s, K = 0.04397244 N·mm, W = 0.004972438 N·mm |
+| [Prep 조립체](https://github.com/pikachu444/caelab-prep/blob/cab52b4408f9ff574d208423759b9b7068d5ddf9/tests/test_mesher_complex_3d_benchmarks.py), [CalculiX RF와 집합별 합계](https://github.com/Dhondtguido/CalculiX/blob/99ef753d0903cd3cb2ac090080085740ff422222/doc/CalculiX.tex#L26579-L26626) | 13,155절점 중 고정 833개와 하중 23개를 분리. 2단계의 하중 (0, 0, −1,000) N과 두 지지부 반력의 벡터 잔차 및 각 집합의 절점 합과 DAT 합계 차이가 모두 0.001 N 미만 | 기준 Z 반력 508.1552 + 491.8448 N, 적용 후 508.9764 + 491.0236 N. 두 경우 모두 X·Y 성분이 상쇄되며 DAT 출력 정밀도에서 잔차 0 N |
+
+**두 판의 충돌 후 에너지 오차는 남아 있다.** [원본](tests/fixtures/radioss_runs/shell_include)에서 상판의 운동량은 음에서 양으로 바뀐다. 0.1 ms 간격으로 저장된 T01 표본 20개는 탄성 접촉에너지 펄스를 놓쳤다. 별도 사본에서 `/TFILE/4` 간격만 0.1 µs로 요청하니 실제 기록 간격은 약 1.09~1.46 µs였다. 1,373개 중 0.8311~0.8344 ms의 4개 표본에서 접촉을 검출했다. 표본 최대는 0.040777 N·mm다.
+
+- [비교 시험](tests/test_radioss_runs.py)은 실제 T01 시각을 사용한다. 0.5 ms부터 h = t − 0.0005 s라 두면 누적 하중 충격량은 −7.5×10⁻⁶ − 0.03h − (10/3)h² N·s다. 접촉 전(≤0.81 ms)과 반동 후(≥0.90 ms) 각각에서 운동량 변화와 하중 충격량 차이를 10⁻¹⁰ N·s 이내로, 운동에너지 변화와 외력 일의 차이를 10⁻⁷ N·mm 이내로 대조했다. 두 출력 간격에서 추정한 접촉 충격량은 모두 +1.73713×10⁻⁴ N·s였다.
+- 반동 후 K − W − K₀는 약 −0.019986 N·mm로 유지됐다. 반동 방향과 반대로 작용하는 하중 때문에 [Engine 오차율](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/output/ecrit.F#L498-L509)의 분모 K₀ + W가 작아져 1.894 ms에 −66.2%가 됐다. 1.5 ms 부근에서 법선 감쇠 계수만 0.05에서 10⁻¹⁰으로 낮추면 잔차는 −0.007049 N·mm, 시간 증분 배율만 0.025로 낮추면 −0.012067 N·mm, 두 조건을 함께 바꾸면 −0.000430 N·mm였다. [TYPE7 이력 변수](https://help.altair.com/hwsolvers/rad/topics/solvers/rad/th_inter_starter_r.htm)의 CE_DAMP가 0이어도 법선 감쇠 손실이 없다고 판단할 수 없다.
+- 별도로 추가한 `/TH/INTER`의 누적 충격량 크기와 전역 운동량에서 추정한 값 사이에 9.73% 차이가 있었다. [생산 코드의 시간 증분](https://github.com/OpenCourant/OpenCourant/blob/cb760c206e346eff12161a2268b134ef9d48a4ef/engine/source/interfaces/int07/i7for3.F#L1430-L1450)을 더 확인해야 한다. 이름 없는 열을 순간 힘으로 간주해 다시 적분하지 않았다. 원본의 접촉 응답 정확도와 조립체 UC2의 인수는 별도 과제다.
+
+별도 [5부품 충돌 조립체(UC2)](tests/test_multipart_assembly_usecases.py)는 3,456요소 모델을 실제 OpenCourant로 계산했다. 저장 프레임 수를 2, 6, 11개로 달리해도 최종 최대 변위는 24.4863 mm, 에너지 오차는 −0.7%였다. 서로 다른 입력이므로 두 판 예제의 충돌 후 오차는 여전히 조사 대상이다.
+
+재현 절차는 [제품 CI](.github/workflows/product-tests.yml)의 실제 솔버 작업을 따른다. [원통](tests/test_native_results.py)과 [두 판](tests/test_radioss_runs.py)은 각각 `actual_ccx`, `actual_radioss`로 선택한다. [조립체](tests/test_prep_calculix_study.py)는 `CAELAB_PREP_SOURCE`가 가리키는 동일한 Prep 체크아웃의 CAD 확장을 설치하고 `CAELAB_CCX`에 실제 실행 파일을 지정한다. 이 작업은 JUnit 결과에서 건너뛴 사례도 실패로 처리한다.
+
 ## CI 간헐 실패에서 찾은 결함 2건 수정 — 2026-12-12
 
 - **전문가 대화 창의 읽던 위치**: 대화를 다시 연 직후 첨부 확인 같은 상태 갱신으로 화면을 다시 그리면, 읽던 글 대신 이전 픽셀 위치로 돌아가 몇 줄 밀렸습니다. 사용자가 스크롤하거나 새 질문을 보내기 전까지는 읽던 문단을 유지합니다. 앞쪽에 경고 문구가 추가되거나 창 크기를 바꿔도 같습니다. 저장할 때 읽던 문단이 아니라 그 위 제목을 기준으로 잡던 문제도 고쳤습니다.

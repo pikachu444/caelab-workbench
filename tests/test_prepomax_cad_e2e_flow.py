@@ -141,6 +141,13 @@ class _E2EBoundaryJobs:
             run_id = uuid.uuid4().hex
             folder = store.root / run_id
             manifest = get_solver_adapter("calculix").snapshot_input(item.input_path, folder)
+            if item.applied_design is not None:
+                from caelab.native.input_snapshot import fingerprint
+                manifest["applied_design"] = item.applied_design.receipt()
+                manifest["prerequisites"] = [
+                    dict(source_path=p.path, revision=p.revision, stat=fingerprint(p.path))
+                    for p in item.applied_design.prerequisites
+                ]
             x = float(item.parameters["WIDTH"])
             components = [(k, 4, i // 3 + 1, i % 3 + 1, 0) for i, k in enumerate(("SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"))]
             text = _tetra_geometry() + _field([(n, [x, 0, 0]) for n in _TETRA_NODES], value=1.0, increment=1)
@@ -175,6 +182,8 @@ class _E2EBoundaryJobs:
                 state="completed",
                 parse_state=result["status"],
                 input_path=str(item.input_path),
+                units=item.units,
+                unit_source=item.unit_source,
                 returncode=0,
                 finished_at=utc_now(),
                 snapshot=manifest,
@@ -530,6 +539,10 @@ def test_d32_prepomax_inp_to_mdo_study_full_cycle_and_save_as(tmp_path: Path, mo
         service.apply(service.prepare_apply(feasible_row.point_id))
         service.rerun_current()
         assert service.result_file(current=True).suffix in (".pvd", ".vtu")
+        current_run, = wb.native_runs(project, solver.id)
+        assert current_run.id == service.point_details(service.current_rerun_id).run_id
+        assert current_run.input_path == str(files["inp"].resolve())
+        assert current_run.snapshot["prerequisites"] and not current_run.stale
         original_study_path = service.save()
         original_study_bytes = original_study_path.read_bytes()
         detached_path = service.save_as(tmp_path / "independent_study" / "study.json")
@@ -556,6 +569,7 @@ def test_d32_prepomax_inp_to_mdo_study_full_cycle_and_save_as(tmp_path: Path, mo
         assert str((tmp_path / "copied_project").resolve()) in reopened_study_ref.path
         reopened_mdo = wb.open_mdo_study(reopened_study_ref.path, project=reopened_proj, node_id=solver.id)
         assert reopened_mdo.is_verified(actual_clone.point_id)
+        assert reopened_mdo.result_file(current=True).is_relative_to(reopened_proj.run_store)
         try:
             from PySide6.QtWidgets import QApplication, QMessageBox
         except ImportError:

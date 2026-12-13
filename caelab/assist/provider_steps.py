@@ -154,6 +154,12 @@ def clear_probe_cache() -> None:
 
 
 # ------------------------------------------------------------------ Step envelope
+def _token_limit(reason: str | None) -> bool:
+    return isinstance(reason, str) and reason.strip().lower() in {
+        "length", "max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens",
+    }
+
+
 @dataclass(frozen=True)
 class ProviderStep:
     """Normalized single-round output from any provider adapter."""
@@ -165,6 +171,26 @@ class ProviderStep:
     finish_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     protocol_error: str | None = None
+
+    def __post_init__(self):
+        if self.truncated:
+            # Even syntactically valid text or a complete-looking tool call can
+            # be just the first part of a response cut off by the provider.
+            object.__setattr__(self, "protocol_error", "출력 토큰 한도에 도달해 공급자 응답이 중간에 끊겼습니다.")
+            object.__setattr__(self, "assistant_message", {"role": "assistant", "content": ""})
+            object.__setattr__(self, "tool_calls", ())
+            object.__setattr__(self, "structured_claims", None)
+            object.__setattr__(self, "final_text", None)
+
+    @property
+    def truncated(self) -> bool:
+        return _token_limit(self.finish_reason)
+
+    def token_usage(self) -> dict[str, int]:
+        return {key: n for key, n in self.usage.items()
+                if key in {"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
+                           "output_tokens", "promptTokenCount", "candidatesTokenCount", "totalTokenCount"}
+                and type(n) is int}
 
 
 def _redact_secret_text(text: str, *, secrets: Sequence[str] = ()) -> str:
@@ -329,17 +355,19 @@ def _http_post_json(
 ) -> dict[str, Any]:
     """Bounded HTTP JSON POST helper enforcing monotonic remaining time and strict JSON decode."""
     _check_cancelled(check_cancelled)
-    remaining = 30.0
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise TimeoutError("provider HTTP budget exhausted")
     body = canonical_json_bytes(payload)
     req_headers = {"Content-Type": "application/json", **dict(headers)}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     opener = transport_urlopen or urllib.request.urlopen
+    remaining = 30.0
+    if deadline is not None:
+        # Subtracting the same clock tick after adding the budget can
+        # round up. Never extend a short final request to a minimum timeout.
+        remaining = min(deadline - time.monotonic(), PROVIDER_BUDGET_SECONDS)
+        if remaining <= 0.0:
+            raise TimeoutError("provider HTTP budget exhausted")
     try:
-        with opener(req, timeout=max(0.2, min(remaining, 300.0))) as resp:
+        with opener(req, timeout=remaining) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -415,6 +443,9 @@ class ChatToolsAdapter:
                 protocol_error="공급자 응답에 choices[0] 객체가 없습니다.",
             )
         choice = choices[0]
+        if _token_limit(choice.get("finish_reason")):
+            return ProviderStep(assistant_message={}, finish_reason=choice["finish_reason"],
+                                usage=data["usage"] if isinstance(data.get("usage"), dict) else {})
         msg = choice.get("message")
         if not isinstance(msg, dict):
             return ProviderStep(
@@ -572,6 +603,9 @@ class AnthropicMessagesAdapter:
             check_cancelled=cancel,
             transport_urlopen=self.urlopen,
         )
+        if _token_limit(data.get("stop_reason")):
+            return ProviderStep(assistant_message={}, finish_reason=data["stop_reason"],
+                                usage=data["usage"] if isinstance(data.get("usage"), dict) else {})
         blocks = data.get("content")
         if not isinstance(blocks, list):
             return ProviderStep(
@@ -745,6 +779,9 @@ class GeminiGenerateContentAdapter:
                 assistant_message={"role": "assistant", "content": ""},
                 protocol_error="Gemini 응답에 candidates[0]이 없습니다.",
             )
+        if _token_limit(candidates[0].get("finishReason")):
+            return ProviderStep(assistant_message={}, finish_reason=candidates[0]["finishReason"],
+                                usage=data["usageMetadata"] if isinstance(data.get("usageMetadata"), dict) else {})
         content = candidates[0].get("content") or {}
         parts = content.get("parts")
         if not isinstance(parts, list):
@@ -1098,6 +1135,8 @@ def run_grounded_request(
     provider_budget_seconds: float = PROVIDER_BUDGET_SECONDS,
     overall_deadline: float | None = None,
     check_cancelled: Callable[[], Any] | None = None,
+    assessment=None,
+    on_tool_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> GroundedRunResult:
     """Execute bounded multi-round tool-calling loop strictly within cae-read-v1 budgets."""
     caps: ProviderCapabilities = (
@@ -1125,7 +1164,7 @@ def run_grounded_request(
         {"role": "user", "content": user_prompt},
     ]
 
-    rounds = 0
+    rounds = assessment.rounds if assessment is not None else 0
     calls_used = 0
     provider_elapsed = 0.0
     events: list[dict[str, Any]] = []
@@ -1133,6 +1172,11 @@ def run_grounded_request(
 
     while True:
         _check_cancelled(check_cancelled)
+        if assessment is not None:
+            guidance = assessment.review(dispatcher.collected_corpus_specs.values(), max_rounds=max_rounds)
+            if guidance:
+                messages.append({"role": "user", "content": guidance})
+            rounds = assessment.rounds
         now = time.monotonic()
         remaining_overall = deadline - now
         remaining_provider = provider_budget_seconds - provider_elapsed
@@ -1182,6 +1226,8 @@ def run_grounded_request(
         step_deadline = min(deadline, now + remaining_provider)
         step_messages = _enforce_messages_char_budget(messages, max_chars=MAX_PROMPT_CHARS)
         call_started = time.monotonic()
+        if assessment is not None:
+            assessment.rounds = rounds
         try:
             step: ProviderStep = provider.step(
                 step_messages,
@@ -1308,6 +1354,7 @@ def run_grounded_request(
                 "status": "failed",
                 "round": rounds,
                 "error": safe_proto,
+                **({"finish_reason": step.finish_reason, "usage": step.token_usage()} if step.truncated else {}),
                 "finished_at": _utc_now(),
             })
             return GroundedRunResult(
@@ -1419,6 +1466,8 @@ def run_grounded_request(
                 "elapsed_ms": result.elapsed_ms,
                 "finished_at": _utc_now(),
             })
+            if on_tool_event is not None:
+                on_tool_event(events[-1])
 
 
 # ------------------------------------------------------------------ Built-in Retrieval Assessment Profiles
@@ -1454,6 +1503,8 @@ BUILTIN_RETRIEVAL_PROFILES: dict[str, dict[str, Any]] = {
 
 def list_retrieval_profiles() -> list[dict[str, Any]]:
     """Return selectable UI descriptors for built-in retrieval assessment profiles."""
+    from .relevance import profile_ref
+
     out: list[dict[str, Any]] = [
         {
             "label": "미평가 (선택 안 함)",
@@ -1470,6 +1521,12 @@ def list_retrieval_profiles() -> list[dict[str, Any]]:
                 "content_sha256": rec["content_sha256"],
             },
         })
+    # Existing stored local-only profiles must never gain a provider call on upgrade.
+    out.append({
+        "label": "AI 문헌 관련성 판정",
+        "tooltip": "현재 답변 공급자에게 질문과 문헌 후보를 별도 전송합니다. 답변과 합쳐 최대 4회 요청합니다.",
+        "ref": profile_ref(),
+    })
     return out
 
 

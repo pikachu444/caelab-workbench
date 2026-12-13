@@ -18,7 +18,7 @@ import numpy as np
 from filelock import FileLock
 
 from caelab._file_io import compact_hex, io_path, resolve_path
-from caelab.jobs import BatchItem
+from caelab.jobs import AppliedDesign, BatchItem
 from caelab.native.input_snapshot import snapshot_input, _includes
 from caelab.native.run_store import RunStore, atomic_json
 from . import apply_transaction as transaction
@@ -642,7 +642,8 @@ class MDOStudyService:
         with self._operation("preparing evaluation"):
             return self._submit(point_ids,fresh=fresh,on_progress=on_progress,on_item=on_item,on_finished=on_finished)
 
-    def _submit(self,point_ids=None,*,fresh=False,on_progress=None,on_item=None,on_finished=None):
+    def _submit(self,point_ids=None,*,fresh=False,on_progress=None,on_item=None,on_finished=None,
+                project_rerun=None):
         self._require_sources()
         if self.revision == "0":
             raise ValueError("Configure the study before running")
@@ -651,6 +652,9 @@ class MDOStudyService:
             raise ValueError("Select current-revision actual candidates; confirm predictions separately")
         if len({r.point_id for r in rows}) != len(rows):
             raise ValueError("Duplicate selected point")
+        if (project_rerun is None and self.project is not None
+                and any(r.point_id == self.current_rerun_id for r in rows)):
+            raise ValueError("Use the separate current rerun to evaluate the applied design again")
         if len(rows) > self.resource_policy["max_batch_calls"]:
             raise ValueError(f"Batch needs {len(rows)} actual calls; allowance is {self.resource_policy['max_batch_calls']}. Split the selection or change the batch allowance.")
         solver = next((s for s in self.workbench.programs() if s.spec.id == "calculix"), None)
@@ -660,14 +664,23 @@ class MDOStudyService:
         revision = self.revision
         items = []
         for row in rows:
-            folder = self._root / "inputs" / compact_hex(batch_id) / row.point_id
-            input_path = self._execution_files(row.physical_values, folder)
+            applied = None
+            if project_rerun is not None:
+                reference, prerequisites = project_rerun
+                applied = AppliedDesign(reference, prerequisites, dict(self._current_hashes),
+                                        self.study_id, row.point_id, batch_id)
+                input_path = self.input_path
+            else:
+                folder = self._root / "inputs" / compact_hex(batch_id) / row.point_id
+                input_path = self._execution_files(row.physical_values, folder)
             from .native_endpoint import expected_static_endpoint
             expected_static_endpoint(input_path)
             row.status, row.batch_id = "QUEUED", batch_id
             items.append(BatchItem(item_id=row.point_id, input_path=input_path, status=solver,
-                                   node_id=f"mdo:{self.study_id}:{row.point_id}", units=dict(self.response_units),
-                                   unit_source="MDO declared native deck units", timeout=self.resource_policy["timeout_seconds"],
+                                   node_id=self.node_id if applied else f"mdo:{self.study_id}:{row.point_id}",
+                                   units=dict(applied.reference.units if applied else self.response_units),
+                                   unit_source=applied.reference.unit_source if applied else "MDO declared native deck units",
+                                   applied_design=applied, timeout=self.resource_policy["timeout_seconds"],
                                    parameters=dict(row.physical_values), metadata=dict(study_id=self.study_id,revision=revision,fresh=fresh)))
         self._dispatch_locks = ExitStack()
         try:
@@ -811,18 +824,25 @@ class MDOStudyService:
             path = resolve_path(workdir / relative)
             if not path.is_relative_to(workdir) or not io_path(path).is_file() or transaction.digest(io_path(path).read_bytes()) != h:
                 raise ValueError("Native input/output/log artifact is missing or damaged")
+        owner = run.snapshot.get("applied_design")
+        if owner is not None:
+            if (owner != self._rerun_owner(row) or Path(run.input_path) != self.input_path
+                    or run.solver_id != "calculix" or (self.node_id and run.node_id != self.node_id)):
+                raise ValueError("Current design run does not belong to this study point")
         if applicable:
-            execution = self._execution_contents(row.physical_values)
-            source_root = Path(run.input_path).parent
+            execution = (self._render(row.physical_values) if owner is not None
+                         else self._execution_contents(row.physical_values))
             source_entries = run.snapshot.get("files",[])
-            if len(source_entries) != len(execution):
+            if len(source_entries) != len(execution) or len({e["source_path"] for e in source_entries}) != len(execution):
                 raise ValueError("Native attempt closure differs from the immutable study template")
             for entry in source_entries:
-                try:
-                    relative = Path(entry["source_path"]).relative_to(source_root).as_posix()
-                except ValueError:
-                    raise ValueError("Native attempt source escapes its prepared point directory") from None
-                if relative not in execution or io_path(workdir/entry["source_copy"]).read_bytes() != execution[relative]:
+                key = entry["source_path"]
+                if owner is None:
+                    try:
+                        key = Path(key).relative_to(Path(run.input_path).parent).as_posix()
+                    except ValueError:
+                        raise ValueError("Native attempt source escapes its prepared point directory") from None
+                if key not in execution or io_path(workdir/entry["source_copy"]).read_bytes() != execution[key]:
                     raise ValueError("Native attempt parameters differ from the selected study point")
         definition = self._revisions[row.revision]
         selectors = definition["response_selectors"]
@@ -994,20 +1014,80 @@ class MDOStudyService:
                 transaction.finish(self._root,result)
             return result
 
+    def _rerun_owner(self, row):
+        return dict(study_id=self.study_id, point_id=row.point_id, batch_id=row.batch_id)
+
+    def _project_rerun_input(self):
+        """Only the explicitly applied design belongs in the parent analysis history."""
+        if self.project is None or self.node_id is None:
+            return None
+        self._ensure_project_unchanged()
+        node = self.project.nodes.get(self.node_id)
+        if node is None or node.kind != "analysis" or node.program_id != "calculix":
+            raise ValueError("Reopen the study from its CalculiX analysis node")
+        linked = node.files.get("mdo_study")
+        reference = self.project.input_file(self.node_id)
+        if (not linked or resolve_path(Path(linked.path)) != self.study_file
+                or self.project.run_store != self._run_root or not reference or reference.stale
+                or resolve_path(Path(reference.path)) != self.input_path
+                or reference.revision != self._current_hashes[str(self.input_path)]):
+            raise ValueError("Project study or active input changed; reopen the linked analysis")
+        return copy.deepcopy(reference), self.workbench.native_prerequisites(self.project, self.node_id)
+
     def rerun_current(self, **callbacks):
         self._writable()
+        self.recover_apply()
         if self.current_point_id is None:
             raise ValueError("Apply an actual point before the separate current rerun")
-        row = self._add_point(self._record(self.current_point_id).physical_values, source_point_id=self.current_point_id)
-        self.current_rerun_id = row.point_id
-        return self.submit([row.point_id], fresh=True, **callbacks)
+        with self._operation("preparing current design"):
+            point = self._record(self.current_point_id)
+            self._require_sources()
+            project_input = self._project_rerun_input()
+            if point.revision != self.revision or {
+                p: transaction.digest(data) for p, data in self._render(point.physical_values).items()
+            } != self._current_hashes:
+                raise ValueError("Current point no longer matches the applied design")
+            previous = self.current_rerun_id
+            row = self._add_point(point.physical_values, source_point_id=self.current_point_id)
+            self.current_rerun_id = row.point_id
+            try:
+                return self._submit([row.point_id], fresh=True, project_rerun=project_input, **callbacks)
+            except BaseException:
+                self.current_rerun_id = previous
+                if not row.attempts:
+                    self.study.records.remove(row)
+                    self.study._record_map.pop(row.point_id)
+                self._persist()
+                raise
 
     def result_file(self, point_id=None, *, current=False):
         from caelab.native.evidence import native_results_file
         point_id = self.current_rerun_id if current else point_id
         if not point_id:
             raise ValueError("Select an actual historical run or perform the separate current rerun")
-        return native_results_file(self._verified_run(point_id, applicable=current))
+        run = self._verified_run(point_id, applicable=current)
+        binding = self._project_rerun_input() if current else None
+        if binding is not None:
+            if "applied_design" in run.snapshot:
+                valid = any(entry.id == run.id and entry.workdir == run.workdir and not entry.stale
+                            for entry in self.workbench.native_runs(self.project, self.node_id))
+            else:
+                # Older projects kept the applied point under the study's own
+                # temporary node. Keep it readable without rewriting selection
+                # or claiming that it captured the parent analysis metadata.
+                row = self._record(point_id)
+                valid = (
+                    run.node_id == f"mdo:{self.study_id}:{point_id}"
+                    and run.workdir.parent == self._run_root and run.solver_id == "calculix"
+                    and self.current_point_id is not None and row.source_point_id == self.current_point_id
+                    and row.physical_values == self._record(self.current_point_id).physical_values
+                    and {p: transaction.digest(b) for p, b in self._render(row.physical_values).items()}
+                    == self._current_hashes
+                    and all(parent.status == "ready" for parent in binding[1])
+                )
+            if not valid:
+                raise ValueError("Current analysis changed; select a historical result or rerun the applied design")
+        return native_results_file(run)
 
     def open_result(self, point_id=None, *, current=False):
         self._writable(idle=False)
@@ -1424,7 +1504,10 @@ class MDOStudyService:
         for row in self.study.records:
             known = {a["run_id"] for a in row.attempts}
             for run in native_runs:
-                if run.node_id == f"mdo:{self.study_id}:{row.point_id}" and run.id not in known and run.state not in {"queued","preparing","running"} and run.parse_state != "reading":
+                belongs = (run.node_id == f"mdo:{self.study_id}:{row.point_id}"
+                           or (row.batch_id and run.snapshot.get("applied_design") == self._rerun_owner(row)
+                               and (self.node_id is None or run.node_id == self.node_id)))
+                if belongs and run.id not in known and run.state not in {"queued","preparing","running"} and run.parse_state != "reading":
                     self._ingest_run(row,run)
             if row.status in ("QUEUED","RUNNING"):
                 if not self.read_only:

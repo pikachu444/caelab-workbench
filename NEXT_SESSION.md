@@ -1,6 +1,6 @@
 # 작업 재개
 
-**새 PC나 새 세션은 이 문서부터 읽고 [남은 작업 순서](#remaining-order)의 첫 미완료 항목을 이어갑니다.** 기준일은 2026-12-12입니다. 시작할 때 원격 main, 열린 PR·이슈와 대조하고, 다르면 실제 상태를 따릅니다. 항목을 끝내면 이 문서의 진행표와 순서도 같은 PR에서 고칩니다.
+**새 PC나 새 세션은 이 문서부터 읽고 [남은 작업 순서](#remaining-order)의 첫 미완료 항목을 이어갑니다.** 기준일은 2026-12-13입니다. 12월 13일 항목은 로컬 통합 후보에서 확인했습니다. 시작할 때 원격 main, 열린 PR·이슈와 대조하고, 다르면 실제 상태를 따릅니다. 항목을 끝내면 이 문서의 진행표와 순서도 같은 PR에서 고칩니다.
 
 [전체 개발 계획](docs/review/2026-10-23-codex-improvement-plan.md#execution-order)과 [D01~D39 작업표](docs/specs/cae-research/IMPLEMENTATION_TASKS_ko.md#whole-backlog), Prep의 [단계 계획](https://github.com/pikachu444/caelab-prep/blob/main/docs/execution-stages.md#execution-order)은 2026-11-12에 쓴 문서라 D01~D03부터 시작하라고 안내하지만 이미 끝난 일입니다. 상세 요구와 완료 조건은 그 문서들을, 진행 상태와 다음 순서는 이 문서와 두 저장소의 CURRENT_STATE를 따릅니다.
 
@@ -12,12 +12,12 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 
 | 분야 | v1.0에 구현됨 | 구현된 항목의 남은 확인 | 남은 구현 |
 |---|---|---|---|
-| 전문가 자문 | D01 프레임 전달, D08 이론·문헌 질문, D09 원문 검색·근거 판정, D20 중 AI 읽기 도구 | D09·D20의 실제 AI 공급자, 실제 문헌·직접 고른 파일로 도구 왕복 | D20 관련성 판단의 별도 공급자 호출과 호출 예산 반영(현재는 로컬 문자열 대조), D21 수치 인용과 답변의 독립 검토 |
+| 전문가 자문 | D01 프레임 전달, D08 이론·문헌 질문, D09 원문 검색·근거 판정, D20 AI 읽기 도구와 선택형 문헌 관련성 판정·호출 한도 | D09·D20의 실제 문헌·직접 고른 파일과 공급자로 반복 검증, 답변 근거의 적절성 | D21 수치 인용과 답변의 독립 검토 |
 | 재료 연구 | D02 공통 자료 계약, D04 동정 서비스, D05 Prony 2항 동정, D06 저장·복구, D07 동정 화면, D18 연구창·프로젝트 연결 | D05·D07의 실제 측정 CSV로 동정 → 별도 시험 확인 → 저장 → 새 프로세스 재열기 | D12 Prony 전체 온도·항 수, D13 LAW33 발포체, D14 Ogden, D15 Drucker–Prager, D16 직교이방·XBP, D17 Johnson–Cook·Chaboche |
 | 결과와 RP | D10 결과 변환 작업, D11 OpenCourant 결과 판독, D22 중 RP 수동 파일 준비 | D22의 실제 RP 첫 화면과 시간·필드·층 | D22 중 RP 자동 연결 |
-| 전처리 | D03 표시 일괄 갱신, D19 중 LAW1 탄성 값 적용, D23 메시 편집 6종, D25 중 삼각형 엣지 분할 | D19 저장한 Workbench 평가 결과로 적용한 뒤 실제 해석 응답, D23의 실제 Starter/Engine 확인 | D19 LAW1 이외 지원 카드의 동정 계수와 곡선·축 적용, D23 일반 CAD 재메시, D25 나머지 편집 연산, D24 100만 요소 성능, D31 8개 제품 비교, D38 대표 조립 종단 연결 |
+| 전처리 | D03 표시 일괄 갱신, D19 중 LAW1 탄성 값 적용, D23 메시 편집 6종과 연결된 쉘 절점 모핑, D25 중 삼각형 엣지 분할 | D19 저장한 Workbench 평가 결과로 적용한 뒤 실제 해석 응답, D23의 실제 Starter/Engine 확인과 모핑의 실제 Windows 화면 조작 | D19 LAW1 이외 지원 카드의 동정 계수와 곡선·축 적용, D23 일반 CAD 재메시, D25 나머지 편집 연산, D24 100만 요소 성능, D31 8개 제품 비교, D38 대표 조립 종단 연결 |
 | 메셔와 형상 | Mesher V3.0 | CI에서 제외한 산업·실무 CAD 메시의 품질 실패 | V3.1 자유곡면 자동 분할, D26 선·셸면, D27 중립면, D28 Quad 확대, D29 Sweep Hex 확대, D30 혼합 전이, D39 Auto-Tet·형상 정리 |
-| 연계·배포·인수 | D32 CAD·PrePoMax·MDO 연계, D34 Windows 통합 패키징 | D32의 실제 CAD → PrePoMax → CalculiX → ParaView와 MDO 설계 적용·재해석·연구 재열기, 보조 해석 창의 이력 보존, D34 설치본의 저장·재열기·실제 솔버·업데이트·복구, D33 Windows 실화면 | [#141](https://github.com/pikachu444/caelab-workbench/issues/141) 번들 라이선스 고지, D35 Code_Aster·FEniCSx 연결, D36 전체 인수. D37 검증 환경 준비는 병행 |
+| 연계·배포·인수 | D32 적용 설계의 해석 이력·프로젝트 재열기, D34 Windows 통합 패키지와 고지 수집 | D32 실제 CAD → PrePoMax → CalculiX → ParaView 및 보조 창 사이의 실행 선택, D34 설치본의 저장·재열기·실제 솔버·업데이트·복구, D33 Windows 실화면 | [#141](https://github.com/pikachu444/caelab-workbench/issues/141) 공개 배포 조건과 Prep 단독본, D35 Code_Aster·FEniCSx 연결, D36 전체 인수. D37 검증 환경 준비는 병행 |
 
 [#118](https://github.com/pikachu444/caelab-workbench/issues/118)의 개선 과제 24건 중 WB-01~06, WB-08, WB-09, WB-13, WB-17과 PR-03, PR-04를 main에 반영했습니다. 이 가운데 #127(WB-09), #131(WB-13), #135(WB-17)는 이슈가 열려 있으므로 완료 조건을 대조한 뒤 사용자에게 확인하고 닫습니다.
 
@@ -25,9 +25,9 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 
 ## 남은 작업 순서
 
-1. **[#141](https://github.com/pikachu444/caelab-workbench/issues/141) Windows 번들의 제3자 라이선스 의무.** Gmsh(GPL) 라이선스 전문과 대응 소스 제공 방법, Qt/PySide6 라이선스 전문, VTK 저작권 고지를 넣습니다. GPLv3 전용인 Qt Virtual Keyboard 플러그인을 번들에서 뺍니다(Prep `scripts/packaging/`에 제외 처리가 있습니다). `windows-release-package.yml`의 caelab-prep 고정 커밋은 LICENSE·NOTICE가 없는 옛 버전이므로 올립니다. Qt 라이브러리는 사용자가 교체할 수 있어야 하고, Gmsh 소스 제공 안내는 배포 페이지에도 있어야 합니다. 통합 Setup·Portable과 Prep 단독 포터블이 모두 대상이며, 새로 빌드한 결과물을 풀어 직접 확인해야 완료입니다. 전체 완료 조건은 이슈를 따릅니다. 그 전에는 같은 워크플로의 업로드 단계(`if: false`)를 풀지 않고 설치 파일을 공개하지 않습니다.
-2. **작은 정리:** [#125](https://github.com/pikachu444/caelab-workbench/issues/125) Windows에서 실패하는 시험 코드, [#133](https://github.com/pikachu444/caelab-workbench/issues/133) 시험 머리말 정정, [#132](https://github.com/pikachu444/caelab-workbench/issues/132) 자가 진단의 10초 제한.
-3. **결과를 믿을 근거:** [#130](https://github.com/pikachu444/caelab-workbench/issues/130) Prep 7부품 볼트 조립체부터 Workbench 실행과 반력 평형까지의 끝단 시험, [#129](https://github.com/pikachu444/caelab-workbench/issues/129) 해석해·표준 문제 검증 묶음.
+1. **[#141](https://github.com/pikachu444/caelab-workbench/issues/141) 배포 보류 유지.** 통합판은 Prep `cab52b4`를 고정하고 Gmsh·Qt·PySide6·VTK 등 원문과 고지를 수집하며 Qt Virtual Keyboard를 제외합니다. Prep 단독 포터블 검증, 공개 배포 페이지에서 실제 바이너리에 대응하는 소스 제공, 설치·복구 검증이 남았습니다. 조건을 확인할 때까지 `windows-release-package.yml`의 업로드는 `if: false`로 유지합니다.
+2. **실제 사용자 경로 검증.** [#130](https://github.com/pikachu444/caelab-workbench/issues/130)의 7부품 조립체에서 적용·재해석·재열기와 별도 폴더의 기준·적용 설계 재계산을 확인했습니다. Linux CI에서 생략 없이 통과하는지 확인하고, 실제 전처리기와 후처리기 및 전문가 자문에서 같은 실행을 따라가며 D32를 검수합니다. [#129](https://github.com/pikachu444/caelab-workbench/issues/129)의 [충돌 전후 검산](CURRENT_STATE.md#solver-controls)에서 기록 간격과 감쇠·시간 증분의 영향을 분리했습니다. TYPE7 접촉 충격량과 전역 운동량의 차이, 충돌 응답 정확도는 추가 검증이 필요합니다. D20은 로컬 모델이 제한 시간 안에 질문의 핵심을 뒷받침하는 문장을 인용하고 답변을 끝내는지 확인합니다.
+3. **Windows 회귀 확인.** [#125](https://github.com/pikachu444/caelab-workbench/issues/125) 한글 경로, [#133](https://github.com/pikachu444/caelab-workbench/issues/133) 시험 머리말, [#132](https://github.com/pikachu444/caelab-workbench/issues/132) 자가 진단에서 느린 성공과 시간 초과 구분을 수정했습니다. 새 Windows CI와 패키지 진단 기록을 대조합니다.
 4. **Prep 후속:** [prep #98](https://github.com/pikachu444/caelab-prep/issues/98) 큰 기준 해석을 CalculiX 반복 해법으로 바꿔 CI에 되돌리기, [prep #92](https://github.com/pikachu444/caelab-prep/issues/92)~[#94](https://github.com/pikachu444/caelab-prep/issues/94), CI에서 제외한 메셔 품질 실패(실제 결함이며 Prep CURRENT_STATE에 기록).
 5. **구현된 항목의 남은 확인:** 진행표의 "남은 확인" 열. 실제 자료·외부 프로그램·AI 공급자가 필요하므로 준비된 것부터 진행하고, 없는 것은 사용자에게 알립니다.
 6. **v1.1 확장:** 진행표의 "남은 구현" 열과 [#128](https://github.com/pikachu444/caelab-workbench/issues/128), [#134](https://github.com/pikachu444/caelab-workbench/issues/134). 어느 분야부터 할지는 사용자에게 확인합니다.
@@ -37,7 +37,7 @@ v1.0 기반과 Windows 통합 패키징이 main에 있습니다. "구현됨"은 
 - 두 저장소의 라이선스는 Apache-2.0입니다.
 - CalculiX 전처리 화면은 PrePoMax가 전담하고, Prep 메시는 헤드리스 `export-calculix`로만 넘깁니다.
 - Salome과 FEniCSx는 모든 환경에서, Code_Aster는 Windows에서 프로그램 목록에 숨깁니다. 기존 프로젝트의 선택과 저장된 경로는 유지합니다.
-- [REA-BeidPrep](https://github.com/pikachu444/REA-BeidPrep)은 별도 제품 저장소입니다. 메셔 기술을 선별해 가져올 때만 참고합니다.
+- [REA-BeidPrep](https://github.com/pikachu444/REA-BeidPrep)은 별도 제품 저장소이며 진행 상태와 다음 작업은 그 저장소의 [HANDOFF](https://github.com/pikachu444/REA-BeidPrep/blob/main/HANDOFF.md)를 따릅니다. 여기서는 메셔 기술을 선별해 가져올 때만 참고합니다.
 
 ## 새 PC 준비
 

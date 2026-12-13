@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from pathlib import Path, PureWindowsPath
 
 from filelock import FileLock, Timeout
@@ -19,7 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
-from . import experts
+from . import experts, relevance
 from .contracts import (
     QUESTION_SCOPES,
     ROLE_POLICY_V1_ID,
@@ -90,6 +91,7 @@ def _validate_evidence(evidence):
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n")
 _DISCUSSIONS_PRODUCER = ProducerIdentity("caelab.assist.discussions", "2.0")
+_PROFILE_UNSET = object()
 
 
 def _validate_profile_ref(ref):
@@ -681,7 +683,7 @@ def _verify_legacy_materials(document, turn, context, stored_chunks):
         raise ValueError("evidence_pack 첨부 근거 또는 추적 자료와 발언 불일치")
 
 
-def _turn_artifact_issues(document, turn, asset_root):
+def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
     refs_present = any(turn.get(key) is not None for key in _REQUEST_ARTIFACT_KEYS)
     completed = turn.get("status") == "completed"
     # V1 and legacy reference-free case turns predate immutable request artifacts.
@@ -745,14 +747,37 @@ def _turn_artifact_issues(document, turn, asset_root):
             raise ValueError("지원하지 않는 추적 스키마")
         if trace.get("request_context_ref") != context_ref or trace.get("status") != turn.get("status"):
             raise ValueError("추적의 요청 문맥 또는 상태 불일치")
+        if "retrieval_decisions_sha256" in trace or (context and "assessment_provider" in context):
+            decisions = turn.get("retrieval_decisions")
+            if canonical_sha256(decisions) != trace["retrieval_decisions_sha256"]:
+                raise ValueError("문헌 관련성 판정 기록 불일치")
+            for decision in decisions:
+                if decision.get("assessment_profile_id") != relevance.PROFILE_ID:
+                    continue
+                ref = decision.get("assessment_trace_ref")
+                if ref:
+                    assessment = _read_request_json(asset_root, ref, turn_id, "retrieval_trace")
+                    if (assessment["assessment_id"] != decision["assessment_id"]
+                            or assessment["profile_ref"] != context["retrieval_assessment_profile_ref"]
+                            or assessment["query_plan_sha256"] != decision["query_plan_sha256"]
+                            or assessment["candidate_set_sha256"] != decision["candidate_set_sha256"]
+                            or any(assessment[key] != value for key, value in context["assessment_provider"].items())
+                            or assessment["provider_id"] != turn["provider_id"]
+                            or assessment["model_id"] != turn.get("provider_model")):
+                        raise ValueError("문헌 관련성 판정 출처 불일치")
+                for review in decision.get("source_review_refs", ()):
+                    _read_request_json(asset_root, review, turn_id, "source_review")
         if ("chunks" in trace or "retrieval_trace_ref" in turn) and turn.get("retrieval_trace_ref") != trace_ref:
             report("retrieval_trace_ref", ValueError("추적 자료 별칭 불일치"))
         events = trace.get("events")
         if not isinstance(events, list) or not events:
             raise ValueError("추적 이벤트가 없습니다.")
         previous = None
+        verified_events = []
         for seq, event_ref in enumerate(events, 1):
             event = _read_request_json(asset_root, event_ref, turn_id, "trace_event")
+            if contents is not None:
+                verified_events.append(event)
             if type(event.get("seq")) is not int or event["seq"] != seq or event.get("previous_event_sha256") != previous:
                 raise ValueError("추적 이벤트 순서 또는 연결 해시 불일치")
             if seq == 1 and event.get("request_context_sha256") != (context_ref or {}).get("sha256"):
@@ -781,9 +806,20 @@ def _turn_artifact_issues(document, turn, asset_root):
         if (completed and context is not None and "evidence_pack_hash" not in context
                 and "initial_request_context_ref" not in context):
             _verify_legacy_materials(document, turn, context, stored_chunks)
+        if contents is not None and not issues:
+            contents.update(events=verified_events, chunks=stored_chunks)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         report("tool_trace_ref", error)
     return issues
+
+
+def verified_turn_trace(document, turn, asset_root):
+    """Return only the events and excerpts read during this verification pass."""
+    contents = {}
+    issues = _turn_artifact_issues(document, turn, asset_root, contents=contents)
+    if issues:
+        raise ValueError("\n".join(issues))
+    return contents
 
 
 def request_artifact_issues(document, asset_root):
@@ -937,7 +973,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                    provider_id: str | None = None, expected_revision: int,
                    question_scope: str | None = None, review_policy_id: str = "none",
                    responds_to_review_ids: tuple[str, ...] = (),
-                   retrieval_assessment_profile_ref: dict | None = None,
+                   retrieval_assessment_profile_ref=_PROFILE_UNSET,
                    check_cancelled=None, on_stage=None) -> dict:
     """Ask once with a frozen document/evidence context and bounded preparation/provider budgets.
 
@@ -964,7 +1000,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
     responds_list = [str(rid) for rid in responds_to_review_ids]
     if any(not rid.strip() for rid in responds_list):
         raise ValueError("responds_to_review_ids 항목은 비어 있을 수 없습니다.")
-    _validate_profile_ref(retrieval_assessment_profile_ref)
+    if retrieval_assessment_profile_ref is not _PROFILE_UNSET:
+        _validate_profile_ref(retrieval_assessment_profile_ref)
 
     template = experts.get_template(template_id)
     try:
@@ -1024,11 +1061,17 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 else:
                     transport_mode = "prompt_only"
                 provider_caps = _provider_capabilities_snapshot(provider, transport_mode)
-                profile_ref = (
-                    copy.deepcopy(retrieval_assessment_profile_ref)
-                    if retrieval_assessment_profile_ref is not None
-                    else copy.deepcopy((document.get("draft_context") or {}).get("retrieval_assessment_profile_ref"))
-                )
+                if retrieval_assessment_profile_ref is _PROFILE_UNSET:
+                    profile_ref = copy.deepcopy((document.get("draft_context") or {}).get("retrieval_assessment_profile_ref"))
+                    # A saved preference is not permission for an extra call from an unaware client.
+                    if profile_ref and profile_ref["profile_id"] == relevance.PROFILE_ID:
+                        profile_ref = None
+                else:
+                    profile_ref = copy.deepcopy(retrieval_assessment_profile_ref)
+                semantic = profile_ref == relevance.profile_ref() and "knowledge" in role_policy.allowed_evidence_sources
+                local = provider_steps.BUILTIN_RETRIEVAL_PROFILES.get(profile_ref["profile_id"]) if profile_ref else None
+                stale_profile = bool(profile_ref and profile_ref != relevance.profile_ref()
+                                     and (not local or local["content_sha256"] != profile_ref["content_sha256"]))
                 query_plan = prepare_query(
                     question,
                     explicit_facets={"solver": evidence["solver_id"]} if evidence and evidence.get("solver_id") else None,
@@ -1040,6 +1083,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         asset_root = path.parent / "assets"
         initial_ctx_box = [None]
         tool_results_box = [None]
+        completed_tools = []
+        assessment = None
 
         def persist_turn(prepared, *, terminal=None):
             pack = {
@@ -1071,6 +1116,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "evidence_sha256": canonical_sha256(evidence) if evidence is not None else None,
                         "query_plan": query_plan.to_dict(),
                         "retrieval_assessment_profile_ref": profile_ref,
+                        **({"assessment_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None),
+                                                   "transport_mode": transport_mode}} if semantic else {}),
                         "review_policy_id": review_policy_id,
                         "responds_to_review_ids": responds_list,
                         **index_identity,
@@ -1155,8 +1202,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 document_to_save["question_scope"] = effective_scope
                 document_to_save.setdefault("draft_context", {})["question_scope"] = effective_scope
                 document_to_save["draft_context"]["template_id"] = template.id
-                if retrieval_assessment_profile_ref is not None:
-                    document_to_save["draft_context"]["retrieval_assessment_profile_ref"] = copy.deepcopy(retrieval_assessment_profile_ref)
+                if retrieval_assessment_profile_ref is not _PROFILE_UNSET:
+                    document_to_save["draft_context"]["retrieval_assessment_profile_ref"] = profile_ref
                 if effective_scope == "case_analysis":
                     document_to_save["selected_evidence_id"] = evidence_id
                 if terminal is None:
@@ -1242,7 +1289,52 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 except Exception as error:
                     raise Cancelled(str(error)) from error
 
+        def on_caller(operation):
+            # A late worker cannot write an assessment after timeout or cancellation.
+            future = Future()
+            responses.put((operation, future))
+            while not future.done():
+                checkpoint("provider")
+                stopped.wait(0.005)
+            return future.result()
+
+        def report_stage(stage):
+            if on_stage is not None:
+                try:
+                    on_stage(stage)
+                except Exception:
+                    pass
+
+        def write_assessment(round_number, role, format_id, payload):
+            checkpoint("provider")
+            rel_path = f"requests/{request_id}/{role}_{round_number}.json"
+            validate_relative_artifact_path(rel_path, root=asset_root)
+            return ArtifactRefV1.from_dict(_write_immutable_request_json(
+                asset_root, rel_path, f"{role}:{request_id}:{round_number}", role, format_id,
+                {"request_id": request_id, **payload},
+            ))
+
+        def current_request():
+            current = _current(path, pending_document["revision"], idle=False)
+            if current["id"] != pending_document["id"] or (current.get("pending_request") or {}).get("id") != request_id:
+                raise DiscussionConflict("질문을 시작한 대화가 바뀌어 늦은 응답을 저장하지 않았습니다.")
+            return current
+
+        def preserve_tool_event(event, dispatcher):
+            # Publish each completed dispatch with just the passages it returned.
+            # A later step may still be changing the dispatcher when we stop.
+            materials = []
+            tool_name = query_tools.normalize_tool_name(event["call"]["tool_name"])
+            if event["status"] == "completed" and tool_name == "knowledge.search":
+                for ref in event["evidence_refs"]:
+                    entry = dispatcher.collected_knowledge_entries.get(ref.get("citation"))
+                    if entry is not None:
+                        materials.append(_knowledge_entry_material(entry, origin))
+            if not stopped.is_set():
+                completed_tools.append((copy.deepcopy(event), materials))
+
         def request():
+            nonlocal assessment
             try:
                 checkpoint("prep")
                 if evidence is not None:
@@ -1271,7 +1363,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     corpus_specs = [entry.corpus_chunk for entry in k_res.entries if entry.corpus_chunk is not None]
                     facets_arg = {"solver": k_res.solver} if k_res.solver else None
                     assessed = None
-                    if profile_ref is not None and corpus_specs:
+                    if local and not stale_profile and corpus_specs:
                         checkpoint("prep")
                         assessed = provider_steps.evaluate_retrieval_profile(
                             profile_ref,
@@ -1299,7 +1391,12 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                             assessment_profile_id=profile_ref["profile_id"] if profile_ref else "unconfigured",
                             assessment_profile_sha256=profile_ref["content_sha256"] if profile_ref else None,
                         )
-                        retrieval_decisions.append(decision.to_dict())
+                        unassessed = decision.to_dict()
+                        if stale_profile:
+                            unassessed["missing_evidence"].append("RETRIEVAL_PROFILE_UNAVAILABLE")
+                        elif semantic and not corpus_specs:
+                            unassessed["missing_evidence"].append("RETRIEVAL_SOURCE_UNAVAILABLE")
+                        retrieval_decisions.append(unassessed)
                 context = {
                     "corpus_revision": index.corpus_revision if index is not None else None,
                     "index_sha256": index.index_digest if index is not None else None,
@@ -1320,12 +1417,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 if not available:
                     responses.put(("unavailable", "", reason))
                     return
-                if on_stage is not None:
-                    checkpoint("prep")
-                    try:
-                        on_stage("provider")
-                    except Exception:
-                        pass
+                checkpoint("prep")
+                report_stage("provider")
                 checkpoint("prep")
 
                 provider_started_at = time.monotonic()
@@ -1334,9 +1427,23 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 provider_started.set()
                 checkpoint("provider")
 
+                if semantic and k_res is not None:
+                    assessment = relevance.RelevanceSession(
+                        provider=provider, transport=transport_mode, plan=used_plan, facets=facets_arg,
+                        index=index, asset_root=asset_root, write_artifact=write_assessment, on_caller=on_caller,
+                        checkpoint=lambda: checkpoint("provider"), deadline=provider_deadline_box[0],
+                        on_stage=report_stage,
+                    )
+                    guidance = assessment.review(corpus_specs)
+                    if guidance:
+                        prompt = guidance + "\n\n" + prompt
+                    checkpoint("provider")
+
                 if transport_mode == "prompt_only":
                     if isinstance(provider, experts.OpenAICompatibleProvider):
-                        provider.timeout_seconds = provider_deadline_box[0] - provider_started_at
+                        provider.timeout_seconds = provider_deadline_box[0] - time.monotonic()
+                    if assessment is not None:
+                        assessment.rounds += 1
                     reply = provider.discuss(prompt)
                     if not isinstance(reply, str) or not reply.strip():
                         raise ValueError("공급자가 비어 있는 답변을 반환했습니다.")
@@ -1357,6 +1464,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         asset_root=asset_root,
                         corpus_root=corpus_dir,
                         corpus_revision=context["corpus_revision"],
+                        pinned_index=pinned,
                     )
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
@@ -1370,8 +1478,10 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         user_prompt=prompt,
                         dispatcher=dispatcher,
                         provider_budget_seconds=provider_budget,
-                        overall_deadline=overall_deadline,
+                        overall_deadline=provider_deadline_box[0],
                         check_cancelled=lambda: checkpoint("provider"),
+                        assessment=assessment,
+                        on_tool_event=lambda event: preserve_tool_event(event, dispatcher),
                     )
                     tool_results_box[0] = (grounded, dispatcher)
                     checkpoint("provider")
@@ -1415,7 +1525,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             try:
                 message = responses.get(timeout=min(.05 if provider_started.is_set() else .008, remaining))
                 prepared = isinstance(message, dict)
-                if not prepared:
+                settlement = isinstance(message, tuple) and len(message) == 2
+                if not prepared and not settlement:
                     status, reply, error_text = message
                 now_mono = time.monotonic()
                 if check_cancelled is not None:
@@ -1436,6 +1547,15 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 if now_mono >= overall_deadline:
                     status, reply, error_text = "timed_out", "", f"전문가 요청이 {overall_budget:g}초 제한을 넘었습니다."
                     break
+                if settlement:
+                    operation, future = message
+                    try:
+                        with _lock(path):
+                            current_request()
+                            future.set_result(operation())
+                    except Exception as error:
+                        future.set_exception(error)
+                    continue
                 if prepared:
                     try:
                         pending_document, request_context_ref = persist_turn(message)
@@ -1451,6 +1571,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
             except queue.Empty:
                 pass
         stopped.set()
+        tool_snapshot = tuple(completed_tools)
+        tool_run_info = tool_results_box[0]
         if status in {"cancelled", "timed_out"}:
             try:
                 provider.cancel()
@@ -1465,8 +1587,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         else:
             prep_elapsed = total_elapsed
             provider_elapsed = 0.0
-        tool_run_info = tool_results_box[0]
-        tool_call_count = tool_run_info[0].tool_call_count if tool_run_info is not None else 0
+        tool_call_count = tool_run_info[0].tool_call_count if tool_run_info is not None else len(tool_snapshot)
         budget_used = {
             "preparation_seconds": round(prep_elapsed, 6),
             "provider_seconds": round(provider_elapsed, 6),
@@ -1478,6 +1599,9 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 else (1 if provider_started.is_set() else 0)
             ),
         }
+        if assessment is not None:
+            budget_used["rounds"] = assessment.rounds
+            budget_used["assessment_calls"] = len(assessment.events)
         if pending_document is None:
             # An abandoned preparation never reached the frozen provider request.
             # Record it directly without creating a pending turn or request files.
@@ -1491,15 +1615,13 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 raise DiscussionBusy("다른 창에서 대화를 저장하고 있습니다.") from error
         try:
             with _lock(path):
-                current = _current(path, pending_document["revision"], idle=False)
-                if current["id"] != pending_document["id"] or (current.get("pending_request") or {}).get("id") != request_id:
-                    raise DiscussionConflict("질문을 시작한 대화가 바뀌어 늦은 응답을 저장하지 않았습니다.")
+                current = current_request()
                 final_turn = next(t for t in current["turns"] if t["id"] == request_id)
                 final_stage = "provider" if provider_started.is_set() else "preparation"
                 finished_at = utc_now()
                 final_turn.update(status=status, reply=reply, error=error_text, finished_at=finished_at, stage=final_stage)
                 asset_root = path.parent / "assets"
-                grounded_events = []
+                grounded_events = [event for event, _ in tool_snapshot]
                 if tool_run_info is not None:
                     grounded_res, dispatcher = tool_run_info
                     grounded_events = list(grounded_res.events)
@@ -1507,17 +1629,38 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     final_turn["capability_limits"]["verification_level"] = grounded_res.capabilities.verification_level
                     if dispatcher.corpus_revision and not final_turn.get("corpus_revision"):
                         final_turn["corpus_revision"] = dispatcher.corpus_revision
+                if semantic and status == "unavailable":
+                    for dec in final_turn["retrieval_decisions"]:
+                        dec["missing_evidence"].append("RETRIEVAL_PROVIDER_UNAVAILABLE")
+                if assessment is not None:
+                    assessed = [dec.to_dict() for dec in assessment.decisions]
+                    if assessment.pending is not None:
+                        interrupted = assessment.pending.to_dict()
+                        interrupted["missing_evidence"].append("RETRIEVAL_ASSESSMENT_INTERRUPTED")
+                        assessed.append(interrupted)
+                    if assessed:
+                        final_turn["retrieval_decisions"] = assessed
+                    for event in assessment.events:
+                        record = dict(event)
+                        if record["status"] == "started":
+                            record.update(status=status, finished_at=finished_at)
+                        grounded_events.append(record)
+                    grounded_events.sort(key=lambda ev: ev.get("round", 0))
+                    final_turn["capability_limits"]["semantic_relevance_assessed"] = any(
+                        event["status"] == "completed" for event in assessment.events
+                    )
+                # Retrieval is separate from answer verification. Preserve the same
+                # frozen evidence pack even when no answer or assessment arrived.
+                shown = final_turn["citations"]["shown_ids"]
+                materials_list = final_turn["provided_materials"]
+                for _, materials in tool_snapshot:
+                    for material in materials:
+                        if material["citation_id"] not in shown:
+                            shown.append(material["citation_id"])
+                            materials_list.append(material)
                 if status == "completed":
-                    shown = list(final_turn["citations"]["shown_ids"])
-                    materials_list = list(final_turn["provided_materials"])
                     if tool_run_info is not None:
                         _, dispatcher = tool_run_info
-                        existing_cites = set(shown)
-                        for cite_id, entry in dispatcher.collected_knowledge_entries.items():
-                            if cite_id not in existing_cites:
-                                existing_cites.add(cite_id)
-                                shown.append(cite_id)
-                                materials_list.append(_knowledge_entry_material(entry, origin))
                         if dispatcher.collected_knowledge_entries and final_turn.get("knowledge_status") in {
                             "not_requested", "no_material",
                         }:
@@ -1525,7 +1668,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         if dispatcher.collected_decisions:
                             existing_decisions = list(final_turn.get("retrieval_decisions") or [])
                             search_batches = list(getattr(dispatcher, "collected_search_batches", ()) or ())
-                            if profile_ref is not None and search_batches:
+                            if local and not stale_profile and search_batches:
                                 assessed_batches: list[dict[str, Any]] = []
                                 raw_decisions = list(dispatcher.collected_decisions)
                                 for batch_idx, (batch_plan, batch_specs) in enumerate(search_batches):
@@ -1554,7 +1697,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                                 else:
                                     for dec in raw_decisions:
                                         existing_decisions.append(dec.to_dict())
-                            elif profile_ref is not None and dispatcher.collected_corpus_specs:
+                            elif local and not stale_profile and dispatcher.collected_corpus_specs:
                                 tool_specs = list(dispatcher.collected_corpus_specs.values())
                                 tool_plan = (
                                     dispatcher.collected_query_plans[-1]
@@ -1578,7 +1721,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                                 else:
                                     for dec in dispatcher.collected_decisions:
                                         existing_decisions.append(dec.to_dict())
-                            elif profile_ref is None:
+                            else:
                                 for dec in dispatcher.collected_decisions:
                                     existing_decisions.append(dec.to_dict())
                             final_turn["retrieval_decisions"] = existing_decisions
@@ -1738,6 +1881,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "tool_call_count": tool_call_count,
                         "status": status,
                         "budget_used": final_turn["budget_used"],
+                        **({"retrieval_decisions_sha256": canonical_sha256(final_turn["retrieval_decisions"])}
+                           if semantic else {}),
                     },
                 )
                 final_turn.update(tool_trace_ref=trace_ref, retrieval_trace_ref=trace_ref)

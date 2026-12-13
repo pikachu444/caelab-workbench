@@ -1025,6 +1025,21 @@ def load_corpus_bundle(root_or_index_dir: str | Path, *, with_vectors: bool | No
         raise ValueError("LOCAL_CHUNK_DIGEST_MISMATCH: published corpus")
     index = rag.HybridIndex(chunks=chunks, embedder_id=embedder_id, vectors=vectors,
                             corpus_revision=manifest.revision, index_digest=digest)
+    # A label alone cannot bind a source review to the bytes used by this turn.
+    # In particular a local-only chunk without its original cannot qualify.
+    overlay_sha = _sha256_bytes(files["reviews.json"]) if "reviews.json" in files else None
+    index.approved_sources = {
+        source.source_id: {
+            "source_id": source.source_id, "document_sha256": source.sha256,
+            "edition": source.edition, "extraction_quality": source.extraction_quality,
+            "status": "approved", "index_sha256": digest, "manifest_sha256": manifest_sha,
+            "overlay_sha256": overlay_sha,
+        }
+        for source in manifest.sources
+        if review_statuses[source.source_id] == "approved"
+        and source.extraction_quality in {"verified", "complete"}
+        and f"sources/{source.local_relative_path}" in files
+    }
     complete_reviews = all(
         review_statuses[source.source_id] == "approved" and source.extraction_quality in {"verified", "complete"}
         for source in manifest.sources
@@ -1156,7 +1171,7 @@ def search_hybrid_with_plan(
 
 
 def search_corpus(
-    root_or_index_dir: str | Path,
+    root_or_index_dir: str | Path | rag.HybridIndex,
     question: str,
     *,
     limit: int = 5,
@@ -1182,7 +1197,10 @@ def search_corpus(
 
     cancel_proxy = _CancelEventProxy() if check_cancelled is not None else None
     plan = prepare_query(question, query_language=query_language, explicit_facets=facets or None)
-    index, _ = load_corpus_bundle(root_or_index_dir, check_cancelled=check_cancelled)
+    if isinstance(root_or_index_dir, rag.HybridIndex):
+        index = root_or_index_dir
+    else:
+        index, _ = load_corpus_bundle(root_or_index_dir, check_cancelled=check_cancelled)
     target_solver = normalize_solver(facets.get("solver"))
     target_edition = facets.get("edition")
     hits = search_hybrid_with_plan(

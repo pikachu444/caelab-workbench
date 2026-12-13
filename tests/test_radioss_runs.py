@@ -459,6 +459,113 @@ def test_normal_exit_cannot_validate_a_run_that_modified_its_execution_input(tmp
         wb.close()
 
 
+def _check_shell_free_motion(run):
+    """Analytical impulse and work on the moving plate before TYPE7 contact."""
+    history, = [h for h in run.result["history"]["sources"] if h["source_file"] == "conditionsT01"]
+    channels = {s["name"]: s["values"] for s in history["series"]}
+    # Upper plate only, 10 x 10 x 0.1 mm. Each of the four nodes carries a
+    # -0.01 N CLOAD scaled by a linear ramp from 0 to 0.75 in 0.5 ms.
+    mass = 10 * 10 * .1 * 7.8e-9
+    start_momentum = -1000 * mass
+    slope = 4 * -.01 * .75 / .0005
+    times = history["time"]
+    assert times[0] == 0 and all(t1 < t2 for t1, t2 in zip(times, times[1:]))
+    samples = [t for t in times if t < .0005]
+    assert len(samples) >= 4 and samples[-1] >= .0003
+    for i, t in enumerate(samples):
+        assert channels["MASS"][i] == pytest.approx(2 * mass, rel=1e-6, abs=0)
+        assert channels["CONTACT ENERGY"][i] == 0 and channels["ADDED MASS"][i] == 0
+        pz = start_momentum + .5 * slope * t**2
+        kinetic = pz**2 / (2 * mass)
+        work = kinetic - start_momentum**2 / (2 * mass)
+        assert channels["Z-MOMENTUM"][i] == pytest.approx(pz, abs=1e-10)
+        assert channels["KINETIC ENERGY"][i] == pytest.approx(kinetic, abs=1e-7)
+        assert channels["EXTERNAL WORK"][i] == pytest.approx(work, abs=1e-7)
+        print(f"OpenCourant t={t:g} s, Pz={channels['Z-MOMENTUM'][i]:.8g} Mg mm/s, "
+              f"K={channels['KINETIC ENERGY'][i]:.8g}, W={channels['EXTERNAL WORK'][i]:.8g} N mm")
+
+
+def _shell_contact_balance(run, *, dense):
+    """Check the free intervals on either side of impact, using actual T01 times."""
+    history, = [h for h in run.result["history"]["sources"] if h["source_file"] == "conditionsT01"]
+    times = history["time"]
+    series = {s["name"]: s["values"] for s in history["series"]}
+    assert times[0] == 0 and times[-1] >= .0018
+    assert all(t1 < t2 for t1, t2 in zip(times, times[1:]))
+    mass = 7.8e-8  # Mg, only the upper plate is moving
+    momentum = series["Z-MOMENTUM"]
+    kinetic = series["KINETIC ENERGY"]
+    work = series["EXTERNAL WORK"]
+    elastic = series["ELASTIC CONTACT ENERGY"]
+    for key in ("ADDED MASS", "INTERNAL ENERGY", "ROTATION ENERGY", "HOURGLASS ENERGY"):
+        assert series[key] == pytest.approx([0.] * len(times), abs=1e-10)
+
+    # Integrated CLOAD on four nodes. The ramp slope changes at 0.5 ms.
+    def applied_impulse(t):
+        if t <= .0005:
+            return -30 * t**2
+        h = t - .0005
+        return -7.5e-6 - .03 * h - (10 / 3) * h**2
+
+    before = [i for i, t in enumerate(times) if t <= .00081]
+    after = [i for i, t in enumerate(times) if t >= .00090]
+    assert len(before) >= 7 and len(after) >= 8
+    for i, t in enumerate(times):
+        assert series["MASS"][i] == pytest.approx(2 * mass, rel=1e-6, abs=0)
+        assert kinetic[i] == pytest.approx(momentum[i]**2 / (2 * mass), abs=1e-7)
+    # The contact impulse and K-W-K0 offset are observations, not a prescribed
+    # restitution law. Each must stay constant once the plates have separated.
+    def balance(i):
+        return (momentum[i] + 1000 * mass - applied_impulse(times[i]),
+                kinetic[i] - work[i] - .5 * mass * 1000**2)
+
+    impulse, offset = balance(after[0])
+    for indices, sign, expected_j, expected_e in ((before, -1, 0., 0.), (after, 1, impulse, offset)):
+        for i in indices:
+            j, e = balance(i)
+            assert sign * momentum[i] > 0 and elastic[i] == 0
+            assert j == pytest.approx(expected_j, abs=1e-10)
+            assert e == pytest.approx(expected_e, abs=1e-7)
+    pulse = [t for t, energy in zip(times, elastic, strict=True) if energy > 0]
+    if dense:
+        assert pulse and .00081 < pulse[0] <= pulse[-1] < .00090
+    print(f"OpenCourant T01 n={len(times)}, elastic contact samples={len(pulse)}, "
+          f"sample max={max(elastic):.8g} N mm, inferred Jz={impulse:.8g} N s, "
+          f"K-W-K0={offset:.8g} N mm")
+    return impulse, offset
+
+
+@pytest.mark.skipif(not os.environ.get("CAELAB_OPENCOURANT"),
+                    reason="Set CAELAB_OPENCOURANT to compare real OpenCourant T01 histories.")
+def test_actual_radioss_shell_contact_history_sampling(tmp_path):
+    """Changing only the output interval must preserve the post-impact balance."""
+    source = FIXTURES / "shell_include"
+    engine = (source / "conditions_0001.rad").read_text(encoding="ascii")
+    assert engine.count("/TFILE/4\n.0001\n") == 1
+    balances = []
+    for dense in (False, True):
+        case = tmp_path / ("dense" if dense else "original")
+        case.mkdir()
+        for filename in ("conditions_0000.rad", "mesh.inc"):
+            (case / filename).write_bytes((source / filename).read_bytes())
+        interval = "1e-7" if dense else ".0001"
+        (case / "conditions_0001.rad").write_text(
+            engine.replace("/TFILE/4\n.0001\n", f"/TFILE/4\n{interval}\n"), encoding="ascii")
+        wb, project, node = _project(case, case / "conditions_0000.rad")
+        try:
+            submitted = wb.submit_native(project, node.id, timeout=scaled_timeout(60))
+            run = _wait(wb, project, submitted.id, timeout=90)
+            assert run.state == "completed" and run.returncode == 0, run.error
+            selected = wb.selected_native_run(project, node.id)
+            assert selected.id == run.id and not selected.stale
+            _assert_output_reference(project, node, selected)
+            balances.append(_shell_contact_balance(selected, dense=dense))
+        finally:
+            assert wb.close()
+    assert balances[0][0] == pytest.approx(balances[1][0], abs=1e-10)
+    assert balances[0][1] == pytest.approx(balances[1][1], abs=1e-7)
+
+
 def _actual_bundles():
     configured = os.environ.get("CAELAB_OPENCOURANT_TEST_BUNDLES")
     if configured:
@@ -487,6 +594,8 @@ def test_actual_radioss_workbench_two_stage_inputs_outputs_and_history(tmp_path,
         assert "NORMAL TERMINATION" in (run.workdir / f"{prefix}_0000.out").read_text(errors="replace")
         assert "NORMAL TERMINATION" in (run.workdir / f"{prefix}_0001.out").read_text(errors="replace")
         assert run.parse_state in {"partial", "readable"}
+        if source == (FIXTURES / "shell_include" / "conditions_0000.rad").resolve():
+            _check_shell_free_motion(run)
         if run.parse_state == "partial":
             assert run.result["warnings"]
         else:

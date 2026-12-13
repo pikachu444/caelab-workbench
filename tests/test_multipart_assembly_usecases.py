@@ -1,8 +1,9 @@
 """End-to-end multi-part engineering assembly verification suite (UC-1 to UC-4).
 
-All multi-part assemblies are generated programmatically in `tmp_path` so no
-binary solver blobs are committed to Git, and both Windows (WSL CalculiX +
-native OpenCourant) and Linux CI execute real solver physics.
+Assemblies are generated in `tmp_path`. UC1 and UC4 require native or WSL
+CalculiX, UC2 requires Prep and OpenCourant, and UC3 exercises material
+identification. Product CI can skip unavailable solvers. Its dedicated real
+solver jobs have separate inputs, including test_prep_calculix_study.py.
 """
 from __future__ import annotations
 

@@ -17,8 +17,10 @@ import tomllib
 
 if __package__:
     from .bundled_optional_metadata import PACKAGES, verify_optional_metadata
+    from .windows_bundle_licenses import verify_notices
 else:
     from bundled_optional_metadata import PACKAGES, verify_optional_metadata
+    from windows_bundle_licenses import verify_notices
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -42,7 +44,10 @@ def _source_inventory() -> list[dict]:
     paths = {SOURCE / "pyproject.toml", SOURCE / "scripts/workbench_bundle.spec",
              Path(__file__).resolve(), SOURCE / "scripts/pyi_runtime_hook.py",
              SOURCE / "scripts/bundled_optional_metadata.py",
+             SOURCE / "LICENSE", SOURCE / "NOTICE", SOURCE / "scripts/windows_bundle_licenses.py",
+             SOURCE / "scripts/pyi_hooks/hook-PySide6.QtGui.py",
              SOURCE / "caelab/solvers/installer/manifest.json"}
+    paths.update((SOURCE / "scripts/windows_licenses").glob("*.txt"))
     for package in ("apps", "caelab"):
         paths.update((SOURCE / package).rglob("*.py"))
     paths.update((SOURCE / "apps/workbench_qt/icons").glob("*.svg"))
@@ -60,9 +65,11 @@ def _versions(names) -> dict:
 
 
 def _static_checks(bundle: Path) -> dict[str, bool]:
+    verify_notices(bundle, compare_installed=True)
     internal = bundle / "_internal"
     dlls = [path for path in bundle.rglob("*") if path.is_file() and path.suffix.lower() == ".dll"]
     return {
+        "distribution_notices": True,
         "executable": (bundle / f"{APP_NAME}.exe").is_file(),
         "native_dlls": bool(dlls),
         "python_runtime": any(path.name.lower().startswith("python3") for path in dlls),

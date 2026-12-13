@@ -17,9 +17,11 @@ import zipfile
 
 if __package__:
     from .build_windows_bundle import APP_NAME, DISTRIBUTIONS, SOURCE
+    from .windows_bundle_licenses import verify_notices
     from .bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata
 else:
     from build_windows_bundle import APP_NAME, DISTRIBUTIONS, SOURCE
+    from windows_bundle_licenses import verify_notices
     from bundled_optional_metadata import PACKAGES, SCOPE, verify_optional_metadata
 
 
@@ -261,7 +263,9 @@ def archive_candidate(manifest_path: Path, output: Path) -> Path:
         raise ValueError('Candidate inventory totals differ')
     bundle = build_root / 'dist' / APP_NAME
     paths = _check_files(bundle, inventory)
+    verify_notices(bundle)
     actual_checks = _candidate_checks(inventory, source_files)
+    actual_checks["distribution_notices"] = True
     declared_checks = manifest.get('static_checks')
     if not isinstance(declared_checks, dict) or any(value is not True for value in declared_checks.values()) or any(declared_checks.get(name) is not True or passed is not True for name, passed in actual_checks.items()) or declared_checks.get('optional_package_metadata') is not True:
         raise ValueError('Required static checks are missing or failed')

@@ -161,9 +161,16 @@ jobs:
       - name: Install CalculiX and headless libraries
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y calculix-ccx libegl1 libopengl0 libgl1
+          sudo apt-get install --no-install-recommends -y calculix-ccx libegl1 libopengl0 libgl1 libglu1-mesa
+      - name: Check out Prep for the seven-part assembly
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pikachu444/caelab-prep
+          ref: cab52b4408f9ff574d208423759b9b7068d5ddf9
+          path: .prep-ci
+          persist-credentials: false
       - name: Install product and test dependencies
-        run: python -m pip install -e ".[dev,gui,rag]"
+        run: python -m pip install -e ".[dev,gui,rag,mdo]" -e "./.prep-ci[cad]"
       - name: Require actual solver and print scope
         run: |
           ccx_path="$(command -v ccx)"
@@ -179,6 +186,18 @@ jobs:
           printf '%s\n' 'Scope: native affine solid results, DAT frames, direct/service execution, auxiliary cantilever and DAT reaction checks.'
       - name: Run actual native solver checks
         run: python -m pytest -q -ra tests/test_native_results.py tests/test_native_jobs.py -k actual_ccx
+      - name: Check Prep mesh, support equilibrium and MDO rerun through Workbench
+        env:
+          CAELAB_PREP_SOURCE: ${{ github.workspace }}/.prep-ci
+        run: |
+          python -c "import gmsh, caelab_prep"
+          python -m pytest -q -s --junitxml=assembly.xml tests/test_prep_calculix_study.py
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("assembly.xml").findall(".//testcase")
+          if not cases or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("WB-12 requires a real Prep and CalculiX run")
+          PY
       - name: Run actual auxiliary solver checks
         run: |
           python -m pytest -q -ra \

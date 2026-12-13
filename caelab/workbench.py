@@ -41,7 +41,9 @@ def _source_metadata_changed(item: dict) -> bool:
             and any(current[key] != saved[key] for key in
                     ("st_size", "st_mtime_ns", "st_ctime_ns", "st_ino") if key in saved)):
         return True
-    digest = item.get("original_sha256") or item.get("source_sha256") or item.get("sha256")
+    # JobManager records upstream document hashes under FileReference.revision.
+    digest = (item.get("original_sha256") or item.get("source_sha256")
+              or item.get("sha256") or item.get("revision"))
     if not digest:
         return False
     try:
@@ -257,18 +259,11 @@ class Workbench:
             record.get("units", {}), record.get("unit_source", ""), record["snapshot"])
         return store
 
-    def submit_native(self, project: NativeProject, node_id: str, timeout=3600) -> NativeRun:
+    @staticmethod
+    def native_prerequisites(project: NativeProject, node_id: str) -> list[FileReference]:
+        """Freeze the upstream files for both direct and applied-design runs."""
         import copy
-        node = project.nodes[node_id]
-        from .native.adapter import supported_solver_ids
-        if node.kind != "analysis" and node.program_id not in supported_solver_ids():
-            raise ValueError("네이티브 계산은 해석 노드에서 실행하세요.")
         reference = project.input_file(node_id)
-        if reference is None:
-            raise ValueError(f"선택하거나 연결한 {node.program_id} 입력 파일이 없습니다.")
-        status = next((status for status in self.programs() if status.spec.id == node.program_id), None)
-        if status is None:
-            raise ValueError(f"{node.program_id} 솔버 프로그램을 찾을 수 없습니다.")
         prerequisites = []
         pending, seen = [node_id], set()
         while pending:
@@ -283,6 +278,21 @@ class Workbench:
                     if document is not None and document is not reference:
                         prerequisites.append(copy.deepcopy(document))
                     pending.append(edge.source_id)
+        return prerequisites
+
+    def submit_native(self, project: NativeProject, node_id: str, timeout=3600) -> NativeRun:
+        import copy
+        node = project.nodes[node_id]
+        from .native.adapter import supported_solver_ids
+        if node.kind != "analysis" and node.program_id not in supported_solver_ids():
+            raise ValueError("네이티브 계산은 해석 노드에서 실행하세요.")
+        reference = project.input_file(node_id)
+        if reference is None:
+            raise ValueError(f"선택하거나 연결한 {node.program_id} 입력 파일이 없습니다.")
+        status = next((status for status in self.programs() if status.spec.id == node.program_id), None)
+        if status is None:
+            raise ValueError(f"{node.program_id} 솔버 프로그램을 찾을 수 없습니다.")
+        prerequisites = self.native_prerequisites(project, node_id)
         run = self.jobs.submit_native(self._run_store(project), node_id, copy.deepcopy(reference), status, timeout, prerequisites)
         self._apply_run_selection(project, node_id, run)
         return run
@@ -317,6 +327,11 @@ class Workbench:
         if reference.units != units or reference.unit_source != unit_source:
             return "입력 단위 선언/출처가 변경되었습니다."
         try:
+            if snapshot.get("applied_design"):
+                parents = Workbench.native_prerequisites(project, node_id)
+                recorded = {(p["source_path"], p["revision"]) for p in snapshot.get("prerequisites", ())}
+                if any(p.stale for p in parents) or recorded != {(p.path, p.revision) for p in parents}:
+                    return "상위 파일 변경으로 현재 입력 덱이 오래되었습니다."
             changed = any(_source_metadata_changed(item) for group in ("files", "prerequisites")
                           for item in snapshot.get(group, ()))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

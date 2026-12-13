@@ -11,6 +11,7 @@ import pytest
 
 from scripts import archive_windows_bundle as archiver
 from scripts import build_windows_bundle as builder
+from test_windows_bundle_licenses import add_notices
 
 
 def digest(data):
@@ -24,7 +25,7 @@ def inventory(root):
 
 
 @pytest.fixture
-def candidate(tmp_path):
+def candidate(tmp_path, monkeypatch):
     build = tmp_path / 'private-build'
     bundle = build / 'dist' / 'CAELabWorkbench'
     paths = [
@@ -41,6 +42,7 @@ def candidate(tmp_path):
         path = bundle / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(('fixture, never loaded: ' + relative).encode('utf-8'))
+    add_notices(bundle, monkeypatch)
     source_files = [{'path': name, 'bytes': 1, 'sha256': 'c' * 64} for name in (
         'pyproject.toml', 'scripts/build_windows_bundle.py', 'scripts/workbench_bundle.spec',
         'scripts/pyi_runtime_hook.py', 'scripts/bundled_optional_metadata.py',
@@ -79,6 +81,15 @@ def candidate(tmp_path):
 def assert_no_publication(tmp_path):
     assert not (tmp_path / 'delivery').exists()
     assert not list(tmp_path.glob('.delivery-*'))
+
+
+def test_archive_rechecks_license_bytes_even_with_refreshed_inventory(candidate, tmp_path):
+    path, bundle, _, save = candidate
+    (bundle / '_internal/licenses/LGPL-3.0-only.txt').write_bytes(b'truncated')
+    save()
+    with pytest.raises(ValueError, match='Incorrect license'):
+        archiver.archive_candidate(path, tmp_path / 'delivery')
+    assert_no_publication(tmp_path)
 
 
 def test_archive_preserves_every_payload_and_sanitizes_public_record(candidate, tmp_path):

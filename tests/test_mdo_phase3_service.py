@@ -21,7 +21,7 @@ from caelab.mdo.constraints import ConstraintSpec
 from caelab.mdo.surrogate import SurrogateConfig
 from caelab.mdo.optimize import OptimizationConfig
 from caelab.mdo import apply_transaction as transaction
-from caelab.native.input_snapshot import snapshot_input
+from caelab.native.input_snapshot import fingerprint, snapshot_input
 from caelab.native.run_store import NativeRun, RunStore
 from caelab.native.run_store import utc_now
 from caelab.native.results import collect_results
@@ -34,6 +34,9 @@ class ReceiptJobs:
     def __init__(self):
         self.count = 0
 
+    def native_snapshot(self, run_id):
+        return None  # Synchronous receipts are already in the RunStore.
+
     def submit_batch(self, store, items, **kwargs):
         import uuid
         batch = BatchRun(kwargs["batch_id"],"synthetic native receipts",store.root,items,total_count=len(items),state="running")
@@ -42,6 +45,12 @@ class ReceiptJobs:
             run_id = uuid.uuid4().hex
             folder = store.root / run_id
             manifest = snapshot_input(item.input_path,folder)
+            if item.applied_design is not None:
+                manifest["applied_design"] = item.applied_design.receipt()
+                manifest["prerequisites"] = [
+                    dict(source_path=p.path, revision=p.revision, stat=fingerprint(p.path))
+                    for p in item.applied_design.prerequisites
+                ]
             x = item.parameters["width"]
             components = [(k,4,i//3+1,i%3+1,0) for i,k in enumerate(("SXX","SYY","SZZ","SXY","SYZ","SZX"))]
             text = _geometry()+_field([(n,[x,0,0]) for n in (40,10,90,25)],value=1.,increment=1)
@@ -54,6 +63,7 @@ class ReceiptJobs:
             manifest["outputs"] = {p.name:transaction.digest(p.read_bytes()) for p in (folder/"model.frd",folder/"model.dat")}
             manifest["artifacts"] = {name:transaction.digest((folder/name).read_bytes()) for name in result["exchange_files"]}
             run = NativeRun(run_id,item.node_id,folder,state="completed",parse_state=result["status"],
+                            units=item.units,unit_source=item.unit_source,
                             input_path=str(item.input_path),returncode=0,finished_at=utc_now(),snapshot=manifest,result=result,log_path=str(folder/"job.log"))
             store.write(run)
             item.state,item.run_id,item.batch_id = "completed",run_id,batch.id
@@ -416,6 +426,168 @@ def test_parent_project_concurrent_edit_refuses_association(service,tmp_path):
         owner.save()
     assert project.path.read_bytes() == expected
     owner.close()
+
+
+def test_pre_upgrade_current_rerun_opens_without_promoting_a_temporary_node(service, tmp_path):
+    wb = service.workbench
+    project = wb.new_native_project()
+    pre = project.add_node("preprocessor", "prepomax")
+    node = project.add_node("analysis", "calculix")
+    document = tmp_path / "model.pmx"
+    document.write_bytes(b"saved geometry")
+    project.set_file(pre.id, document, "document")
+    project.set_file(pre.id, service.input_path, "output")
+    project.connect(pre.id, node.id)
+    path = wb.save_native_project(project, tmp_path / "legacy.json")
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        owner.configure(service.study.space, service.study.objectives,
+                        service.study.constraints, service.response_units)
+        first, = measured(owner, (2.25,))
+        owner.apply(owner.prepare_apply(first.point_id))
+        # 04ab9be stored reruns through ordinary point dispatch on a temporary node.
+        legacy = owner._add_point(first.physical_values, source_point_id=first.point_id)
+        owner.submit([legacy.point_id], fresh=True)
+        owner.current_rerun_id = legacy.point_id
+        expected = owner.result_file(legacy.point_id)
+        owner.save()
+    finally:
+        owner.close()
+    project = wb.open_native_project(path)
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        assert owner.result_file(current=True) == expected
+        assert not wb.native_runs(project, node.id)
+        document.write_bytes(b"changed geometry")
+        with pytest.raises(ValueError, match="changed"):
+            owner.result_file(current=True)
+        assert owner.result_file(legacy.point_id) == expected
+    finally:
+        owner.close()
+
+
+def test_linked_rerun_uses_active_deck_and_keeps_its_provenance_when_detached(service, tmp_path):
+    wb = service.workbench
+    project = wb.new_native_project()
+    pre = project.add_node("preprocessor", "prepomax")
+    node = project.add_node("analysis", "calculix")
+    other = tmp_path / "dormant.inp"
+    other.write_bytes(b"** inactive input\n")
+    project.set_file(node.id, other)
+    project.set_file(pre.id, service.input_path, "output")
+    project.connect(pre.id, node.id)
+    wb.save_native_project(project, tmp_path / "linked.json")
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        owner.configure(service.study.space, service.study.objectives,
+                        service.study.constraints, service.response_units)
+        first, = measured(owner, (2.,))
+        owner.apply(owner.prepare_apply(first.point_id))
+        owner.rerun_current()
+        point = owner.current_rerun_id
+        result = owner.result_file(current=True)
+        run, = wb.native_runs(project, node.id)
+        assert run.input_path == str(service.input_path) and run.workdir in result.parents
+        assert run.snapshot["applied_design"]["point_id"] == point
+        assert wb.selected_native_run(project, node.id) is None
+        assert other.read_bytes() == b"** inactive input\n"
+        wb.select_native_run(project, node.id, run.id)
+        with pytest.raises(ValueError, match="separate current rerun"):
+            owner.submit([point], fresh=True)
+        assert owner.current_rerun_id == point and owner.result_file(current=True) == result
+        assert wb.selected_native_run(project, node.id).id == run.id and wb.jobs.count == 2
+
+        # Two receipts on the same analysis, with the latest controller callback lost.
+        owner.rerun_current()
+        latest = owner.current_rerun_id
+        expected_run = owner.point_details(latest).run_id
+        saved = owner.save()
+        owner.close()
+        data = json.loads(saved.read_text(encoding="utf-8"))
+        data["records"][-1].update(status="RUNNING", run_id=None, attempts=[], observations={},
+                                   objectives={}, feasibility="NOT_ASSESSED")
+        del data["point_sources"][latest]
+        saved.write_text(json.dumps(data), encoding="utf-8")
+        owner = wb.create_mdo_study(project=project, node_id=node.id)
+        assert owner.current_rerun_id == latest
+        assert [a["run_id"] for a in owner.point_details(latest).attempts] == [expected_run]
+        assert owner.point_details(point).run_id == run.id
+        assert wb.selected_native_run(project, node.id).id == run.id
+        result = owner.result_file(current=True)
+        assert expected_run in result.parts
+        owner.save_as(tmp_path / "detached.json")
+        assert owner.result_file(current=True).read_bytes() == result.read_bytes()
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("change", ["solver", "input", "stale", "store", "study", "parent",
+                                    "units", "document", "preserved_metadata", "replace_document"])
+def test_project_rerun_rejects_changed_binding_before_creating_a_point(service, tmp_path, change, monkeypatch):
+    wb = service.workbench
+    project = wb.new_native_project()
+    node = project.add_node("analysis", "calculix")
+    project.set_file(node.id, service.input_path)
+    pre = project.add_node("preprocessor", "prepomax")
+    document = tmp_path / "upstream.pmx"
+    document.write_bytes(b"geometry")
+    project.set_file(pre.id, document, "document")
+    project.set_file(pre.id, service.input_path, "output")
+    project.connect(pre.id, node.id)
+    wb.save_native_project(project, tmp_path / "linked.json")
+    owner = wb.create_mdo_study(project=project, node_id=node.id)
+    try:
+        owner.configure(service.study.space, service.study.objectives,
+                        service.study.constraints, service.response_units)
+        first, = measured(owner, (2.,))
+        owner.apply(owner.prepare_apply(first.point_id))
+        owner.rerun_current()
+        previous = owner.current_rerun_id
+        original = owner.result_file(current=True)
+        if change == "solver":
+            node.program_id = "opencourant"
+        elif change == "input":
+            project.set_file(pre.id, tmp_path / "other.inp", "output")
+        elif change == "units":
+            project.input_file(node.id).units["length"] = "m"
+        elif change == "document":
+            document.write_bytes(b"modified geometry")
+        elif change == "preserved_metadata":
+            import os
+            stat = document.stat()
+            saved = fingerprint(document)
+            document.write_bytes(b"modified")
+            os.utime(document, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            # Linux can also change ctime. Exercise the digest even on those filesystems.
+            monkeypatch.setattr("caelab.workbench.fingerprint",
+                                lambda path: saved if Path(path) == document else fingerprint(path))
+            assert pre.files["document"].status == "changed"
+        elif change == "replace_document":
+            replacement = tmp_path / "replacement.pmx"
+            replacement.write_bytes(b"geometry")
+            project.set_file(pre.id, replacement, "document")
+        elif change == "stale":
+            project.input_file(node.id).stale = True
+        elif change == "store":
+            project.run_store = tmp_path / "another.runs"
+        elif change == "study":
+            node.files["mdo_study"].path = str(tmp_path / "another.json")
+        else:
+            external = wb.open_native_project(project.path)
+            external.name = "edited elsewhere"
+            wb.save_native_project(external)
+        with pytest.raises(ValueError, match="changed|CalculiX analysis"):
+            owner.result_file(current=True)
+        assert owner.result_file(previous) == original
+        if change in ("units", "document", "preserved_metadata", "replace_document"):
+            assert wb.native_runs(project, node.id)[0].stale
+        else:
+            with pytest.raises(ValueError, match="changed|CalculiX analysis"):
+                owner.rerun_current()
+        assert owner.current_rerun_id == previous
+        assert len(owner.study.records) == wb.jobs.count == 2
+    finally:
+        owner.close()
 
 
 @pytest.mark.parametrize("sta",[

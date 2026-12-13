@@ -2,6 +2,7 @@
 
 import pytest
 from scripts import build_windows_bundle as builder
+from test_windows_bundle_licenses import add_notices
 
 RENDERING_FILES = (
     '_internal/PySide6/Qt6Svg.dll',
@@ -36,6 +37,7 @@ def bundle(tmp_path, monkeypatch):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'static presence fixture; never loaded')
+    add_notices(root, monkeypatch)
     return root
 
 

@@ -13,6 +13,7 @@ import io
 import json
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from caelab.solvers.installer.engine import (
     STATUS_INSTALLED,
     STATUS_SKIPPED_MANUAL,
     STATUS_NOT_IMPLEMENTED,
+    InstallError,
     Installer,
     load_manifest,
 )
@@ -78,7 +80,7 @@ def test_manual_entry_skips_with_reason(tmp_path, linux_installer_host):
     assert len(results) == 1
     assert results[0].status == STATUS_SKIPPED_MANUAL
     assert "signed URL" in results[0].detail
-    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text())
+    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["programs"]["codeaster"]["status"] == STATUS_SKIPPED_MANUAL
     assert "CAELAB_CODEASTER" not in registry["env"]
 
@@ -95,8 +97,8 @@ def test_manual_entry_registers_placed_file(tmp_path, linux_installer_host):
     assert results[0].status == STATUS_INSTALLED
     wrapper = tmp_path / "codeaster" / "run_aster_sif.sh"
     assert wrapper.exists()
-    assert "apptainer exec" in wrapper.read_text()
-    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text())
+    assert "apptainer exec" in wrapper.read_text(encoding="utf-8")
+    registry = json.loads((tmp_path / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["env"]["CAELAB_CODEASTER"] == str(wrapper)
 
 
@@ -118,6 +120,8 @@ def _tiny_manifest(archive: Path, size: int) -> dict:
 
 
 def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
+    tmp_path = tmp_path / "설치 경로"
+    tmp_path.mkdir()
     tarball = tmp_path / "tiny.tar.gz"
     with tarfile.open(tarball, "w:gz") as tf:
         data = b"#!/bin/sh\necho tiny 1.0\n"
@@ -130,10 +134,33 @@ def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
     assert first[0].status == STATUS_INSTALLED
     tool = tmp_path / "root" / "tinydir" / "bin" / "tool"
     assert tool.exists()
-    registry = json.loads((tmp_path / "root" / "caelab-install-registry.json").read_text())
+    registry = json.loads((tmp_path / "root" / "caelab-install-registry.json").read_text(encoding="utf-8"))
     assert registry["env"]["CAELAB_TINY"] == str(tool)
     second = Installer(tmp_path / "root", manifest=_tiny_manifest(tarball, tarball.stat().st_size)).install()
     assert second[0].status == STATUS_ALREADY
+
+
+def test_windows_unpack_uses_unicode_paths_and_filters_entries(tmp_path, monkeypatch):
+    from caelab.solvers.installer import engine
+
+    monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(engine.shutil, "which", lambda name: pytest.fail("system tar on Windows"))
+    archive = tmp_path / "해석 프로그램.tar"
+    destination = tmp_path / "설치 경로"
+    installer = Installer(tmp_path)
+    with tarfile.open(archive, "w") as tf:
+        tf.addfile(tarfile.TarInfo("도구/예제.inp"))
+    installer._unpack(archive, destination)
+    assert (destination / "도구/예제.inp").is_file()
+
+    with tarfile.open(archive, "w") as tf:
+        tf.addfile(tarfile.TarInfo("../outside"))
+    with pytest.raises(tarfile.FilterError):
+        installer._unpack(archive, destination)
+    assert not (tmp_path / "outside").exists()
+    monkeypatch.delattr(tarfile, "data_filter")
+    with pytest.raises(InstallError, match="data_filter"):
+        installer._unpack(archive, destination)
 
 
 def test_windows_request_is_not_install_success(tmp_path, monkeypatch, capsys):

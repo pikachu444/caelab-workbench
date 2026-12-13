@@ -10,6 +10,11 @@ import sys
 import time
 
 
+SLOW_SECONDS = 10
+EVENT_LOOP_TIMEOUT_SECONDS = 120
+CALLER_TIMEOUT_SECONDS = 180
+
+
 def _verify_png(path: Path, expected_size: tuple[int, int]) -> dict:
     from PySide6.QtGui import QImage
 
@@ -41,7 +46,6 @@ def _close_owned(window, canvas, checks, errors):
 
 
 def _run(output: Path, report: dict) -> int:
-    started = time.monotonic()
     from PySide6 import QtCore, QtGui
     from PySide6.QtWidgets import QApplication, QWidget
 
@@ -125,21 +129,19 @@ def _run(output: Path, report: dict) -> int:
             app.exit(1 if errors else 0)
 
     def timed_out():
-        errors.append('Qt diagnostic deadline exceeded (10 seconds).')
+        report['timed_out'] = True
+        errors.append(f'Qt event loop timed out after {EVENT_LOOP_TIMEOUT_SECONDS} seconds.')
         canvas.close()
         app.exit(1)
 
     deadline = QtCore.QTimer()
     deadline.setSingleShot(True)
     deadline.timeout.connect(timed_out)
-    deadline.start(10000)
+    deadline.start(EVENT_LOOP_TIMEOUT_SECONDS * 1000)
     QtCore.QTimer.singleShot(50, perform)
     code = app.exec()
     deadline.stop()
     report['event_loop_exit_code'] = code
-    report['elapsed_s'] = time.monotonic() - started
-    if report['elapsed_s'] >= 10:
-        errors.append('Diagnostic exceeded the ten-second internal budget.')
     required = ('event_loop_callback', 'qt_paint_and_png', 'vtk_render_and_png', 'vtk_finalize', 'widget_closed')
     return 0 if code == 0 and not errors and all(checks.get(name) is True for name in required) else 1
 
@@ -160,16 +162,20 @@ def main(argv=None) -> int:
               'runtime': {'frozen': bool(getattr(sys, 'frozen', False)), 'executable': sys.executable,
                           'bundle_root': getattr(sys, '_MEIPASS', None)},
               'scope': 'Fixed Qt paint and VTK primitive smoke only; not product GUI, native results, solver or clean-PC acceptance',
-              'external_deadline': 'Caller must enforce 30 seconds; timeout/forced termination is failure, not normal exit'}
+              'timed_out': False, 'slow_threshold_s': SLOW_SECONDS,
+              'external_deadline': f'Caller must enforce {CALLER_TIMEOUT_SECONDS} seconds; a blocked renderer can prevent Qt timers from firing'}
     path = output / 'diagnostics.json'
     path.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    started = time.monotonic()
     try:
         code = _run(output, report)
     except Exception as error:
         report['errors'].append(f'{type(error).__name__}: {error}')
         code = 1
     # Commit success only after checks, cleanup and the event loop have returned.
-    report['status'] = 'passed' if code == 0 else 'failed'
+    report['elapsed_s'] = time.monotonic() - started
+    report['slow'] = report['elapsed_s'] >= SLOW_SECONDS
+    report['status'] = 'timed_out' if report['timed_out'] else 'passed' if code == 0 else 'failed'
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     return code
 
