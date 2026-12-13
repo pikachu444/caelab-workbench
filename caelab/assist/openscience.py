@@ -105,8 +105,9 @@ class SubscriptionTransport:
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("OpenScience 소유 프로세스 정리를 확인하지 못했습니다.") from error
 
-    def discuss(self, prompt):
-        deadline = time.monotonic() + self.timeout_seconds
+    def discuss(self, prompt, *, deadline=None, launch=None, read_events=None):
+        local_deadline = time.monotonic() + self.timeout_seconds
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         self._checkpoint(deadline)
         binary, original = self._installation(verify_binary=True)
         temp_root = self.profile / "temp"
@@ -142,7 +143,7 @@ class SubscriptionTransport:
                     stream.write(prompt[offset:offset + 65536].encode("utf-8"))
             self._checkpoint(deadline)
             with prompt_path.open("rb") as standard_input:
-                process = subprocess.Popen(command, cwd=self.profile, env=env, stdin=standard_input,
+                process = (launch or subprocess.Popen)(command, cwd=self.profile, env=env, stdin=standard_input,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
@@ -155,14 +156,17 @@ class SubscriptionTransport:
                     except subprocess.TimeoutExpired:
                         pass
                 self._checkpoint(deadline)
-                events = []
-                for line in stdout.splitlines():
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict):
-                        events.append(event)
+                if read_events is not None:
+                    events = read_events(stdout)
+                else:
+                    events = []
+                    for line in stdout.splitlines():
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(event, dict):
+                            events.append(event)
                 done = [e for e in events if e.get("type") == "done"]
                 texts = [e.get("part", {}).get("text") for e in events if e.get("type") == "text"]
                 if (process.returncode != 0 or not done or done[-1].get("status") != "completed"
