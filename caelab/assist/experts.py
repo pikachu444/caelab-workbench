@@ -104,6 +104,13 @@ class Proposal:
 _PROPOSAL_BLOCK = re.compile(r"```proposals\s*(.*?)```", re.DOTALL)
 
 
+def proposal_inputs(evidence):
+    """Only original inputs can be identified as manual changes in a native reply."""
+    return [item for item in evidence.get("files", ())
+            if item.get("role") in {"input", "include"} and item.get("source_path")
+            and item.get("verification") != "mismatch"]
+
+
 def parse_proposals(reply_text: str) -> list[Proposal]:
     """Extract validated proposals from a fenced ```proposals JSON block.
 
@@ -772,6 +779,22 @@ class Discussion:
             history.append(json.dumps({key: turn.get(key) for key in keys}, ensure_ascii=False))
         if history:
             parts += ["", "[이전 논의]", *history]
+        inputs = (proposal_inputs(self.native_evidence)
+                  if self.native_evidence is not None and "model_summary" in self.evidence_sources else [])
+        if not theory_mode and self.native_evidence is not None and "result_summary" in self.evidence_sources:
+            parts += [
+                "",
+                "현재 첨부의 결과 요약으로 답할 수 있으면 추가 조회 없이 답하세요. "
+                "각 수치의 출처와 단위를 밝히고, 이전 실행의 수치를 섞지 마세요. "
+                "필드 조회가 필요하면 evidence_describe에서 확인한 식별자만 사용하세요.",
+            ]
+            if self.native_evidence.get("solver_id") == "calculix" and "DAT 집합 " in self.summary_text:
+                parts.append(
+                    "DAT 집합별 원 합계는 위 결과 요약에서 직접 읽으세요. "
+                    "total_force는 [X, Y, Z] 순서입니다. 부호를 보존하고 각 계산식을 적으세요. "
+                    "집합이 겹치면 중복 합산하지 마세요. 절점 필드 조회로 집합 합계를 구할 수 없습니다. "
+                    "FRD의 선택 프레임과 DAT의 마지막 단계는 독립적입니다."
+                )
         parts += [
             "",
             f"질문: {question}",
@@ -790,7 +813,9 @@ class Discussion:
                 "첨부된 실행·입력 파일이 없으므로 파일 변경 제안(```proposals)을 작성하지 마세요. "
                 "이론과 문헌의 적용 범위·가정·한계를 분명히 밝히세요."
                 if theory_mode else
-                "변경 제안은 답변 끝 ```proposals JSON 목록에 target_file(제공된 입력 파일), "
+                "현재 역할에서 확인한 원본 입력이 없습니다. 질문에 대한 분석과 한계만 답하세요."
+                if "model_summary" not in self.evidence_sources or (self.native_evidence is not None and not inputs) else
+                "입력 변경이 필요한 경우에만 답변 끝 ```proposals JSON 목록에 target_file(제공된 입력 파일), "
                 "location(파일 내 위치), before(전 값), after(후 값), reason(이유)을 적으세요. "
                 "파일과 위치가 확인되지 않으면 구체적 변경을 제안하지 마세요. 모든 제안은 미적용입니다."
                 if self.native_evidence is not None else
@@ -798,9 +823,9 @@ class Discussion:
             ),
             "적용과 실행은 사용자의 별도 명령입니다.",
         ]
-        if not theory_mode and self.native_evidence is not None and "model_summary" in self.evidence_sources:
+        if inputs:
             parts += ["[읽은 입력 파일 출처]", json.dumps(
-                [{"role": f.get("role"), "source_path": f.get("source_path")} for f in self.native_evidence.get("files", [])],
+                [{"role": f["role"], "source_path": f["source_path"]} for f in inputs],
                 ensure_ascii=False)]
         offset = 0
         for i, part in enumerate(parts):
@@ -820,7 +845,8 @@ class Discussion:
             return {"available": False, "reply": reason, "proposals": [],
                     "unverified_citations": []}
         reply = self.provider.discuss(self.build_prompt(question))
-        proposals = [] if theory_mode else parse_proposals(reply)
+        proposals = (parse_proposals(reply) if not theory_mode and self.native_evidence is None
+                     and "model_summary" in self.evidence_sources else [])
         unverified = verify_citations(reply, self.knowledge_ids)
         self.history.append({"question": question, "reply": reply, "status": "completed",
                              "question_scope": "theory" if theory_mode else "case_analysis",

@@ -91,6 +91,17 @@ def test_discussion_is_grounded_and_keeps_history():
     assert "평형이 맞나요?" in provider.last_prompt
 
 
+@pytest.mark.parametrize("role", ["interpretation", "next_test"])
+def test_read_only_role_ignores_unsolicited_model_proposals(role):
+    provider = FakeProvider()
+    discussion = Discussion(template=get_template(role), summary_text="요약",
+                            model_text="PRIVATE INPUT", provider=provider)
+    result = discussion.ask("해석해 주세요")
+    assert "PRIVATE INPUT" not in provider.last_prompt and "target_path" not in provider.last_prompt
+    assert "target_path" in result["reply"]  # keep the original answer for review
+    assert not result["proposals"] and not discussion.proposals
+
+
 def test_interpretation_template_cannot_read_log():
     provider = FakeProvider()
     discussion = Discussion(

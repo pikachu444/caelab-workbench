@@ -428,7 +428,7 @@ def _native_proposals(reply, evidence, request_id):
         return []
     if not isinstance(items, list):
         return []
-    targets = {item["source_path"]: item for item in evidence["files"] if item["role"] in {"input", "include"}}
+    targets = {item["source_path"]: item for item in experts.proposal_inputs(evidence)}
     proposals = []
     for item in items:
         if not isinstance(item, dict) or not {"target_file", "location", "before", "after", "reason"} <= item.keys():
@@ -1533,7 +1533,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     )
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
-                        "허용된 읽기 도구를 사용해 검증된 매뉴얼과 실행 근거만 조회하고, "
+                        "먼저 이번 질문에 주어진 근거를 읽고, 충분하면 바로 답하세요. "
+                        "추가 자료가 필요할 때만 허용된 읽기 도구로 조회하세요. "
                         "수치와 인용([근거: <자료>:<조각 id>])을 절대 지어내지 마세요. "
                         f"질문 범위: {effective_scope}."
                     )
