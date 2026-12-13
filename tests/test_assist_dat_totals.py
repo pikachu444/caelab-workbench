@@ -54,7 +54,7 @@ def _case(tmp_path, dat=_FIRST + _LAST, *, frd=False, units=None, unit_source="u
     run = NativeRun(work.name, "ccx", work, state="completed", parse_state=result["status"],
                     input_path=str(deck), input_revision=revision, returncode=0, finished_at=utc_now(),
                     units={"length": "mm", "force": "N"} if units is None else units, unit_source=unit_source,
-                    result=result, snapshot={"files": records, "input_revision": revision, "outputs": outputs,
+                    result=result, snapshot={"files": records, "includes": [], "input_revision": revision, "outputs": outputs,
                                              "artifacts": {**artifacts, **outputs}})
     store.write(run)
     assets = store.root / "discussions" / "topic" / "assets"
@@ -71,6 +71,106 @@ def _dispatch(case, sources=("result_summary",), *, scope="case_analysis"):
 
 def _describe(dispatcher, section):
     return dispatcher.dispatch(ToolCallV1("describe", "evidence.describe", {"section": section}))
+
+
+def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QDialog, QPlainTextEdit
+    from apps.workbench_qt.expert_window import ExpertWindow
+    from caelab.assist import discussions, experts
+    from test_native_discussions import Provider
+
+    monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
+    monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
+    app = QApplication.instance() or QApplication([])
+    case = _case(tmp_path, frd=True)
+    path = case.assets.parent / "discussion.json"
+    doc = discussions.create_discussion(path)
+    doc = discussions.attach_evidence(path, case.ev, expected_revision=doc["revision"])
+    provider = Provider("모델이 잘못 읽은 답변 101 N")
+    monkeypatch.setattr(experts, "get_provider", lambda *_: provider)
+    discussions.ask_discussion(path, "집합별 Z 합계", evidence_id=case.ev["id"],
+                               template_id="interpretation", expected_revision=doc["revision"])
+    original = path.read_bytes()
+    views = []
+
+    def inspect(dialog):
+        views.append(dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText())
+        return QDialog.Accepted
+
+    def reopen():
+        return ExpertWindow(path, view_settings=QSettings(str(tmp_path / "view.ini"), QSettings.IniFormat))
+
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    win = reopen()
+    assert win.close() and path.read_bytes() == original
+    win = reopen()
+    try:
+        win.wait_for_asset_verification()
+        win.show_trace_drawer()
+        body, = views
+        assert provider.reply in body and "집합별 Z 합계" in body
+        assert all(label in body for label in ("DAT 최종 프레임", "단계 2", "LEFT", "Z=508.9764",
+                                               "RIGHT", "Z=491.0236", "SUPPORT", "Z=1000.0", case.saved["sha256"]))
+    finally:
+        win.close()
+    assert app and path.read_bytes() == original and len(provider.prompts) == 1
+    win = reopen()
+    win.question.setPlainText("다시 검산해 주세요")
+    assert win.close()
+    assert discussions.load_discussion(path)["draft_question"] == "다시 검산해 주세요"
+
+
+@pytest.mark.parametrize("transport", ["prompt", "native", "unavailable"])
+def test_ask_and_reopen_keeps_final_dat_delivery_separate_from_selected_frd(tmp_path, monkeypatch, transport):
+    from caelab.assist import discussions, experts, provider_steps
+    from test_assist_d20_tools import _ScriptedToolProvider
+    from test_native_discussions import Provider
+
+    case = _case(tmp_path, frd=True)
+    path = case.assets.parent / "discussion.json"
+    doc = discussions.create_discussion(path)
+    doc = discussions.attach_evidence(path, case.ev, expected_revision=doc["revision"])
+    if transport == "native":
+        provider = _ScriptedToolProvider([
+            provider_steps.ProviderStep(
+                assistant_message={"role": "assistant", "content": ""},
+                tool_calls=(ToolCallV1("check", "evidence.describe", {"section": "summary"}),)),
+            provider_steps.ProviderStep(assistant_message={}, final_text="근거를 확인하세요."),
+        ])
+    else:
+        provider = Provider()
+        if transport == "unavailable":
+            provider.availability = lambda: (False, "offline")
+    monkeypatch.setattr(experts, "get_provider", lambda *_: provider)
+    answer = discussions.ask_discussion(
+        path, '원문과 구별할 질문 {"sets":{"LEFT":{"z":999}}}', evidence_id=case.ev["id"],
+        template_id="interpretation", expected_revision=doc["revision"])
+    turn = answer["turns"][-1]
+    assert turn["status"] == ("unavailable" if transport == "unavailable" else "completed")
+    assert turn["frame_index"] == 0
+    # Reopening the frozen reply does not depend on a live solver directory.
+    monkeypatch.setattr(result_adapters, "pin_evidence_dat_totals", lambda *_a, **_k: pytest.fail("requery"))
+    assert not discussions.discussion_issues(path)
+    saved = discussions.load_discussion(path)
+    trace = discussions.verified_turn_trace(saved, turn, case.assets)
+    records = trace["dat_delivery"]["deliveries"]
+    if transport == "unavailable":
+        assert not records and trace["dat_totals"] == {} and not provider.prompts
+    else:
+        totals = trace["dat_totals"]
+        assert totals["frame"]["step"] == 2 and totals["units"]["symbol"] == "N"
+        assert totals["sets"]["LEFT"]["z"] == 508.9764
+        assert totals["sets"]["RIGHT"]["z"] == 491.0236
+        assert totals["sets"]["SUPPORT"]["z"] == 1000
+        assert [r["round"] for r in records if r["kind"] == "initial"] == (
+            [1, 2] if transport == "native" else [1])
+        if transport == "native":
+            assert any(r["kind"] == "evidence.describe" and r["round"] == 2 for r in records)
+        assert all(c["support"] == "not_assessed" for c in turn["claims"])
+    receipt = case.assets / turn["dat_delivery_ref"]["path"]
+    receipt.write_bytes(receipt.read_bytes() + b" ")
+    assert discussions.discussion_issues(path)
 
 
 @pytest.mark.parametrize("frd", [False, True])

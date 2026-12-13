@@ -657,6 +657,7 @@ class Discussion:
     solver_id: str = ""
     knowledge_result: KnowledgeSearchResult | None = field(default=None, init=False)
     knowledge_records: list = field(default_factory=list, init=False)
+    dat_record: tuple[int, str] | None = field(default=None, init=False)
     native_evidence: dict | None = None
     question_scope: str = "case_analysis"
     evidence_sources: list = field(default_factory=list, init=False)
@@ -667,10 +668,12 @@ class Discussion:
         return self.question_scope == "theory"
 
     def build_prompt(self, question: str, *, pinned_index: PinnedKnowledgeIndex | None = None,
-                     cancel_event=None, deadline: float | None = None) -> str:
+                     cancel_event=None, deadline: float | None = None, dat_totals=None) -> str:
         self.knowledge_ids = []  # citations are checked against this request only
         self.knowledge_result = None
         self.knowledge_records = []
+        self.dat_record = None
+        dat_line = None
         record_lines = {}
         theory_mode = self._is_theory_mode()
         allowed_tools = set(self.template.allowed_tools)
@@ -692,6 +695,11 @@ class Discussion:
             ]
             if "result_summary" in allowed_tools:
                 self.evidence_sources.append("result_summary")
+                if self.native_evidence is not None and dat_totals and dat_totals.get("status") == "verified":
+                    parts.append("[현재 DAT 마지막 단계의 집합별 원 합계 — sets의 x, y, z 성분과 units.symbol 단위]")
+                    dat_line = len(parts)
+                    parts.append(json.dumps(dat_totals, ensure_ascii=False, sort_keys=True, allow_nan=False))
+                    parts.append("표에 없는 값은 미확인입니다. 힘 합계를 반력이나 평형 검증으로 단정하지 마세요.")
                 parts += ["", "[근거 — 결과 요약]", json.dumps(self.summary_text, ensure_ascii=False)]
             if "result_summary" in allowed_tools and self.native_evidence is not None:
                 parts += ["[현재 발언의 출처]", json.dumps({key: self.native_evidence.get(key) for key in
@@ -752,13 +760,18 @@ class Discussion:
         if self.constraints:
             parts += ["", "[사용자 제약 — 이전 논의에서 유지]"]
             parts += [json.dumps(c, ensure_ascii=False) for c in self.constraints]
-        failures = [
-            failure for failure in self.failures
-            if isinstance(failure, str) or (
-                not theory_mode and isinstance(failure, dict)
-                and set(failure.get("evidence_sources") or ()) <= allowed_tools
-            )
-        ]
+        failures = []
+        for failure in self.failures:
+            if isinstance(failure, str):
+                failures.append(failure)
+            elif not theory_mode and isinstance(failure, dict):
+                sources = failure.get("evidence_sources")
+                # Explicit rejection reasons are user context, even with no tool sources.
+                if isinstance(sources, (list, tuple)) and (
+                    (sources and all(isinstance(s, str) and s in allowed_tools for s in sources))
+                    or (not sources and failure.get("proposal_id") and not failure.get("request_id"))
+                ):
+                    failures.append(failure)
         if failures:
             parts += ["", "[이전 후보가 실패한 이유 — 이전 논의에서 유지]"]
             parts.extend(json.dumps(failure, ensure_ascii=False) for failure in failures)
@@ -795,6 +808,8 @@ class Discussion:
                     "집합이 겹치면 중복 합산하지 마세요. 절점 필드 조회로 집합 합계를 구할 수 없습니다. "
                     "FRD의 선택 프레임과 DAT의 마지막 단계는 독립적입니다."
                 )
+            if dat_totals and dat_line is None:
+                parts.append("DAT 집합별 원 합계의 원본 대조는 완료되지 않았습니다. 검증 한계를 밝히세요.")
         parts += [
             "",
             f"질문: {question}",
@@ -829,6 +844,8 @@ class Discussion:
                 ensure_ascii=False)]
         offset = 0
         for i, part in enumerate(parts):
+            if i == dat_line:
+                self.dat_record = (offset, part)
             if i in record_lines:
                 self.knowledge_records.append((offset, part, record_lines[i]))
             offset += len(part) + 1

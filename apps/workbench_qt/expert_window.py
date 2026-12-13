@@ -91,7 +91,7 @@ class ExpertWindow(QMainWindow):
         self._pending_view = None
         self.path = None
         self.document = {}
-        self._loaded_v1_draft = None
+        self._loaded_draft = None
         self._native_analysis_framing = None
         self.project_path, self.node_id, self.run_id = project_path, node_id, run_id
         self.requested_frame_index = requested_frame_index
@@ -571,7 +571,7 @@ class ExpertWindow(QMainWindow):
         profile_ref = draft_ctx.get('retrieval_assessment_profile_ref') if isinstance(draft_ctx, dict) else None
         self._sync_retrieval_profile_widget(profile_ref)
         self.question.setPlainText(document.get('draft_question', ''))
-        self._loaded_v1_draft = self._editable_draft() if document.get('v1_disk_sha256') else None
+        self._loaded_draft = self._editable_draft()
         self._start_asset_verification()
         self.render()
         self._notice('')
@@ -634,14 +634,16 @@ class ExpertWindow(QMainWindow):
 
     def _editable_draft(self):
         return (
+            self.document.get('revision'), self._native_analysis_framing,
             self.question.toPlainText(), self.document.get('title'),
             copy.deepcopy(self.document.get('constraints')), self.document.get('selected_evidence_id'),
+            copy.deepcopy(self.document.get('failures')),
             self.document.get('provider_id'), self._current_scope(), self.role.currentData(),
             self._current_retrieval_profile_ref(),
         )
 
     def _save_before_leaving(self):
-        if self._loaded_v1_draft is not None and self._editable_draft() == self._loaded_v1_draft:
+        if self._loaded_draft is not None and self._editable_draft() == self._loaded_draft:
             self._save_view_state()
             return True
         return self.save_document()
@@ -670,7 +672,7 @@ class ExpertWindow(QMainWindow):
                 candidate['draft_context'] = draft_ctx
             self.document = self.workbench.save_expert_discussion(
                 self.path, candidate, expected_revision=self.document['revision'])
-            self._loaded_v1_draft = None
+            self._loaded_draft = self._editable_draft()
             self._save_view_state()
             self.statusBar().showMessage('대화를 저장했습니다.', 3000)
             return True
@@ -1198,6 +1200,22 @@ class ExpertWindow(QMainWindow):
             lines.append(f"  검증됨: {cites.get('verified', [])}")
             lines.append(f"  미검증: {cites.get('unverified', [])}")
             lines.append('')
+            totals = trace.get('dat_totals')
+            if totals:
+                lines.extend(('[질문]', turn['question'], '', '[답변]', turn.get('reply') or '—', ''))
+                frame = totals['frame']
+                coordinates = ' · '.join(f'{label} {frame[key]}' for key, label in (
+                    ('step', '단계'), ('increment', '증분'), ('value', '값')) if frame.get(key) is not None)
+                counts = totals['counts']
+                rounds = sorted({record['round'] for record in trace['dat_delivery']['deliveries']})
+                lines.extend((f"[DAT 최종 프레임 · {coordinates}]",
+                              f"  {totals['source']} · 공급자 요청 {', '.join(map(str, rounds))}회차",
+                              f"  절점력 합계 원값 · {totals['units']['symbol']} · 집합 {counts['returned']}/{counts['total']}"))
+                for name, vector in totals['sets'].items():
+                    components = '  '.join(f"{axis.upper()}={vector[axis]}" for axis in 'xyz')
+                    lines.append(f"  {name}  {components}")
+                lines.append(f"  SHA-256 {totals['dat_sha256']}")
+                lines.append('')
             lines.append('[검색 판정 (RetrievalDecisionV1)]')
             for dec in turn.get('retrieval_decisions') or []:
                 lines.append(

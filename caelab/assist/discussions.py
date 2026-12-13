@@ -20,7 +20,7 @@ from ..artifact_refs import (
 )
 from ..native.run_store import atomic_json, utc_now
 from ..native.input_snapshot import fingerprint
-from . import experts, literature_delivery, relevance
+from . import dat_delivery, experts, literature_delivery, relevance
 from .contracts import (
     QUESTION_SCOPES,
     ROLE_POLICY_V1_ID,
@@ -575,7 +575,7 @@ def review_proposal(path, proposal_id, *, expected_revision: int, decision="chec
 
 
 _REQUEST_ARTIFACT_KEYS = ("request_context_ref", "request_artifact_ref", "request_artifact_sha256",
-                          "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref")
+                          "tool_trace_ref", "retrieval_trace_ref", "literature_delivery_ref", "dat_delivery_ref")
 
 
 def _read_request_json(asset_root, ref, turn_id, role):
@@ -647,6 +647,8 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
             # The prompt-only context was sealed before the provider was called.
             # Cancellation or an unavailable provider can leave fewer exposures.
             initial = {key: context[key] for key in pack}
+            if "dat_totals" in context:
+                digest = canonical_sha256({**pack, "dat_delivery_ref": turn["dat_delivery_ref"]})
             if (canonical_sha256(initial) != context["evidence_pack_hash"]
                     or any(value != digest for value in (turn["evidence_pack_hash"], turn["evidence_pack_sha256"]))
                     or turn.get("evidence_materials", materials) != materials
@@ -686,6 +688,8 @@ def _verify_evidence_pack(asset_root, turn, context, context_ref):
             "provided_materials": materials, "shown_ids": shown}
     if context.get("literature_delivery_version") == 1:
         pack["literature_delivery_ref"] = turn["literature_delivery_ref"]
+    if "dat_totals" in context:
+        pack["dat_delivery_ref"] = turn["dat_delivery_ref"]
     if canonical_sha256(pack) != stored or turn.get("evidence_materials", materials) != materials:
         raise ValueError("evidence_pack 근거 출처 또는 SHA256 불일치")
 
@@ -763,7 +767,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
         report("request_context_ref", error)
 
     if (trace_ref is None and not completed and turn.get("retrieval_trace_ref") is None
-            and not turn.get("literature_delivery_ref")
+            and not turn.get("literature_delivery_ref") and not turn.get("dat_delivery_ref")
             and not (context and context.get("literature_delivery_version") == 1
                      and turn.get("status") not in ("pending", "interrupted"))):
         return issues
@@ -829,6 +833,18 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
             item for item in turn.get("provided_materials", []) if isinstance(item, dict) and item.get("source") == "knowledge"
         ]:
             raise ValueError("추적 자료 조각과 제공 근거 불일치")
+        if context and ("dat_totals" in context or "dat_delivery_ref" in turn or "dat_delivery_ref" in trace):
+            source = context["dat_totals"]
+            ref = turn["dat_delivery_ref"]
+            if (context.get("literature_delivery_version") != 1 or trace["dat_delivery_ref"] != ref
+                    or context["question_scope"] != "case_analysis" or "result_summary" not in turn["evidence_sources"]
+                    or source["run_id"] != turn["run_id"] or source["evidence_id"] != turn["evidence_id"]
+                    or trace["budget_used"] != turn["budget_used"]):
+                raise ValueError("DAT 요청 근거 또는 전송 기록 불일치")
+            manifest = _read_request_json(asset_root, ref, turn_id, "dat_delivery")
+            displayed = dat_delivery.verify(manifest, source, verified_events, turn["budget_used"]["rounds"])
+            if contents is not None:
+                contents.update(dat_totals=displayed, dat_delivery=manifest)
         if context and context.get("literature_delivery_version") == 1:
             delivery_ref = turn["literature_delivery_ref"]
             if (trace["literature_delivery_ref"] != delivery_ref
@@ -1125,6 +1141,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         completed_tools = []
         initial_literature = []
         answer_deliveries = []
+        dat_deliveries = []
+        dat_totals = {}
         last_answer_round = 0
         records_delivery = "knowledge" in role_policy.allowed_evidence_sources
         assessment = None
@@ -1160,6 +1178,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "query_plan": query_plan.to_dict(),
                         "retrieval_assessment_profile_ref": profile_ref,
                         **({"literature_delivery_version": 1} if records_delivery else {}),
+                        **({"dat_totals": dat_totals} if dat_totals else {}),
                         **({"assessment_provider": {"provider_id": provider.id, "model_id": getattr(provider, "model", None),
                                                    "transport_mode": transport_mode}} if semantic else {}),
                         "review_policy_id": review_policy_id,
@@ -1385,16 +1404,19 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                 completed_tools.append((copy.deepcopy(event), materials))
 
         def request():
-            nonlocal assessment
+            nonlocal assessment, records_delivery, dat_totals
             prefix_chars = 0
 
             def preserve_answer(round_number, user, tool_returns):
                 nonlocal last_answer_round
                 batch = literature_delivery.capture(round_number, user, tool_returns,
                                                     discussion.knowledge_records, prefix_chars, completed_tools)
+                dat_batch = dat_delivery.capture(round_number, user, tool_returns, discussion.dat_record,
+                                                 prefix_chars, completed_tools, dat_totals) if dat_totals else ()
                 if not stopped.is_set():
                     last_answer_round = round_number
                     answer_deliveries.extend(batch)
+                    dat_deliveries.extend(dat_batch)
             try:
                 checkpoint("prep")
                 if evidence is not None:
@@ -1405,6 +1427,15 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                           if "knowledge" in template.allowed_tools else None)
                 checkpoint("prep")
                 index = pinned.index if pinned is not None else None
+                dispatcher = query_tools.QueryToolDispatcher(
+                    question_scope=effective_scope, role_policy=role_policy, request_context_hash="",
+                    evidence=evidence, asset_root=asset_root, corpus_root=getattr(index, "root_dir", None),
+                    corpus_revision=index.corpus_revision if index is not None else None, pinned_index=pinned,
+                )
+                totals = dispatcher.dat_totals(check=lambda: checkpoint("prep"))
+                if totals.get("status") == "verified":
+                    dat_totals = totals
+                    records_delivery = True
                 discussion.history = []
                 for prior_turn in history:
                     checkpoint("prep")
@@ -1413,7 +1444,8 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     ):
                         discussion.history.append(prior_turn)
                 prompt = discussion.build_prompt(
-                    question, pinned_index=pinned, cancel_event=live_cancellation, deadline=prep_deadline
+                    question, pinned_index=pinned, cancel_event=live_cancellation, deadline=prep_deadline,
+                    dat_totals=totals,
                 )
                 materials = _provided_materials(discussion, evidence, origin)
                 k_res = discussion.knowledge_result
@@ -1522,18 +1554,9 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         if initial_ctx_box[0] is not None
                         else ""
                     )
-                    corpus_dir = getattr(index, "root_dir", None)
-                    dispatcher = query_tools.QueryToolDispatcher(
-                        question_scope=effective_scope,
-                        role_policy=role_policy,
-                        request_context_hash=init_ref_sha,
-                        evidence=evidence,
-                        asset_root=asset_root,
-                        corpus_root=corpus_dir,
-                        corpus_revision=context["corpus_revision"],
-                        pinned_index=pinned,
-                        original_scope=extract_query_scope(used_plan, facets_arg) if k_res is not None else None,
-                    )
+                    dispatcher.request_context_hash = init_ref_sha
+                    if k_res is not None:
+                        dispatcher.original_scope = extract_query_scope(used_plan, facets_arg)
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
                         "먼저 이번 질문에 주어진 근거를 읽고, 충분하면 바로 답하세요. "
@@ -1541,6 +1564,13 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         "수치와 인용([근거: <자료>:<조각 id>])을 절대 지어내지 마세요. "
                         f"질문 범위: {effective_scope}."
                     )
+                    if dat_totals:
+                        system_prompt += (
+                            " 이번 요청에는 검증한 DAT 집합별 힘이 이미 포함되어 있습니다. "
+                            "DAT 집합의 total_force 질문에는 도구 호출 없이 sets의 x, y, z 값을 읽고 "
+                            "요청한 성분과 계산식, 단위만 짧게 답하세요. "
+                            "절점 필드 도구로는 집합별 힘을 조회할 수 없습니다."
+                        )
                     grounded = provider_steps.run_grounded_request(
                         provider=provider,
                         system_prompt=system_prompt,
@@ -1643,6 +1673,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
         stopped.set()
         tool_snapshot = tuple(completed_tools)
         delivery_snapshot = tuple(answer_deliveries)
+        dat_snapshot = tuple(dat_deliveries)
         tool_run_info = tool_results_box[0]
         if status in {"cancelled", "timed_out"}:
             try:
@@ -1734,11 +1765,18 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                     delivery_pack["literature_delivery_ref"] = _write_immutable_request_json(
                         asset_root, f"requests/{request_id}/literature.json", f"literature-delivery:{request_id}",
                         "literature_delivery", "cae-literature-delivery-v1", {"request_id": request_id, **receipt})
+                    if dat_totals:
+                        dat_receipt = dat_delivery.freeze(dat_totals, dat_snapshot)
+                        delivery_pack["dat_delivery_ref"] = _write_immutable_request_json(
+                            asset_root, f"requests/{request_id}/dat.json", f"dat-delivery:{request_id}",
+                            "dat_delivery", "cae-dat-delivery-v1", {"request_id": request_id, **dat_receipt})
                     final_turn.update(delivery_pack)
                     if initial_ctx_box[0] is None:
                         sources = list(dict.fromkeys(m["source"] for m in materials_list))
-                        digest = canonical_sha256({"evidence_sources": sources, "evidence_materials": materials_list,
-                                                   "shown_ids": shown})
+                        prompt_pack = {"evidence_sources": sources, "evidence_materials": materials_list, "shown_ids": shown}
+                        if dat_totals:
+                            prompt_pack["dat_delivery_ref"] = delivery_pack["dat_delivery_ref"]
+                        digest = canonical_sha256(prompt_pack)
                         final_turn.update(evidence_sources=sources, evidence_pack_hash=digest, evidence_pack_sha256=digest)
                 if status == "completed":
                     if tool_run_info is not None:
