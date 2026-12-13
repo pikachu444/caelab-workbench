@@ -5,7 +5,7 @@ import json
 from pathlib import PureWindowsPath
 import re
 
-from PySide6.QtCore import QByteArray, Qt, Signal
+from PySide6.QtCore import QByteArray, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextDocument, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QTextBrowser
 
@@ -141,6 +141,21 @@ class ChatBrowser(QTextBrowser):
             self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
         else:
             self._apply_restored_anchor()
+
+    def reading_cursor(self):
+        """Find the first visible text line without walking the conversation."""
+        viewport = self.viewport()
+        x = viewport.width() // 2
+        # Qt's fuzzy hit test can return the end of an entire reply table for
+        # a gap between paragraphs. Accept only a line covering the probe.
+        step = max(1, self.fontMetrics().lineSpacing() // 2)
+        for y in range(0, viewport.height(), step):
+            cursor = self.cursorForPosition(QPoint(x, y))
+            rect = self.cursorRect(cursor)
+            if rect.top() <= y <= rect.bottom() and cursor.block().length() > 1:
+                cursor.movePosition(QTextCursor.StartOfLine)
+                return cursor
+        return self.cursorForPosition(QPoint(x, 0))
 
     def text_mark(self, position):
         """Identify a paragraph by its text, so text added above it does not matter."""

@@ -74,11 +74,10 @@ def test_view_state_roundtrips_through_the_selected_ini(expert, tmp_path, monkey
     source = SimpleNamespace(
         path=document, view_settings=expert._view_settings(), isVisible=lambda: True,
         transcript=SimpleNamespace(
-            cursorForPosition=lambda point: cursor,
+            reading_cursor=lambda: cursor,
             cursorRect=lambda value: SimpleNamespace(top=lambda: -3),
             verticalScrollBar=lambda: SimpleNamespace(maximum=lambda: 120, value=lambda: 30),
             restored_anchor=None,
-            viewport=lambda: SimpleNamespace(width=lambda: 400),
             place=lambda position: (2, 5),
         ),
     )
