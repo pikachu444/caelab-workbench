@@ -456,6 +456,7 @@ class QueryToolDispatcher:
         run_store: RunStore | None = None,
         corpus_revision: str | None = None,
         pinned_index: knowledge.PinnedKnowledgeIndex | None = None,
+        original_scope=None,
     ) -> None:
         self.question_scope = question_scope
         self.role_policy = role_policy
@@ -466,6 +467,7 @@ class QueryToolDispatcher:
         self.run_store = run_store
         self.corpus_revision = corpus_revision
         self.pinned_index = pinned_index
+        self.original_scope = original_scope
 
         # Collected artifacts from actual host executions during this request
         self.collected_knowledge_entries: dict[str, knowledge.KnowledgeEntry] = {}
@@ -712,6 +714,7 @@ class QueryToolDispatcher:
                 solver=solver,
                 edition=edition,
                 strict_filters=True,
+                original_scope=self.original_scope,
                 check_cancelled=check_cancelled,
                 deadline=deadline,
             )
@@ -785,6 +788,7 @@ class QueryToolDispatcher:
                 solver=solver or "",
                 edition=edition,
                 strict_filters=bool(solver or edition),
+                original_scope=self.original_scope,
                 limit=limit,
                 pinned_index=self.pinned_index,
                 cancel_event=_CancelEventProxy() if check_cancelled is not None else None,

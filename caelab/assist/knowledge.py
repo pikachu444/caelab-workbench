@@ -408,7 +408,7 @@ def _to_entry(chunk: rag.Chunk) -> KnowledgeEntry:
 
 def search_knowledge_result(query: str, limit: int = 3,
                             solver: str | None = None, *,
-                            edition: str | None = None, strict_filters: bool = False,
+                            edition: str | None = None, strict_filters: bool = False, original_scope=None,
                             pinned_index: PinnedKnowledgeIndex | None = None,
                             cancel_event=None, deadline: float | None = None) -> KnowledgeSearchResult:
     """Keep solver scope and distinguish absent material from retrieval failure."""
@@ -442,6 +442,7 @@ def search_knowledge_result(query: str, limit: int = 3,
             reranker=reranker,
             limit=limit,
             solver=resolved or None, edition=edition, strict_filters=strict_filters,
+            original_scope=original_scope,
             cancel_event=cancel_event,
             deadline=deadline,
         )
@@ -481,7 +482,9 @@ def search_notes_keyword(query: str, limit: int = 3) -> list[KnowledgeEntry]:
     return [entry for _score, entry in scored[:limit]]
 
 
-_CITATION = re.compile(r"\[근거:\s*([0-9a-zA-Z_-]+):([0-9a-zA-Z_.-]+)\]")
+# IDs are opaque Unicode strings. Only the tag delimiters and line breaks
+# delimit a citation, and verification still requires exact membership.
+_CITATION = re.compile(r"\[근거:[ \t]*([^\s:\[\]][^:\[\]\r\n]*:[^\[\]\r\n]+)\]")
 
 
 def citation_id(entry: KnowledgeEntry) -> str:
@@ -500,7 +503,7 @@ def citation_fields(entry: KnowledgeEntry) -> dict:
 
 def extract_citations(reply_text: str) -> list[str]:
     """Knowledge citations a reply makes, as full '<source>:<chunk>'."""
-    return [f"{m.group(1)}:{m.group(2)}" for m in _CITATION.finditer(reply_text or "")]
+    return [m.group(1) for m in _CITATION.finditer(reply_text or "")]
 
 
 def verify_citations(reply_text: str, allowed_ids: list[str] | tuple[str, ...]) -> list[str]:

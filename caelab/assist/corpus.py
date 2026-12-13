@@ -1104,6 +1104,7 @@ def search_hybrid_with_plan(
     solver: str | None = None,
     edition: str | None = None,
     strict_filters: bool = False,
+    original_scope=None,
     cancel_event=None,
     deadline: float | None = None,
 ) -> list[rag.Chunk]:
@@ -1131,7 +1132,7 @@ def search_hybrid_with_plan(
     exact_edition = edition if strict_filters else None
     pool = [
         i for i, chunk in enumerate(index.chunks)
-        if _matches_scope(chunk, requirements, exact_solver, exact_edition)
+        if _matches_scope(chunk, requirements, exact_solver, exact_edition, original_scope)
     ]
     if not pool:
         return []
@@ -1183,6 +1184,7 @@ def search_corpus(
     solver: str | None = None,
     edition: str | None = None,
     strict_filters: bool = False,
+    original_scope=None,
     query_language: str = "auto",
     explicit_facets: Mapping[str, Any] | None = None,
     source_review_refs: Sequence[ArtifactRefV1 | Mapping[str, Any]] = (),
@@ -1212,6 +1214,7 @@ def search_corpus(
     hits = search_hybrid_with_plan(
         index, plan, embedder=rag.HashingEmbedder(), reranker=rag.LexicalReranker(),
         limit=limit, solver=target_solver, edition=target_edition, strict_filters=strict_filters,
+        original_scope=original_scope,
         cancel_event=cancel_proxy, deadline=deadline,
     )
     matched_specs = [chunk.corpus_chunk for chunk in hits]
@@ -1227,10 +1230,22 @@ def _search_scope(plan, solver, edition):
     return extract_query_scope(plan, {"solver": solver, "edition": edition})
 
 
-def _matches_scope(chunk: rag.Chunk, query_scope, exact_solver=None, exact_edition=None) -> bool:
+def _matches_scope(chunk: rag.Chunk, query_scope, exact_solver=None, exact_edition=None, original_scope=None) -> bool:
     requirements, edition_owners = query_scope
     scope = {normalize_solver(value) for value in (chunk.solver_scope or ((chunk.solver,) if chunk.solver else ()))}
     edition = chunk.corpus_chunk.edition if chunk.corpus_chunk is not None else None
+    if original_scope is not None:
+        # A rewritten query may narrow the original question but cannot widen it.
+        # Carry forward only the matching solver/edition pairs, even for a chunk
+        # tagged for multiple solvers that matches just one side of a comparison.
+        solver_ok, edition_ok, matched, _ = match_query_scope(*original_scope, scope, edition)
+        if not solver_ok or not edition_ok:
+            return False
+        requested = {normalize_solver(req.expected) for req in original_scope[0] if req.facet == "solver"}
+        if requested:
+            scope &= requested & matched
+            if not scope:
+                return False
     if exact_solver and exact_solver not in scope:
         return False
     if exact_edition and not editions_match(exact_edition, edition):

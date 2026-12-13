@@ -66,6 +66,7 @@ _QUOTE_POLICY = {
     **_POLICY, "schema_version": 2, "profile_id": QUOTE_PROFILE_ID,
     "quote_resolution": "unique_literal_in_candidate_v1",
     "reject_heading_only": True, "min_visible_codepoints": 2,
+    "equation_topic_evidence": "complete_literal_equation_line_or_code_v1",
     "prompt_sha256": hashlib.sha256(_QUOTE_INSTRUCTION.encode()).hexdigest(),
     "schema_sha256": hashlib.sha256(_QUOTE_SCHEMA.encode()).hexdigest(),
 }
@@ -111,7 +112,25 @@ def _resolve_quote(spec, span):
     span.update(text=quote, start=start, end=end)
 
 
-def _parse_result(raw, candidates, profile_id=PROFILE_ID):
+def _check_equation_support(check, candidates):
+    """For an equation request, a label alone cannot ground a displayed equality."""
+    quoted = {}
+    for span in check["quoted_spans"]:
+        quoted.setdefault(span["candidate_id"], []).append(span["text"])
+    for cid, quotes in quoted.items():
+        # Compare complete source lines or inline code, without interpreting the
+        # formula or claiming that it is physically correct for this question.
+        equations = []
+        for part in re.split(r"[\r\n`]", candidates[cid].text):
+            expression = part.strip().strip("$").rstrip(".,;。").strip()
+            left, separator, right = expression.partition("=")
+            if separator and any(c.isalnum() for c in left) and any(c.isalnum() for c in right):
+                equations.append(expression)
+        if equations and not any(eq in quote for eq in equations for quote in quotes):
+            raise ValueError("Missing full equation in supporting quotation")
+
+
+def _parse_result(raw, candidates, profile_id=PROFILE_ID, *, request=None):
     """Leave requirement, identity and range validation to the canonical decision builder."""
     from .provider_steps import _strict_loads
 
@@ -122,6 +141,10 @@ def _parse_result(raw, candidates, profile_id=PROFILE_ID):
         raise ValueError("Invalid assessment response")
     literal = profile_id == QUOTE_PROFILE_ID
     expected = {"candidate_id", "quote"} if literal else {"candidate_id", "start", "end"}
+    equation_topics = set()
+    if literal and request and re.search(r"\b(?:equations?|formulas?|formulae)\b|방정식|수식|등식",
+                                         request["question"], re.IGNORECASE):
+        equation_topics = {r["requirement_id"] for r in request["requirements"] if r["facet"] == "topic"}
     for check in result["checks"]:
         for span in check["quoted_spans"]:
             if not isinstance(span, dict) or set(span) != expected:
@@ -134,6 +157,8 @@ def _parse_result(raw, candidates, profile_id=PROFILE_ID):
                 breaks = spec.page_breaks or ()
                 span.update(page_start=spec.page_start + bisect_right(breaks, span["start"]),
                             page_end=spec.page_start + bisect_right(breaks, span["end"] - 1))
+        if equation_topics and check["requirement_id"] in equation_topics and check["relation"] == "satisfied":
+            _check_equation_support(check, candidates)
     return result
 
 
@@ -237,7 +262,7 @@ class RelevanceSession:
                 if not isinstance(raw, str) or _redact_secret_text(raw, secrets=secrets) != raw:
                     raise ValueError("Unsafe or invalid response")
                 event["response_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
-                result = _parse_result(raw, self.candidates, self.profile["profile_id"])
+                result = _parse_result(raw, self.candidates, self.profile["profile_id"], request=request)
                 # JSON may encode secrets or invalid Unicode with escape sequences.
                 decoded = canonical_json_bytes(result).decode()
                 if _redact_secret_text(decoded, secrets=secrets) != decoded:

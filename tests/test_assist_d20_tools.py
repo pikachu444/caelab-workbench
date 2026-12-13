@@ -1065,6 +1065,8 @@ def test_d20_legacy_entries_cannot_satisfy_an_unknown_edition(monkeypatch):
 @pytest.mark.parametrize("facet,other_solver,question,values", [
     ("solver", "radioss", "How does contact chatter differ between CalculiX and Radioss?",
      ("calculix", "radioss")),
+    ("solver", "both", "Compare CalculiX 2.22 and Radioss 2.23 contact chatter.",
+     ("calculix", "radioss")),
     ("edition", "calculix", "How does contact chatter differ between CalculiX 2.22 and CalculiX 2.23?",
      ("2.22", "2.23")),
 ])
@@ -1074,9 +1076,12 @@ def test_d20_comparison_preserves_both_sources_but_honours_each_tool_filter(
     data = json.loads(manifest.read_bytes())
     alternate = b"# Contact chatter\nContact chatter is absent in this test even with high penalty stiffness.\n"
     (manifest.parent / "alternate.md").write_bytes(alternate)
+    if other_solver == "both":
+        data["sources"][0]["solver_scope"] = ["calculix", "radioss"]
+    alternate_scope = ["calculix", "radioss"] if other_solver == "both" else [other_solver]
     data["sources"].append({
         **data["sources"][0], "source_id": "other-contact", "title": "Alternate test",
-        "edition": "2.23", "solver_scope": [other_solver], "local_relative_path": "alternate.md",
+        "edition": "2.23", "solver_scope": alternate_scope, "local_relative_path": "alternate.md",
         "sha256": hashlib.sha256(alternate).hexdigest(), "byte_length": len(alternate),
     })
     manifest.write_text(json.dumps(data), encoding="utf-8")
@@ -1084,8 +1089,9 @@ def test_d20_comparison_preserves_both_sources_but_honours_each_tool_filter(
     monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
     path = tmp_path / "discussion.json"
     discussions.create_discussion(path)
+    rewritten = "contact chatter" if other_solver == "both" else question
     calls = tuple(query_tools.ToolCallV1(f"c{i}", "knowledge_search",
-                                        {"query": question, facet: value, "limit": 1})
+                                        {"query": rewritten, facet: value, "limit": 1})
                   for i, value in enumerate(values))
     reply = "These reports differ [근거: unknown:invented]"
     provider = _ScriptedToolProvider([
@@ -1102,7 +1108,7 @@ def test_d20_comparison_preserves_both_sources_but_honours_each_tool_filter(
     results = [json.loads(m["content"]) for m in provider.seen_messages[1] if m["role"] == "tool"]
     assert len(results) == 2
     for call, result, source in zip(calls, results, ("calculix-contact", "other-contact"), strict=True):
-        assert result["call_id"] == call.call_id and result["data"]["query"] == question
+        assert result["call_id"] == call.call_id and result["data"]["query"] == rewritten
         hit, = result["data"]["hits"]
         assert hit["source_id"] == source
         assert hit["citation_tag"] in {entry["citation_tag"] for entry in records}
@@ -1240,6 +1246,43 @@ def test_d20_literal_quote_uses_named_candidate_and_host_page_breaks_only():
         {"candidate_id": "a", "start": 0, "end": len(text), "text": text, "page_start": 3, "page_end": 4}]
     with pytest.raises(ValueError):
         relevance._parse_result(raw, specs, relevance.PROFILE_ID)
+
+
+@pytest.mark.parametrize("quote", ["Poisson 문제", "= f", "grad(u)) = f"])
+def test_d20_equation_question_cannot_be_supported_by_an_unmarked_label_or_fragment(
+        tmp_path, monkeypatch, quote):
+    sample = Path(__file__).resolve().parents[1] / "docs/tutorials/assets/poisson"
+    built = tmp_path / "corpus"
+    corpus.build_corpus(sample / "manifest.json", output_root=built)
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    path = tmp_path / "discussion.json"
+    discussions.create_discussion(path)
+    provider = _PromptAssessor(lambda req: json.dumps(_quote_reply(req, quote)))
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path, "What is the Poisson equation?", retrieval_assessment_profile_ref=_assessment_ref(2))
+    assert turn["status"] == "completed" and turn["budget_used"]["rounds"] == len(provider.prompts) == 2
+    decision, = turn["retrieval_decisions"]
+    assert decision["status"] == "insufficient"
+    assert "RETRIEVAL_ASSESSMENT_INVALID_RESPONSE" in decision["missing_evidence"]
+    assert not turn["capability_limits"]["semantic_relevance_assessed"]
+    assert not discussions.discussion_issues(path)
+
+
+def test_d20_formula_on_first_line_and_distinct_solver_quote():
+    from caelab.assist import relevance
+
+    request = {"question": "솔버의 하중 수식은 무엇인가요?", "candidates": [{"candidate_id": "a"}],
+               "requirements": [{"requirement_id": "topic", "facet": "topic"},
+                                {"requirement_id": "solver", "facet": "solver"}]}
+    spec = SimpleNamespace(text="F = ma\nFor CalculiX use SI units.", section_path=("Dynamics",), page_start=None)
+    result = _quote_reply(request, "F = ma")
+    result["checks"][1]["quoted_spans"][0]["quote"] = "CalculiX"
+    parsed = relevance._parse_result(json.dumps(result), {"a": spec}, relevance.QUOTE_PROFILE_ID, request=request)
+    assert parsed["checks"][0]["quoted_spans"][0]["start"] == 0
+    assert parsed["checks"][1]["quoted_spans"][0]["text"] == "CalculiX"
+    result["checks"][0]["quoted_spans"][0]["quote"] = "For CalculiX use SI units."
+    with pytest.raises(ValueError):
+        relevance._parse_result(json.dumps(result), {"a": spec}, relevance.QUOTE_PROFILE_ID, request=request)
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -1524,11 +1567,74 @@ def test_d20_assessment_and_answer_share_round_limit(tmp_path, monkeypatch, vers
     assert not discussions.discussion_issues(path)
 
 
+@pytest.mark.parametrize("original,filters,missing", [
+    ("Radioss TYPE7 contact", {"solver": "calculix"}, "SOLVER_MISMATCH"),
+    ("Radioss TYPE7 contact", {}, "SOLVER_MISMATCH"),
+    ("CalculiX 2.23 penalty contact", {"solver": "calculix"}, "EDITION_COVERAGE_INSUFFICIENT"),
+    ("CalculiX 2.23 penalty contact", {"edition": "2.22"}, "EDITION_COVERAGE_INSUFFICIENT"),
+    ("Compare CalculiX 2.23 and Radioss 2.22 contact", {"solver": "calculix", "edition": "2.22"},
+     "EDITION_COVERAGE_INSUFFICIENT"),
+])
+def test_d20_supplemental_search_cannot_expand_original_solver_edition_pairs(
+        tmp_path, monkeypatch, original, filters, missing):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=2)
+    index, _ = corpus.load_corpus_bundle(tmp_path / "corpus_idx")
+    hidden = index.chunks[0].corpus_chunk
+    call = query_tools.ToolCallV1("cross", "knowledge.search", {"query": "penalty contact", **filters})
+    provider = _ScriptedToolProvider([
+        provider_steps.ProviderStep(assistant_message={"role": "assistant"}, tool_calls=(call,)),
+        provider_steps.ProviderStep(assistant_message={}, final_text=f"Claim [근거: {hidden.citation}]"),
+    ])
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path, original, retrieval_assessment_profile_ref=ref)
+    assert turn["status"] == "completed" and turn["budget_used"]["rounds"] == 2
+    assert turn["budget_used"]["assessment_calls"] == 0 and turn["budget_used"]["tool_calls"] == 1
+    assert not turn["provided_materials"]
+    assert turn["citations"] == {"shown_ids": [], "unverified": [hidden.citation], "verified": []}
+    assert missing in turn["retrieval_decisions"][0]["missing_evidence"]
+    tool = json.loads(provider.seen_messages[1][-1]["content"])
+    assert not tool["evidence_refs"] and not tool["data"]["hits"]
+    assert all(hidden.text not in (msg.get("content") or "") for batch in provider.seen_messages for msg in batch)
+    assert discussions.load_discussion(path)["turns"][-1] == turn
+    assert not discussions.discussion_issues(path)
+
+
+@pytest.mark.parametrize("source_id", ["solver.manual", "해석기.매뉴얼", "legacy-source"])
+def test_d20_citation_tags_round_trip_exact_unicode_and_punctuation(tmp_path, monkeypatch, source_id):
+    built, manifest = _make_sample_corpus(tmp_path, approved=True)
+    data = json.loads(manifest.read_bytes())
+    data["sources"][0]["source_id"] = source_id
+    manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    corpus.build_corpus(manifest, output_root=built)
+    index, _ = corpus.load_corpus_bundle(built)
+    cid = index.chunks[0].corpus_chunk.citation
+    unknown = f"{source_id}:missing.조각"
+    reply = f"Claim [근거: {cid}] [근거: {unknown}]"
+    provider = _ScriptedToolProvider([provider_steps.ProviderStep(assistant_message={}, final_text=reply)])
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    path = tmp_path / "discussion.json"
+    discussions.create_discussion(path)
+    turn = _ask_theory(path)
+    assert turn["status"] == "completed" and f"[근거: {cid}]" in provider.seen_messages[0][1]["content"]
+    assert turn["citations"] == {"shown_ids": [cid], "verified": [cid], "unverified": [unknown]}
+    assert turn["claims"][0]["citation_ids"] == [cid] and turn["claims"][0]["support"] == "not_assessed"
+    assert not discussions.discussion_issues(path)
+
+
+def _initial_search_miss(monkeypatch):
+    # Isolate recovery from an empty initial ranking. The real tool still searches
+    # the pinned corpus and must not rely on a cross-solver leak to obtain a hit.
+    monkeypatch.setattr(experts, "search_knowledge_result",
+                        lambda *a, **kw: experts.KnowledgeSearchResult("no_material", []))
+
+
 @pytest.mark.parametrize("empty_searches", [0, 2])
 def test_d20_judges_new_tool_results_against_original_question_and_reserves_answer(
         tmp_path, monkeypatch, empty_searches):
     path, ref = _assessment_setup(tmp_path, monkeypatch)
-    original = "Radioss TYPE7 contact"
+    _initial_search_miss(monkeypatch)
+    original = "What is penalty stiffness?"
     requests = []
 
     class Provider(_ScriptedToolProvider):
@@ -1558,7 +1664,7 @@ def test_d20_judges_new_tool_results_against_original_question_and_reserves_answ
         assert "RETRIEVAL_ASSESSMENT_BUDGET_EXHAUSTED" in decision["missing_evidence"]
     else:
         assert json.loads(requests[1][1]["content"])["question"] == original
-        assert "SOLVER_MISMATCH" in decision["missing_evidence"]
+        assert "LANGUAGE_COVERAGE_UNVERIFIED" in decision["missing_evidence"]
     assert not discussions.discussion_issues(path)
 
 
@@ -1623,6 +1729,7 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
     import threading
 
     path, ref = _assessment_setup(tmp_path, monkeypatch)
+    _initial_search_miss(monkeypatch)
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     calls = []
 
@@ -1648,7 +1755,7 @@ def test_d20_interrupt_after_tool_preserves_dispatch_and_never_commits_late_asse
     monkeypatch.setattr(discussions, "PROVIDER_TIMEOUT_SECONDS", 0.5)
     assets = tmp_path / "assets"
     try:
-        turn = _ask_theory(path, "Radioss TYPE7 contact", retrieval_assessment_profile_ref=ref, check_cancelled=cancel)
+        turn = _ask_theory(path, "CalculiX 2.22 contact", retrieval_assessment_profile_ref=ref, check_cancelled=cancel)
         assert entered.is_set() and turn["status"] == stop and not turn["reply"]
         assert turn["budget_used"]["tool_calls"] == turn["budget_used"]["assessment_calls"] == 1
         assert turn["budget_used"]["rounds"] == 2

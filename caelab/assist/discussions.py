@@ -28,7 +28,7 @@ from .contracts import (
     build_role_read_policy,
 )
 from .knowledge import extract_citations, pin_knowledge_index, verify_citations
-from .query_language import build_retrieval_decision, prepare_query
+from .query_language import build_retrieval_decision, extract_query_scope, prepare_query
 
 REQUEST_TIMEOUT_SECONDS = 85.0  # backward compatibility alias for administrative wait boundary
 PREPARATION_TIMEOUT_SECONDS = 20.0  # policy default budget for verification, availability, and prompt building
@@ -1467,6 +1467,7 @@ def ask_discussion(path, question, *, evidence_id: str | None = None, template_i
                         corpus_root=corpus_dir,
                         corpus_revision=context["corpus_revision"],
                         pinned_index=pinned,
+                        original_scope=extract_query_scope(used_plan, facets_arg) if k_res is not None else None,
                     )
                     system_prompt = (
                         f"당신은 CAE {template.name} 전문가입니다 ({template.instructions}). "
