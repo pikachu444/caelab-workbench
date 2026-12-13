@@ -20,10 +20,19 @@ def test_windows_product_ci_runs_offscreen_and_checks_deep_paths():
     assert 0 < windows["timeout-minutes"] <= 45
     assert workflow["env"]["QT_QPA_PLATFORM"] == "offscreen"
     assert float(windows["env"]["CAELAB_TEST_TIMEOUT_SCALE"]) >= 1.0
+    for backend in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert windows["env"][backend] == "1"
 
     commands = [step["run"] for step in windows["steps"] if "run" in step]
     regression, = (cmd for cmd in commands if "python -m pytest" in cmd)
-    assert "-o faulthandler_timeout=120" in regression
+    assert "-n 4 --dist loadfile" in regression
+    assert "-o faulthandler_timeout=${{ matrix.dump_after }}" in regression
+    cases = windows["strategy"]["matrix"]["include"]
+    assert len(cases) == len(expected_python)
+    delays = {entry["python"]: entry["dump_after"] for entry in cases}
+    assert delays == {"3.11": 900, "3.12": 120, "3.13": 120}
+    # Four consecutive waits belong to the same Prony workflow test.
+    assert delays["3.11"] > (30 + 240 + 60 + 60) * float(windows["env"]["CAELAB_TEST_TIMEOUT_SCALE"])
     deep_job = jobs["windows-deep-paths"]
     assert deep_job["runs-on"] == "windows-latest"
     assert 0 < deep_job["timeout-minutes"] <= 25

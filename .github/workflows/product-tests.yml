@@ -73,10 +73,18 @@ jobs:
     env:
       PYTHONUTF8: "1"
       CAELAB_TEST_TIMEOUT_SCALE: "2.0"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13"]
+        # A 3.11 worker crashed mid-dump during normal Prony work. Keep the
+        # delayed trace outside its cumulative 780 s of allowed GUI waits.
+        include:
+          - {python: "3.11", dump_after: 900}
+          - {python: "3.12", dump_after: 120}
+          - {python: "3.13", dump_after: 120}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -116,7 +124,7 @@ jobs:
         run: |
           python -c "import scipy, sklearn, pymoo, SALib, vtk; from PySide6.QtWidgets import QApplication, QLabel; app = QApplication([]); assert app.platformName() == 'offscreen'; label = QLabel(); label.setText('offscreen'); app.processEvents()"
       - name: Run full product regression
-        run: python -m pytest -q -ra -n 4 --dist loadfile -o faulthandler_timeout=120
+        run: python -m pytest -q -ra -n 4 --dist loadfile -o faulthandler_timeout=${{ matrix.dump_after }}
 
   windows-deep-paths:
     name: Windows 118-character study paths / Python 3.13
