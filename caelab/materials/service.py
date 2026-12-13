@@ -3662,8 +3662,9 @@ class CalibrationStudyService:
                 # not proof the original request failed.
                 if not recovery and (error.code in {"REVISION_MISMATCH", "UNSUPPORTED_ATOMIC_APPLY",
                                                       "UNSUPPORTED_UNIT", "INVALID_CONFIGURATION"}
-                                     or error.details.get("remote_code") in
-                                     {"invalid_handle", "owner_busy", "server_busy", "authentication_failed"}):
+                                     or error.details.get("remote_code", error.code) in
+                                     {"invalid_handle", "invalid_request", "method_not_found", "draft_pending",
+                                      "owner_busy", "server_busy", "authentication_failed"}):
                     self._finish_apply(attempt, None)
                     raise
                 raise attempt.unknown() from None
