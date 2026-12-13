@@ -11,7 +11,8 @@ import stat
 from typing import Any
 from uuid import UUID, uuid4
 
-from caelab.materials.registry import MaterialStudyError
+from caelab.artifact_refs import _to_plain_json
+from caelab.materials.registry import ApplyPlan, ApplyReceipt, MaterialStudyError
 
 __all__ = [
     "DESCRIPTOR_FORMAT",
@@ -111,6 +112,60 @@ def _read_frame(stream: Any, limit: int) -> bytes:
     if not frame or not frame.endswith(b"\n"):
         raise MaterialStudyError("INTEGRATION_FAILED", "prep_live", {"reason": "INCOMPLETE_LIVE_MESSAGE"})
     return frame[:-1]
+
+
+def commit_parameters(plan: ApplyPlan) -> dict[str, Any]:
+    """Bind the exact single-card preview, including Prep's nested provenance."""
+    hashes = _to_plain_json(plan.candidate_hashes)
+    card = plan.target.get("object_id", "card_sha256")
+    if (not isinstance(card, str) or not card or card == "provenance"
+            or hashes.get("provenance", plan.provenance) != plan.provenance
+            or set(hashes) - {"provenance"} != {card} or set(plan.baseline_hashes) != {card}
+            or any(not isinstance(sha, str) or len(sha) != 64 or set(sha) - set("0123456789abcdef")
+                   for sha in (plan.baseline_hashes[card], hashes[card]))):
+        raise MaterialStudyError("INTEGRATION_FAILED", "commit_apply", {"reason": "INVALID_CARD_PREVIEW"})
+    params = {"plan_id": plan.plan_id, "handle": dict(plan.handle), "candidate_hashes": hashes}
+    if "provenance" not in hashes:
+        params["provenance"] = dict(plan.provenance)
+    return params
+
+
+def checked_receipt(plan: ApplyPlan, result: Mapping[str, Any]) -> ApplyReceipt:
+    """Never synthesize a successful receipt from the requested values."""
+    expected = _to_plain_json(plan.candidate_hashes)
+    expected.pop("provenance", None)
+    after, command = result.get("handle_after"), result.get("command_id")
+    before = plan.handle
+    if (result.get("status") != "committed" or result.get("reason_codes") != []
+            or result.get("evaluation_digest") != plan.evaluation_digest
+            or result.get("provenance") != dict(plan.provenance)
+            or not expected or result.get("applied_hashes") != expected
+            or result.get("plan_id", plan.plan_id) != plan.plan_id
+            or not isinstance(after, dict) or set(after) != {"document_id", "document_epoch", "revision"}
+            or any(type(after[key]) is not type(before[key]) or after[key] != before[key]
+                   for key in ("document_id", "document_epoch"))):
+        raise ValueError("Unconfirmed material receipt")
+    revision = before["revision"]
+    if command is None:
+        # A legitimate no-op consumes a plan without issuing an Undo command.
+        if ("command_id" not in result or after != before or type(after["revision"]) is not type(revision)
+                or expected != dict(plan.baseline_hashes) or result.get("change") is not None):
+            raise ValueError("Unconfirmed material no-op")
+    elif (not isinstance(command, str) or not command.strip() or type(after["revision"]) is not type(revision)
+          or (type(revision) is int and (after["revision"] != revision + 1
+              or command != f"{before['document_epoch']}:{revision + 1}"))
+          or (isinstance(revision, str) and (not after["revision"] or after["revision"] == revision))):
+        raise ValueError("Unconfirmed material command")
+    change = result.get("change")
+    if change is not None and (
+        not isinstance(change, dict) or change.get("document_id") != after["document_id"]
+        or type(change.get("revision")) is not int or change["revision"] != after["revision"]
+        or change.get("kind") != "values" or change.get("object_ids") != list(expected)
+    ):
+        raise ValueError("Unconfirmed material change")
+    return ApplyReceipt(plan_id=plan.plan_id, evaluation_id=plan.evaluation_id, status=result["status"],
+                        applied_hashes=result["applied_hashes"], handle_after=after, command_id=command,
+                        evaluation_digest=result["evaluation_digest"], provenance=result["provenance"])
 
 
 class PrepLiveClient:
@@ -234,7 +289,9 @@ class PrepLiveClient:
             remote_code = str(err.get("code") or "INTEGRATION_FAILED")
             remote_msg = str(err.get("message") or remote_code)
             remote_details = dict(err.get("details")) if isinstance(err.get("details"), Mapping) else {}
-            remote_details.setdefault("remote_code", remote_code)
+            # The response envelope decides whether the command was refused;
+            # untyped diagnostic details must not override that decision.
+            remote_details["remote_code"] = remote_code
             remote_details.setdefault("reason", remote_msg)
             mapped_code = (
                 "UNSUPPORTED_ATOMIC_APPLY"
@@ -253,6 +310,34 @@ class PrepLiveClient:
 
     def describe(self) -> dict[str, Any]:
         return self.request("document.describe", stage="prep_live.describe")
+
+    @property
+    def server_id(self) -> str | None:
+        """The only public connection identity retained by a material study."""
+        return self._descriptor["server_id"] if self._descriptor is not None else None
+
+    def same_owner(self, other: PrepLiveClient) -> bool:
+        if self._descriptor is None:
+            return self._dispatch is other._dispatch
+        # A descriptor file can be replaced in place. Compare the actual
+        # endpoints and credentials in memory, never just a path or server ID.
+        return self._descriptor == other._descriptor
+
+    def can_recover_commit(self, handle: Mapping[str, Any]) -> bool:
+        """A replay must be harmless even when Prep has evicted the request.
+
+        A cache miss dispatches commit_apply as a *new* call. Only a newer
+        revision of the same document makes the original handle provably stale.
+        Equal revision may mean the original request never reached Prep.
+        """
+        if self.server_id is None or type(handle.get("revision")) is not int:
+            return False
+        description = self.describe()
+        current = description.get("handle")
+        return (description.get("server_id") == self.server_id and isinstance(current, Mapping)
+                and all(type(current.get(key)) is type(handle[key])
+                        and current[key] == handle[key] for key in ("document_id", "document_epoch"))
+                and type(current.get("revision")) is int and current["revision"] > handle["revision"])
 
     def list_material_cards(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         cards_res = self.request("document.cards", stage="prep_live.cards")

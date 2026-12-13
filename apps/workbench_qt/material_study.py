@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 import matplotlib
 
 from caelab.artifact_refs import ArtifactRefV1, validate_relative_artifact_path
@@ -413,6 +413,15 @@ _ENUM_CHOICE_KO = {
 }
 
 
+class _ResidualScaleSpin(QDoubleSpinBox):
+    """Keep small strain and stress scales editable without padding every decimal place."""
+
+    def textFromValue(self, value: float) -> str:
+        text = super().textFromValue(value)
+        point = self.locale().decimalPoint()
+        return text.rstrip("0").removesuffix(point) if point in text else text
+
+
 class ExperimentImportDialog(QDialog):
     """Schema-driven real CSV preview (<=100 rows) + explicit column/unit/split/condition dialog (C9/D18)."""
 
@@ -508,10 +517,20 @@ class ExperimentImportDialog(QDialog):
         self.val2_col_combo.addItems(headers)
         self.dep_unit_combo = _configure_combo(QComboBox())
 
-        self.scale_spin = QDoubleSpinBox()
-        self.scale_spin.setRange(1e-6, 1e9)
-        self.scale_spin.setDecimals(3)
+        self.scale_label = QLabel("잔차 척도")
+        self.scale_spin = _ResidualScaleSpin()
+        self.scale_spin.setDecimals(15)
+        self.scale_spin.setRange(1e-9, 1e15)
         self.scale_spin.setValue(100.0)
+        self._scale_unit = "MPa"
+        self.aux_scale_label = QLabel("횡방향 변형률 척도 (무차원)")
+        self.aux_scale_spin = _ResidualScaleSpin()
+        self.aux_scale_spin.setDecimals(9)
+        self.aux_scale_spin.setRange(1e-9, 1e9)
+        self.aux_scale_spin.setSingleStep(0.0001)
+        self.aux_scale_spin.setValue(0.001)
+        for spin in (self.scale_spin, self.aux_scale_spin):
+            spin.setToolTip("예측과 관측의 차이를 이 값으로 나눕니다. 시험 목적에 따라 조정하세요.")
 
         grid.addWidget(QLabel("시험 유형"), 0, 0)
         grid.addWidget(self.kind_combo, 0, 1)
@@ -531,7 +550,7 @@ class ExperimentImportDialog(QDialog):
         temp_row.addWidget(self.temp_spin, 1)
         temp_row.addWidget(self.temp_unit_combo)
         grid.addLayout(temp_row, 2, 1)
-        grid.addWidget(QLabel("잔차 척도 (Scale)"), 2, 2)
+        grid.addWidget(self.scale_label, 2, 2)
         grid.addWidget(self.scale_spin, 2, 3)
 
         grid.addWidget(QLabel("독립축 열"), 3, 0)
@@ -639,6 +658,10 @@ class ExperimentImportDialog(QDialog):
             self._extra_condition_widgets.append((fspec, w_info))
             col_slot += 2
 
+        grid.addWidget(self.aux_scale_label, row_cursor + 1, 2)
+        grid.addWidget(self.aux_scale_spin, row_cursor + 1, 3)
+        self.dep_unit_combo.currentIndexChanged.connect(self._sync_scales)
+        self.val2_col_combo.currentIndexChanged.connect(self._sync_scales)
         layout.addWidget(form_box)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -751,6 +774,29 @@ class ExperimentImportDialog(QDialog):
             self.val2_label.setText("(단일 채널)")
             self.val2_col_combo.setCurrentIndex(0)
             self.val2_col_combo.setEnabled(False)
+        self._sync_scales()
+
+    def _sync_scales(self) -> None:
+        definitions = self._current_preset().get("channels", ())
+        lateral = (len(definitions) > 1 and definitions[1].get("observable_id") == "transverse_strain"
+                   and self.val2_col_combo.currentIndex() > 0)
+        self.aux_scale_label.setVisible(lateral)
+        self.aux_scale_spin.setVisible(lateral)
+        unit = self.dep_unit_combo.currentData()
+        if unit is None:
+            return
+        quantity = definitions[0].get("quantity_kind", "stress") if definitions else "stress"
+        if quantity == "stress" and self._scale_unit:
+            target = QuantityUnitSpec(unit, quantity)
+            value = convert_values(self.scale_spin.value(), QuantityUnitSpec(self._scale_unit, quantity), target)
+            # Keep the same physical bounds and resolution (1e-9 Pa) on unit changes.
+            factor = convert_values(1., QuantityUnitSpec("Pa", quantity), target)
+            self.scale_spin.setDecimals(9 - int(round(math.log10(factor))))
+            self.scale_spin.setRange(1e-9 * factor, 1e24 * factor)
+            self.scale_spin.setValue(value)
+        self._scale_unit = unit if quantity == "stress" else None
+        label = "축 응력 척도" if lateral else "잔차 척도"
+        self.scale_label.setText(_unit_label(label, unit or "무차원"))
 
     def build_import_kwargs(self) -> dict[str, Any]:
         preset = self._current_preset()
@@ -852,7 +898,11 @@ class ExperimentImportDialog(QDialog):
             "conditions": conditions,
             "split": split,
             "replicate_group": self.rep_group_edit.text().strip(),
-            "scale": float(self.scale_spin.value()),
+            "scales": {
+                ch.observable_id: (self.aux_scale_spin.value() if ch.observable_id == "transverse_strain"
+                                   else self.scale_spin.value())
+                for ch in channels
+            },
             "sample_weights_policy": sample_policy,
             "acceptance_limit": limit,
         }
@@ -881,6 +931,10 @@ class NewStudyDialog(QDialog):
         for desc in self._registry.list_models():
             self.model_combo.addItem(f"{desc.name} ({desc.model_id})", desc.model_id)
 
+        # Preserve the original default, including when plugins change the order.
+        default = self.model_combo.findData("B-VIS-TRS-1")
+        if default >= 0:
+            self.model_combo.setCurrentIndex(default)
         form.addRow("연구 이름", self.name_edit)
         form.addRow("재료 모델", self.model_combo)
         layout.addLayout(form)
@@ -894,6 +948,18 @@ class NewStudyDialog(QDialog):
 
     def selected_study_spec(self) -> tuple[str, str]:
         return self.name_edit.text().strip(), str(self.model_combo.currentData())
+
+
+def choose_new_study(parent, *, project_name=None):
+    dialog = NewStudyDialog(parent)
+    if project_name is not None:
+        dialog.name_edit.setText(f"{project_name} 재료 연구")
+        buttons = dialog.findChild(QDialogButtonBox)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("연구 만들기")
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    name, model = dialog.selected_study_spec()
+    return (name, model) if name and dialog.model_combo.currentIndex() >= 0 else None
 
 
 class PrepMaterialApplyDialog(QDialog):
@@ -913,12 +979,20 @@ class PrepMaterialApplyDialog(QDialog):
         self._injected_connection = connection
         self.prepared_plan: ApplyPlan | None = None
         self.apply_receipt: ApplyReceipt | None = None
+        self.recovered = False
+        self._checking_receipt = False
+        self._pending_id = None
         self._current_handle: dict[str, Any] | None = None
 
         self.setWindowTitle("열린 전처리 문서에 물성 적용")
         self.resize(760, 560)
 
         layout = QVBoxLayout(self)
+        self.apply_history = _configure_combo(QComboBox())
+        self.apply_history.setObjectName("material_apply_history")
+        self.apply_history.setAccessibleName("선택한 평가의 적용 이력")
+        self.apply_history.currentIndexChanged.connect(self._show_history)
+        layout.addWidget(self.apply_history)
         conn_group = QGroupBox("CAELab Prep 실시간 연결 · 대상 물성 카드")
         conn_form = QGridLayout(conn_group)
 
@@ -960,6 +1034,7 @@ class PrepMaterialApplyDialog(QDialog):
 
         btn_row = QHBoxLayout()
         self.btn_prepare = QPushButton("변경 미리보기 생성")
+        self.btn_prepare.setEnabled(False)
         self.btn_prepare.clicked.connect(self.prepare_preview)
         self.btn_commit = QPushButton("문서에 원자 적용")
         self.btn_commit.setObjectName("primary")
@@ -974,11 +1049,83 @@ class PrepMaterialApplyDialog(QDialog):
         btn_row.addWidget(self.btn_close)
         layout.addLayout(btn_row)
 
-        if self._injected_connection is not None or self.descriptor_edit.text().strip():
-            try:
-                self.load_material_cards()
-            except Exception:
-                pass
+        self.descriptor_edit.textChanged.connect(self._connection_changed)
+        self._refresh_history()
+        if self.service.read_only:
+            self.setWindowTitle("전처리 문서 적용 이력")
+            conn_group.setEnabled(False)
+            self.btn_prepare.setEnabled(False)
+            self.btn_commit.setEnabled(False)
+        elif not self._checking_receipt and (self._injected_connection is not None or self.descriptor_edit.text().strip()):
+            self.load_material_cards()
+
+    def _refresh_history(self, selected=None) -> None:
+        rows = self.service.apply_history(self.evaluation_id)
+        self.apply_history.blockSignals(True)
+        self.apply_history.clear()
+        self.apply_history.addItem("적용 이력" if self.service.read_only else "적용 이력 · 새 변경 준비", None)
+        index = 0
+        for i, row in enumerate(rows, 1):
+            target = row.get("target") or {}
+            scope = target.get("native_scope") or target.get("material_id") or target.get("object_id") or "물성 카드"
+            if row.get("superseded_by"):
+                state = "후속 적용 있음 · 이전 결과 미확인"
+            elif row["status"] == "committed":
+                state = f"당시 개정 {(row.get('handle_after') or {}).get('revision', '—')} · {row.get('command_id') or '변경 없음'}"
+            else:
+                state = "적용 여부 미확인"
+                if not index and (selected is None or row["request_id"] == selected):
+                    index = i
+            self.apply_history.addItem(f"{scope} · {row.get('requested_at') or '—'} · {state}", row)
+        if self.service.read_only and rows and not index:
+            index = 1
+        self.apply_history.setCurrentIndex(index)
+        self.apply_history.setVisible(bool(rows))
+        self.apply_history.blockSignals(False)
+        if index:
+            self._show_history()
+
+    def _show_history(self) -> None:
+        row = self.apply_history.currentData()
+        self._checking_receipt = False
+        self._pending_id = None
+        self._clear_prepared_plan()
+        self.card_combo.clear()
+        self._current_handle = None
+        self.btn_prepare.setEnabled(False)
+        self.btn_commit.setText("문서에 원자 적용")
+        self.card_combo.setEnabled(row is None)
+        if row is None:
+            self.unit_summary_label.setText("현재 카드 값을 확인한 뒤 물성 카드를 다시 불러오세요.")
+            return
+        if row["status"] == "committed" or row.get("superseded_by"):
+            self.unit_summary_label.setText("저장된 적용 이력입니다. 현재 값은 전처리 문서에서 확인하세요.")
+            self.preview_edit.setPlainText(self.apply_history.currentText())
+            return
+        self._pending_id = row["request_id"]
+        self.prepared_plan = (None if self.service.read_only else
+                              self.service.pending_apply(self.evaluation_id, request_id=self._pending_id))
+        self._checking_receipt = True
+        self.btn_commit.setText("적용 영수증 다시 확인")
+        self.btn_commit.setEnabled(self.prepared_plan is not None)
+        self.btn_prepare.setEnabled(False)
+        self.card_combo.setEnabled(False)
+        scope = row["target"].get("native_scope") or row["target"].get("material_id", "")
+        self.unit_summary_label.setText(
+            f"적용 여부 미확인 · {scope} · {row['requested_at']}\n"
+            + ("읽기 전용 연구입니다. 현재 카드 값은 전처리 문서에서 확인하세요." if self.service.read_only else
+               "원래 연결에서 당시 영수증만 조회합니다. 현재 카드 값은 전처리 문서에서 확인하세요."
+               if self.prepared_plan else "원래 연결이 종료되어 영수증을 조회할 수 없습니다. 전처리 문서에서 카드 값을 확인하세요.")
+        )
+        changes = self.prepared_plan.changes_preview if self.prepared_plan else ()
+        self.preview_edit.setPlainText("\n".join(str(item.get("diff") or "") for item in changes))
+
+    def _connection_changed(self) -> None:
+        if not self._checking_receipt:
+            self._clear_prepared_plan()
+            self.card_combo.clear()
+            self._current_handle = None
+            self.btn_prepare.setEnabled(False)
 
     def _resolve_connection(self) -> Any:
         if self._injected_connection is not None:
@@ -997,10 +1144,23 @@ class PrepMaterialApplyDialog(QDialog):
             self.load_material_cards()
 
     def _clear_prepared_plan(self) -> None:
+        if self._checking_receipt:
+            return
         self.prepared_plan = None
         self.btn_commit.setEnabled(False)
+        self.preview_edit.clear()
 
     def load_material_cards(self) -> bool:
+        if self.service.read_only:
+            return False
+        if self.service.pending_apply_status(self.evaluation_id):
+            answer = QMessageBox.question(
+                self, "이전 적용 여부 미확인",
+                "전처리 문서에서 현재 카드 값을 확인했습니까? 새 변경을 준비하려면 카드를 다시 불러오세요.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
         try:
             conn = self._resolve_connection()
             client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
@@ -1009,6 +1169,10 @@ class PrepMaterialApplyDialog(QDialog):
             QMessageBox.warning(self, "전처리 세션 연결 실패", _human_error(exc))
             return False
 
+        self.apply_history.setCurrentIndex(0)
+        self._checking_receipt = False
+        self.btn_commit.setText("문서에 원자 적용")
+        self.card_combo.setEnabled(True)
         self._current_handle = handle
         self.card_combo.blockSignals(True)
         self.card_combo.clear()
@@ -1032,6 +1196,8 @@ class PrepMaterialApplyDialog(QDialog):
         return True
 
     def prepare_preview(self) -> bool:
+        if self.service.read_only or self._checking_receipt:
+            return False
         ref = self.card_combo.currentData()
         if not isinstance(ref, Mapping):
             QMessageBox.warning(self, "대상 카드 선택 필요", "적용할 전처리 물성 카드를 먼저 선택하세요.")
@@ -1065,19 +1231,30 @@ class PrepMaterialApplyDialog(QDialog):
         return True
 
     def commit_prepared(self) -> bool:
-        if self.prepared_plan is None:
+        if self.service.read_only or self.prepared_plan is None or self.apply_receipt is not None:
             return False
         try:
-            conn = self._resolve_connection()
-            receipt = self.service.commit_apply(
-                self.prepared_plan,
-                expected_revision=self.service.snapshot().document_revision,
-                connection=conn,
-            )
+            revision = self.service.snapshot().document_revision
+            if self._checking_receipt:
+                receipt = self.service.recover_apply_receipt(self.prepared_plan, expected_revision=revision)
+            else:
+                receipt = self.service.commit_apply(
+                    self.prepared_plan, expected_revision=revision, connection=self._resolve_connection(),
+                )
         except Exception as exc:
-            QMessageBox.warning(self, "전처리 문서 적용 실패", _human_error(exc))
+            details = exc.details if isinstance(exc, MaterialStudyError) else {}
+            if self._checking_receipt or details.get("reason") == "unknown_after_disconnect":
+                self._refresh_history(self._pending_id or details.get("request_id"))
+                QMessageBox.warning(self, "적용 여부 미확인", self.unit_summary_label.text())
+            elif details.get("remote_code") == "draft_pending":
+                QMessageBox.warning(self, "전처리 문서에 편집 중인 내용이 있습니다",
+                                    "전처리 문서의 편집 내용을 반영하거나 취소한 뒤 다시 미리보기를 만드세요.")
+                self._clear_prepared_plan()
+            else:
+                QMessageBox.warning(self, "전처리 문서 적용 실패", _human_error(exc))
             return False
 
+        self.recovered = self._checking_receipt
         self.apply_receipt = receipt
         self.accept()
         return True
@@ -1591,10 +1768,15 @@ class MaterialStudyWindow(QMainWindow):
         self.act_export.setEnabled(exp_ok)
         self.btn_export.setEnabled(exp_ok)
 
-        apply_ok = (not busy) and (not ro) and has_eval and supports_apply
+        history_only = ro and has_eval and bool(self.service.apply_history(self._active_eval_artifact.evaluation_id))
+        apply_ok = not busy and (history_only or (not ro and has_eval and supports_apply))
+        apply_label = "전처리 문서 적용 이력…" if ro else "전처리 문서 적용…"
+        self.act_apply_prep.setText(apply_label)
+        self.btn_apply_prep.setText(apply_label)
         self.act_apply_prep.setEnabled(apply_ok)
         self.btn_apply_prep.setEnabled(apply_ok)
         apply_tip = (
+            "선택한 평가에 저장된 영수증과 미확인 요청을 읽습니다." if ro else
             "보정된 물성 값을 열린 CAELab Prep 문서 카드에 미리보기 후 원자적으로 적용합니다."
             if supports_apply
             else "현재 재료 모델은 열린 전처리 문서 직접 적용을 지원하지 않습니다."
@@ -1673,7 +1855,7 @@ class MaterialStudyWindow(QMainWindow):
             child.setData(0, Qt.ItemDataRole.UserRole, ("experiment", exp.experiment_id))
             e_root.addChild(child)
 
-        p_root = _root(f"매개변수 ({len(params)})", "section", "parameters")
+        p_root = _root(f"매개변수 초기값 ({len(params)})", "section", "parameters")
         for p in params:
             value = " ".join(s for s in (f"{p.default:g}" if p.default is not None else "—", p.unit) if s)
             label = f"{p.id} = {value} ({_ROLE_KO[p.role]})"
@@ -2093,6 +2275,7 @@ class MaterialStudyWindow(QMainWindow):
                 self._selected_eval_id = item.data(Qt.ItemDataRole.UserRole)
                 self._load_selected_evaluation()
                 self._populate_experiment_preview()
+                self._sync_actions()
 
     def _load_selected_evaluation(self) -> None:
         eid = self._selected_eval_id
@@ -2187,9 +2370,19 @@ class MaterialStudyWindow(QMainWindow):
         for exp in experiments:
             temp = exp.conditions.get("temperature_K")
             t_txt = f" · {temp:.2f} K" if isinstance(temp, (int, float)) else ""
-            self.plot_selector.addItem(
-                f"{_experiment_label(exp)} · {_ko_split(exp.split)}{t_txt}", ("exp", exp.experiment_id)
-            )
+            label = f"{_experiment_label(exp)} · {_ko_split(exp.split)}{t_txt}"
+            allowed = self._holdout_channels(self._active_eval_artifact, exp.experiment_id) if exp.split == "holdout" else None
+            channels = [c for c in exp.channels if allowed is None or c.observable_id in allowed]
+            families = {"dma" if ch.observable_id in _DMA_OBSERVABLES else ch.observable.quantity_kind
+                        for ch in channels}
+            if len(families) > 1:
+                for channel in channels:
+                    self.plot_selector.addItem(
+                        f"{label} · {_ko_observable(channel.observable_id)}",
+                        ("channel", exp.experiment_id, channel.observable_id),
+                    )
+            else:
+                self.plot_selector.addItem(label, ("exp", exp.experiment_id))
         for idx in range(self.plot_selector.count()):
             if self.plot_selector.itemData(idx) == current:
                 self.plot_selector.setCurrentIndex(idx)
@@ -2206,7 +2399,7 @@ class MaterialStudyWindow(QMainWindow):
         for ax in (self.ax_curve, self.ax_resid):
             ax.clear()
             ax.set_facecolor(bg)
-            ax.tick_params(colors=fg, labelsize=9)
+            ax.tick_params(which="both", colors=fg, labelsize=9)
             ax.xaxis.label.set_color(fg)
             ax.yaxis.label.set_color(fg)
             ax.title.set_color(fg)
@@ -2239,9 +2432,14 @@ class MaterialStudyWindow(QMainWindow):
         use_log_x = True
         plotted_residual = False
 
-        for exp in self.service.experiments():
+        experiments = self.service.experiments()
+        repeats = defaultdict(int)
+        for exp in experiments:
+            if exp.split != "holdout" or self._holdout_channels(art, exp.experiment_id):
+                repeats[exp.split, exp.conditions.get("temperature_K")] += 1
+        for exp in experiments:
             eid, split = exp.experiment_id, exp.split
-            if selected is None or (selected[0] == "exp" and selected[1] != eid):
+            if selected is None or (selected[0] in {"exp", "channel"} and selected[1] != eid):
                 continue
             allowed = self._holdout_channels(art, eid) if split == "holdout" else None
             if allowed is not None and not allowed:
@@ -2251,8 +2449,12 @@ class MaterialStudyWindow(QMainWindow):
             split_counts[split] += 1
             temp = exp.conditions.get("temperature_K")
             temp_label = f"{temp:.2f} K" if isinstance(temp, (int, float)) else _experiment_label(exp)
+            if isinstance(temp, (int, float)) and repeats[split, temp] > 1:
+                temp_label = f"{temp_label} · {_experiment_label(exp)}"
             for ch_idx, ch in enumerate(exp.channels):
                 obs_id = ch.observable_id
+                if selected[0] == "channel" and selected[2] != obs_id:
+                    continue
                 if allowed is not None and obs_id not in allowed:
                     continue
                 if selected == ("family", "dma") and obs_id not in _DMA_OBSERVABLES:
@@ -2310,7 +2512,8 @@ class MaterialStudyWindow(QMainWindow):
                         plotted_residual = True
 
         if axis_x is not None:
-            x_name = {"frequency": "주파수", "angular_frequency": "각주파수", "time": "시간", "strain": "변형률"}.get(
+            x_name = {"frequency": "주파수", "angular_frequency": "각주파수", "time": "시간", "strain": "변형률",
+                      "axial_strain": "축 변형률", "shear_strain": "전단변형률"}.get(
                 axis_x.quantity_kind, "좌표"
             )
             curve_name = (
@@ -2321,9 +2524,14 @@ class MaterialStudyWindow(QMainWindow):
             self.ax_curve.set_ylabel(_unit_label(curve_name, axis_y_unit or ""))
             for ax in (self.ax_curve, self.ax_resid):
                 ax.set_xlabel(_unit_label(x_name, axis_x.unit))
-                if use_log_x:
+                if use_log_x and axis_x.quantity_kind in {"frequency", "angular_frequency", "time"}:
                     ax.set_xscale("log")
+                    low, high = ax.get_xlim()
+                    axis_span = math.log10(high) - math.log10(low)
+                    if axis_span < 1.5:
+                        ax.xaxis.set_major_locator(LogLocator(subs=(1., 2., 5.)))
                     ax.xaxis.set_major_formatter(FuncFormatter(_format_log_tick))
+                    ax.xaxis.set_minor_formatter(NullFormatter())
             if plotted_residual:
                 self.ax_resid.axhline(0.0, color=fg, linewidth=0.9, linestyle=":")
                 self.ax_resid.set_ylabel("정규화 잔차 (예측 − 관측) / 척도")
@@ -2587,16 +2795,17 @@ class MaterialStudyWindow(QMainWindow):
     def on_new_study(self) -> None:
         if self._busy_op is not None:
             return
-        name, ok = QInputDialog.getText(self, "새 재료 연구", "연구 이름:", text="새 점탄성 재료 보정")
-        if not ok or not name.strip():
+        selected = choose_new_study(self)
+        if selected is None:
             return
+        name, model = selected
         dest, _ = QFileDialog.getSaveFileName(self, "새 연구 파일 위치", "material_study.caemat.json", "재료 연구 (*.caemat.json)")
         if not dest:
             return
         if not dest.endswith(".caemat.json"):
             dest = dest.removesuffix(".json") + ".caemat.json"
         try:
-            new_svc = CalibrationStudyService.create(dest, name=name.strip(), model="B-VIS-TRS-1", adapter="1.0.0")
+            new_svc = CalibrationStudyService.create(dest, name=name, model=model)
             self.service.close()
             self.service = new_svc
             self._generation += 1
@@ -2720,7 +2929,7 @@ class MaterialStudyWindow(QMainWindow):
                         experiment_id=rec.experiment_id,
                         observable_id=ch.observable_id,
                         split=kw["split"],
-                        scale=kw["scale"],
+                        scale=kw["scales"][ch.observable_id],
                         weight=ch_w,
                         required_for_fit=(kw["split"] == "train"),
                         required_for_validation=(kw["split"] in ("validation", "holdout")),
@@ -2863,7 +3072,7 @@ class MaterialStudyWindow(QMainWindow):
         desc = self.service._descriptor()
         adapter = self.service._adapter_or_none()
         cap = adapter.capabilities(desc, None) if adapter else None
-        if not (cap and cap.supports_apply):
+        if not self.service.read_only and not (cap and cap.supports_apply):
             QMessageBox.information(
                 self,
                 "열린 문서 적용 미지원",
@@ -2871,11 +3080,18 @@ class MaterialStudyWindow(QMainWindow):
             )
             return
         dlg = PrepMaterialApplyDialog(self.service, self._active_eval_artifact.evaluation_id, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            cmd = dlg.apply_receipt.command_id if dlg.apply_receipt is not None else None
-            msg = f"열린 전처리 문서에 보정 물성을 적용했습니다. ({cmd})" if cmd else "열린 전처리 문서에 보정 물성을 적용했습니다."
-            self.status_bar.showMessage(msg, 5000)
-            self._refresh_all()
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        self._refresh_all()
+        if accepted and dlg.apply_receipt is not None:
+            receipt = dlg.apply_receipt
+            if dlg.recovered:
+                msg = (f"이전 적용 영수증을 확인했습니다(개정 {receipt.handle_after.get('revision')}). "
+                       "현재 값은 전처리 문서에서 확인하세요.")
+            else:
+                msg = "열린 전처리 문서에 보정 물성을 적용했습니다."
+            self.status_bar.showMessage(msg + (f" ({receipt.command_id})" if receipt.command_id else ""), 8000)
+        elif self.service.pending_apply_status(dlg.evaluation_id):
+            self.status_bar.showMessage("전처리 문서 적용 여부가 확인되지 않았습니다. 카드 값을 확인하세요.")
 
     def on_show_provenance(self) -> None:
         dlg = QDialog(self)
