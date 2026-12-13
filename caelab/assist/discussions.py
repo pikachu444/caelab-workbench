@@ -723,7 +723,7 @@ def _verify_legacy_materials(document, turn, context, stored_chunks):
         raise ValueError("evidence_pack 첨부 근거 또는 추적 자료와 발언 불일치")
 
 
-def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
+def _turn_artifact_issues(document, turn, asset_root, *, contents=None, check_cancelled=None):
     refs_present = any(turn.get(key) is not None for key in _REQUEST_ARTIFACT_KEYS)
     completed = turn.get("status") == "completed"
     # V1 and legacy reference-free case turns predate immutable request artifacts.
@@ -879,6 +879,7 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
                     asset_root, turn_id, manifest, shown=stored_chunks, role_policy=context["role_policy"],
                     context_hash=(context.get("initial_request_context_ref") or context_ref)["sha256"],
                     index_sha256=context["index_sha256"], corpus_revision=context["corpus_revision"],
+                    check_cancelled=check_cancelled,
                 )
                 if contents is not None:
                     contents["literature_citations"] = resolved
@@ -900,13 +901,13 @@ def _turn_artifact_issues(document, turn, asset_root, *, contents=None):
     return issues
 
 
-def verified_turn_trace(document, turn, asset_root):
+def verified_turn_trace(document, turn, asset_root, *, check_cancelled=None):
     """Return verified trace data. Collected literature includes unsent sources.
 
     Only 'chunks' denotes excerpts delivered to answer calls on versioned turns.
     """
     contents = {}
-    issues = _turn_artifact_issues(document, turn, asset_root, contents=contents)
+    issues = _turn_artifact_issues(document, turn, asset_root, contents=contents, check_cancelled=check_cancelled)
     if issues:
         raise ValueError("\n".join(issues))
     return contents
