@@ -457,6 +457,61 @@ def filter_tool_declarations(
     ]
 
 
+def field_tool_result(numeric, projection_id, *, call_id, operator, op_id, cap, provenance, elapsed_ms):
+    """Project the same verified samples for dispatch and for saved-source checks."""
+    audit = numeric.operator_provenance
+    values = list((numeric.values or ())[:cap])
+    truncated = len(numeric.values or ()) > cap
+    prov = dict(provenance)
+    prov["units"] = dict(numeric.ref.units)
+    prov["basis"] = dict(numeric.ref.basis)
+    prov["measure"] = numeric.ref.measure
+
+    trace = {
+        "dataset_id": numeric.ref.dataset_id,
+        "projection_id": projection_id,
+        "operation_id": op_id,
+        "frame_id": numeric.ref.frame_id,
+        "field_id": numeric.ref.field_id,
+        "result_ref_sha256": audit["requested_ref_sha256"],
+        **{key: audit[key] for key in ("frame_index", "step", "increment", "native_value", "coordinate_kind",
+                                       "analysis_type", "frd_sha256", "vtu_sha256", "job_sha256",
+                                       "base_ref_sha256", "requested_ref_sha256")},
+    }
+    data = {
+        **trace, "dataset_kind": "field",
+        "component": numeric.ref.component,
+        "operator": operator,
+        "operator_version": audit["version"],
+        "status": numeric.status,
+        "reason_codes": list(numeric.reason_codes),
+        "warnings": list(numeric.warnings),
+        "units": dict(numeric.ref.units),
+        "basis": dict(numeric.ref.basis),
+        "measure": numeric.ref.measure,
+        "fit": False,
+        "counts": dict(numeric.counts),
+        "values": values,
+        "entity_ids": list(audit["entity_ids"][:cap]),
+        "validity": [value is not None for value in values],
+        "sample_coordinates": [],
+    }
+    return ToolResultV1(
+        call_id=call_id,
+        status="partial" if truncated else "ok",
+        data=data,
+        error=None,
+        evidence_refs=[{"kind": "result_ref", **trace}],
+        provenance=prov,
+        limits={
+            "truncated": truncated,
+            "valid_count": numeric.counts["valid"],
+            "total_count": numeric.counts["total"],
+        },
+        elapsed_ms=elapsed_ms,
+    )
+
+
 class QueryToolDispatcher:
     """Policy-enforcing, provenance-preserving host dispatcher for cae-read-v1 tools."""
 
@@ -1147,63 +1202,18 @@ class QueryToolDispatcher:
             projections=self.role_policy.allowed_result_projections, operation_id=op_id, check=check,
         )
         numeric, base, projection_id = projection
-        audit = numeric.operator_provenance
-        values = list((numeric.values or ())[:cap])
-        truncated = len(numeric.values or ()) > cap
-        prov = self._base_provenance()
-        prov["units"] = dict(numeric.ref.units)
-        prov["basis"] = dict(numeric.ref.basis)
-        prov["measure"] = numeric.ref.measure
-
-        trace = {
-            "dataset_id": numeric.ref.dataset_id,
-            "projection_id": projection_id,
-            "operation_id": op_id,
-            "frame_id": numeric.ref.frame_id,
-            "field_id": numeric.ref.field_id,
-            "result_ref_sha256": audit["requested_ref_sha256"],
-            **{key: audit[key] for key in ("frame_index", "step", "increment", "native_value", "coordinate_kind",
-                                           "analysis_type", "frd_sha256", "vtu_sha256", "job_sha256",
-                                           "base_ref_sha256", "requested_ref_sha256")},
-        }
-        data = {
-            **trace, "dataset_kind": "field",
-            "component": numeric.ref.component,
-            "operator": operator,
-            "operator_version": audit["version"],
-            "status": numeric.status,
-            "reason_codes": list(numeric.reason_codes),
-            "warnings": list(numeric.warnings),
-            "units": dict(numeric.ref.units),
-            "basis": dict(numeric.ref.basis),
-            "measure": numeric.ref.measure,
-            "fit": False,
-            "counts": dict(numeric.counts),
-            "values": values,
-            "entity_ids": list(audit["entity_ids"][:cap]),
-            "validity": [value is not None for value in values],
-            "sample_coordinates": [],
-        }
-        result = ToolResultV1(
-            call_id=call.call_id,
-            status="partial" if truncated else "ok",
-            data=data,
-            error=None,
-            evidence_refs=[{"kind": "result_ref", **trace}],
-            provenance=prov,
-            limits={
-                "truncated": truncated,
-                "valid_count": numeric.counts["valid"],
-                "total_count": numeric.counts["total"],
-            },
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        result = field_tool_result(
+            numeric, projection_id, call_id=call.call_id, operator=operator, op_id=op_id, cap=cap,
+            provenance=self._base_provenance(), elapsed_ms=(time.monotonic() - started) * 1000.0,
         )
+        data = result.data
+        audit = numeric.operator_provenance
         # A single returned value can also be an aggregate, a masked sample
         # or the first row of a longer selection. Keep only explicit node reads.
         ids = selection.get("ids", [])
         if (op_id is None and projection_id == "selected-node-vector-v1" and base.field_id == "DISP"
                 and operator in ("values", "identity") and len(ids) == 1 and data["entity_ids"] == ids
-                and not truncated and data["validity"] == [True] and numeric.status == "available"
+                and not result.limits["truncated"] and data["validity"] == [True] and numeric.status == "available"
                 and not numeric.reason_codes and pinned.consistent_displacement_unit
                 and base == numeric.ref and audit["base_ref_sha256"] == audit["requested_ref_sha256"]):
             wire, shrunk = result.to_bounded_json()
