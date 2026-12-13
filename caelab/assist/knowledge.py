@@ -408,6 +408,7 @@ def _to_entry(chunk: rag.Chunk) -> KnowledgeEntry:
 
 def search_knowledge_result(query: str, limit: int = 3,
                             solver: str | None = None, *,
+                            edition: str | None = None, strict_filters: bool = False, original_scope=None,
                             pinned_index: PinnedKnowledgeIndex | None = None,
                             cancel_event=None, deadline: float | None = None) -> KnowledgeSearchResult:
     """Keep solver scope and distinguish absent material from retrieval failure."""
@@ -415,11 +416,17 @@ def search_knowledge_result(query: str, limit: int = 3,
     from .query_language import normalize_solver, prepare_query
 
     requested = solver or os.environ.get("CAELAB_KNOWLEDGE_SOLVER", "") or infer_solver(query)
-    resolved = infer_solver(requested) or normalize_solver(requested) or ""
+    if strict_filters and solver:
+        resolved = normalize_solver(solver) or ""
+    else:
+        resolved = infer_solver(requested) or normalize_solver(requested) or ""
     if not (query or "").strip():
         return KnowledgeSearchResult("no_material", [], resolved)
     try:
-        plan = prepare_query(query, explicit_facets={"solver": resolved} if resolved else None)
+        facets = {"solver": resolved} if resolved else {}
+        if edition:
+            facets["edition"] = edition
+        plan = prepare_query(query, explicit_facets=facets or None)
         pinned = pinned_index if pinned_index is not None else pin_knowledge_index(cancel_event=cancel_event, deadline=deadline)
         index = pinned.index
         if index is None:
@@ -434,7 +441,8 @@ def search_knowledge_result(query: str, limit: int = 3,
             embedder=embedder,
             reranker=reranker,
             limit=limit,
-            solver=resolved or None,
+            solver=resolved or None, edition=edition, strict_filters=strict_filters,
+            original_scope=original_scope,
             cancel_event=cancel_event,
             deadline=deadline,
         )
@@ -444,7 +452,7 @@ def search_knowledge_result(query: str, limit: int = 3,
     return KnowledgeSearchResult(
         "ok" if chunks else "no_material", [_to_entry(c) for c in chunks], resolved,
         query_plan=plan, corpus_revision=index.corpus_revision,
-        mismatched_candidates=tuple(mismatched_corpus_candidates(index, plan, resolved, None)) if not chunks else (),
+        mismatched_candidates=tuple(mismatched_corpus_candidates(index, plan, resolved, edition)) if not chunks else (),
         index_digest=index.index_digest,
     )
 
@@ -474,16 +482,28 @@ def search_notes_keyword(query: str, limit: int = 3) -> list[KnowledgeEntry]:
     return [entry for _score, entry in scored[:limit]]
 
 
-_CITATION = re.compile(r"\[근거:\s*([0-9a-zA-Z_-]+):([0-9a-zA-Z_.-]+)\]")
+# IDs are opaque Unicode strings. Only the tag delimiters and line breaks
+# delimit a citation, and verification still requires exact membership.
+_CITATION = re.compile(r"\[근거:[ \t]*([^\s:\[\]][^:\[\]\r\n]*:[^\[\]\r\n]+)\]")
 
 
 def citation_id(entry: KnowledgeEntry) -> str:
     return f"{entry.source_id}:{entry.id}"
 
 
+def citation_fields(entry: KnowledgeEntry) -> dict:
+    """Expose the same copyable ID and source filters in prompts and tool results."""
+    cid = citation_id(entry)
+    return {
+        "citation": cid, "citation_tag": f"[근거: {cid}]",
+        "solver_scope": list(entry.solver_scope),
+        "edition": entry.corpus_chunk.edition if entry.corpus_chunk is not None else None,
+    }
+
+
 def extract_citations(reply_text: str) -> list[str]:
     """Knowledge citations a reply makes, as full '<source>:<chunk>'."""
-    return [f"{m.group(1)}:{m.group(2)}" for m in _CITATION.finditer(reply_text or "")]
+    return [m.group(1) for m in _CITATION.finditer(reply_text or "")]
 
 
 def verify_citations(reply_text: str, allowed_ids: list[str] | tuple[str, ...]) -> list[str]:
