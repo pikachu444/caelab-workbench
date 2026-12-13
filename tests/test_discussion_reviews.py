@@ -1,13 +1,17 @@
 """Round trip a selected theory answer through a separate bounded request."""
+import hashlib
 import io
 import json
 import shutil
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from caelab.assist import answer_review, discussions, experts, review_transport
+from caelab.assist import answer_review, corpus, discussion_reviews, discussions, experts, provider_steps, review_transport
 from caelab.workbench import Workbench
-from test_assist_d20_tools import _ScriptedToolProvider, _ask_theory
+from test_assist_d20_tools import _ScriptedToolProvider, _ask_theory, _make_sample_corpus
 from test_assist_literature_delivery import _answer, _manual
 from test_review_transport import _chat, local  # noqa: F401
 
@@ -122,6 +126,113 @@ def test_failed_and_cancelled_review_do_not_rewrite_question(discussion, monkeyp
     assert stopped["review_requests"][1]["request_count"] == 0 and len(sent) == 1
     assert stopped["draft_question"] == doc["draft_question"]
     assert discussions.discussion_issues(path) == []
+
+
+@pytest.mark.parametrize("stage", ["trace", "finish"])
+@pytest.mark.parametrize("status", ["cancelled", "timed_out"])
+@pytest.mark.parametrize("dispute", [False, True])
+def test_late_stop_discards_review_before_freezing_the_result(discussion, monkeypatch, stage, status, dispute):
+    path, original, turn = discussion
+    sent = wire(monkeypatch, lambda p: _reply(p, dispute=dispute))
+    stopped = threading.Event()
+    elapsed = 0
+    monkeypatch.setattr(discussion_reviews, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed))
+    target, key = ((discussions, "verified_turn_trace") if stage == "trace" else (discussion_reviews, "utc_now"))
+    real = getattr(target, key)
+
+    def stop_after(*args, **kwargs):
+        nonlocal elapsed
+        result = real(*args, **kwargs)
+        if sent:
+            if status == "cancelled":
+                stopped.set()
+            else:
+                elapsed = 90
+        return result
+
+    monkeypatch.setattr(target, key, stop_after)
+    result = _request(discussion, check_cancelled=stopped.is_set)
+    record, = result["review_requests"]
+    assert record["status"] == record["error_code"] == status
+    assert record["request_count"] == len(sent) == 1 and record["usage"]["total_tokens"] == 9
+    assert record["verdict"] == "insufficient"
+    assert not any(record[k] for k in ("claim_checks", "modeling_checks", "disagreements",
+                                       "limitations", "required_evidence"))
+    assert record["coverage"] == answer_review.insufficient(turn["reply"], turn["claims"])["coverage"]
+    assert result["pending_request"] is None and result["draft_question"] == original["draft_question"]
+    assert dict(result["turns"][0], answer_review_ids=[]) == turn
+    artifact = discussions._read_request_json(path.parent / "assets", record["result_ref"],
+                                              record["review_id"], "review_result")
+    assert artifact["raw"] is None and artifact["review"]["status"] == status
+    assert discussions.load_discussion(path) == result
+    assert discussions.discussion_issues(path) == []
+
+
+@pytest.mark.parametrize("rights", ["local_only", "partial"])
+@pytest.mark.parametrize("mode", ["whole", "split", "detached", "unused", "untagged"])
+def test_another_review_source_cannot_certify_an_unavailable_original_tag(tmp_path, monkeypatch, local, rights, mode):
+    built, manifest = _make_sample_corpus(tmp_path, approved=True)
+    spec = json.loads(manifest.read_bytes())
+    body = b"# Additional contact penalty\nDetails about penalty contact convergence within one model.\n"
+    second = dict(spec["sources"][0], source_id="second-manual", local_relative_path="second.md",
+                  title="Additional contact penalty", sha256=hashlib.sha256(body).hexdigest(), byte_length=len(body))
+    if rights == "local_only":
+        second["license"] = dict(second["license"], redistribution="local_only")
+    else:
+        second["extraction_quality"] = "partial"
+    (manifest.parent / "second.md").write_bytes(body)
+    spec["sources"].append(second)
+    manifest.write_text(json.dumps(spec), encoding="utf-8")
+    corpus.build_corpus(manifest, output_root=built)
+    index, _ = corpus.load_corpus_bundle(built)
+    ids = {entry.source_id: entry.corpus_chunk.citation for entry in index.chunks}
+    verified, missing = ids["calculix-contact"], ids["second-manual"]
+    tag = f"[근거: {missing}]"
+    good = f"정상 🧭 [근거: {verified}]."
+    answer = good + " 다음 주장 " + tag
+    if mode == "unused":
+        answer = good
+    elif mode == "untagged":
+        answer = "Claim"
+    elif mode == "whole":
+        answer = "Claim " + tag
+    path = tmp_path / "mixed.json"
+    discussions.create_discussion(path)
+    author = _ScriptedToolProvider([provider_steps.ProviderStep(assistant_message={}, final_text=answer)])
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    monkeypatch.setattr(experts, "get_provider", lambda _: author)
+    turn = _ask_theory(path)
+    doc = discussions.load_discussion(path)
+    trace = discussions.verified_turn_trace(doc, turn, path.parent / "assets")
+    assert trace["literature_citations"][verified]["status"] == "verified"
+    assert trace["literature_citations"][missing]["status"] == (
+        "source_unavailable" if rights == "local_only" else "unreviewed")
+    monkeypatch.delenv("CAELAB_CORPUS_INDEX_DIR")
+    monkeypatch.setattr(experts, "get_provider", lambda _: local)
+
+    def only_first(payload):
+        assert set(payload["shown_chunks"]) == {verified, missing}
+        result = _reply(payload)
+        parts = result["segments"][0]["parts"]
+        assert parts[0]["citation_ids"] == [verified]
+        if mode in {"split", "detached"}:
+            cut = answer.index(tag) + (5 if mode == "split" else 0)
+            parts[:] = [dict(parts[0], start=a, end=b)
+                        for a, b in ((0, len(good)), (len(good), cut), (cut, len(answer)))]
+        return result
+
+    sent = wire(monkeypatch, only_first)
+    reviewed = _request((path, doc, turn))
+    review, = reviewed["review_requests"]
+    assert review["status"] == "completed" and len(sent) == 1
+    clean = mode in {"unused", "untagged"}
+    assert review["verdict"] == ("pass" if clean else "insufficient")
+    expected = (["supported"] if clean else ["not_assessed"] if mode == "whole"
+                else ["supported", "not_assessed", "not_assessed"])
+    assert [c["support"] for c in review["claim_checks"]] == expected
+    assert all(c["citation_ids"] == [verified] for c in review["claim_checks"])
+    assert reviewed["turns"][0]["citations"] == turn["citations"]
+    assert discussions.load_discussion(path) == reviewed and discussions.discussion_issues(path) == []
 
 
 def test_interrupted_review_never_autosends_or_replaces_draft(discussion, monkeypatch):

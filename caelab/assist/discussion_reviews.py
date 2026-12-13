@@ -12,6 +12,7 @@ from ..artifact_refs import canonical_sha256
 from ..native.run_store import utc_now
 from . import answer_review, discussions as store, experts, review_events, review_transport
 from .contracts import RoleReadPolicyV1
+from .knowledge import _CITATION
 
 
 def _turn(document, source_id):
@@ -80,6 +81,36 @@ def _targets(document, turn, links):
     return selected, targets
 
 
+def _unavailable_author_claims(inputs, checks, missing):
+    """Bind the writer's tags in original Unicode coordinates, even across part cuts."""
+    affected = set()
+    if not missing:
+        return affected
+    answer = inputs["answer"]
+    plain = _CITATION.sub(lambda match: " " * len(match[0]), answer)
+    ordered = sorted(checks, key=lambda c: c["text_span"])
+    for segment in inputs["segments"]:
+        low, high = segment["text_span"]
+        spans = [m.span() for m in _CITATION.finditer(answer, low, high) if m[1] in missing]
+        if not spans:
+            continue
+        previous = None
+        for claim in ordered:
+            start, end = claim["text_span"]
+            if start < low or end > high:
+                continue
+            has_text = bool(plain[start:end].strip())
+            if any(a < end and b > start for a, b in spans):
+                affected.add(claim["claim_id"])
+                # A citation-only part belongs to the preceding statement in
+                # this paragraph. Do not invalidate unrelated earlier claims.
+                if not has_text and previous:
+                    affected.add(previous)
+            if has_text:
+                previous = claim["claim_id"]
+    return affected
+
+
 def _outcome(raw, review_id, inputs, source):
     result = answer_review.evaluate(raw, review_id=review_id, **inputs)
     missing = {alias for alias in inputs["shown_chunks"]
@@ -89,8 +120,9 @@ def _outcome(raw, review_id, inputs, source):
     if not inputs["shown_chunks"] or any(missing.intersection(row["evidence_refs"])
                                          for row in result["disagreements"]):
         result["verdict"] = "insufficient"
+    author_missing = _unavailable_author_claims(inputs, result["claim_checks"], missing)
     for claim in result["claim_checks"]:
-        if missing.intersection(claim["citation_ids"]):
+        if claim["claim_id"] in author_missing or missing.intersection(claim["citation_ids"]):
             claim["support"] = "not_assessed"
             result["verdict"] = "insufficient"
     return result
@@ -169,6 +201,22 @@ def request_answer_review(path, source_turn_id, *, expected_revision, provider_i
     started = time.monotonic()
     deadline = started + store.OVERALL_TIMEOUT_SECONDS
     rid = str(uuid.uuid4())
+    stopped = None
+
+    def stop_reason():
+        nonlocal stopped
+        if stopped is None:
+            try:
+                if check_cancelled is not None and check_cancelled():
+                    stopped = "cancelled"
+                elif time.monotonic() >= deadline:
+                    stopped = "timed_out"
+            except TimeoutError:
+                stopped = "timed_out"
+            except Exception:
+                stopped = "cancelled"
+        return stopped
+
     try:
         with store._lock(path, request=True):
             with store._lock(path):
@@ -209,7 +257,9 @@ def request_answer_review(path, source_turn_id, *, expected_revision, provider_i
                 }
                 pending = store._write(path, document)
             prepared = time.monotonic()
-            if messages is None:
+            if stop_reason():
+                response = review_transport.ReviewResponse(stopped, error_code=stopped)
+            elif messages is None:
                 response = review_transport.ReviewResponse("failed", error_code="budget_exhausted")
             elif prepared - started >= store.PREPARATION_TIMEOUT_SECONDS:
                 response = review_transport.ReviewResponse("timed_out", error_code="timed_out")
@@ -220,24 +270,29 @@ def request_answer_review(path, source_turn_id, *, expected_revision, provider_i
             record.update(status=response.status, error_code=response.error_code,
                           request_count=response.request_count, usage=response.usage,
                           launch_unconfirmed=response.launch_unconfirmed)
-            raw = None
-            if response.status == "completed":
-                if check_cancelled and check_cancelled():
-                    record.update(status="cancelled", error_code="cancelled")
-                elif time.monotonic() >= deadline:
-                    record.update(status="timed_out", error_code="timed_out")
-                else:
-                    try:
-                        record.update(_outcome(response.raw, rid, inputs, source))
-                        raw = response.raw
-                    except answer_review.InvalidReview:
-                        record.update(status="failed", error_code="invalid_provider_action")
+            if response.status in {"cancelled", "timed_out"}:
+                stopped = response.status
+            candidate = None
+            if response.status == "completed" and not stop_reason():
+                try:
+                    candidate = _outcome(response.raw, rid, inputs, source)
+                except answer_review.InvalidReview:
+                    record.update(status="failed", error_code="invalid_provider_action")
             with store._lock(path):
                 current = store._current(path, pending["revision"], idle=False)
                 if current != pending:
                     raise store.DiscussionConflict("요청 중 대화가 바뀌었습니다.")
-                _review_one(current, current["review_requests"][-1], root)
+                if not stop_reason():
+                    _review_one(current, current["review_requests"][-1], root)
                 record.update(finished_at=utc_now(), elapsed_seconds=time.monotonic() - started)
+                # Do not publish a candidate or its raw text if cancellation
+                # or the overall deadline arrived during final source checks.
+                raw = None
+                if stop_reason():
+                    record.update(status=stopped, error_code=stopped)
+                elif candidate is not None:
+                    record.update(candidate)
+                    raw = response.raw
                 record["result_ref"] = _save_artifact(root, rid, "review_result", {
                     "schema_version": 1, "request_id": rid, "review": record, "raw": raw,
                 })
