@@ -1501,7 +1501,7 @@ BUILTIN_RETRIEVAL_PROFILES: dict[str, dict[str, Any]] = {
 
 def list_retrieval_profiles() -> list[dict[str, Any]]:
     """Return selectable UI descriptors for built-in retrieval assessment profiles."""
-    from .relevance import profile_ref
+    from .relevance import PROFILE_ID, QUOTE_PROFILE_ID, profile_ref
 
     out: list[dict[str, Any]] = [
         {
@@ -1520,11 +1520,13 @@ def list_retrieval_profiles() -> list[dict[str, Any]]:
             },
         })
     # Existing stored local-only profiles must never gain a provider call on upgrade.
-    out.append({
-        "label": "AI 문헌 관련성 판정",
-        "tooltip": "현재 답변 공급자에게 질문과 문헌 후보를 별도 전송합니다. 답변과 합쳐 최대 4회 요청합니다.",
-        "ref": profile_ref(),
-    })
+    for profile_id, label in ((PROFILE_ID, "AI 문헌 관련성 판정"),
+                              (QUOTE_PROFILE_ID, "AI 문헌 관련성 판정 (v2)")):
+        out.append({
+            "label": label,
+            "tooltip": "현재 답변 공급자에게 질문과 문헌 후보를 별도 전송합니다. 답변과 합쳐 최대 4회 요청합니다.",
+            "ref": profile_ref(profile_id),
+        })
     return out
 
 

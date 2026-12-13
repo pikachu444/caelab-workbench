@@ -960,14 +960,17 @@ def _assessment_reply(request):
     }
 
 
-def _assessment_setup(tmp_path, monkeypatch, *, approved=True):
+def _assessment_ref(version):
+    return next(item["ref"] for item in provider_steps.list_retrieval_profiles()
+                if (item["ref"] or {}).get("profile_id") == f"cae-provider-relevance-v{version}")
+
+
+def _assessment_setup(tmp_path, monkeypatch, *, approved=True, version=1):
     directory, _ = _make_sample_corpus(tmp_path, approved=approved)
     monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(directory))
     path = tmp_path / "discussion.json"
     discussions.create_discussion(path)
-    ref = next(item["ref"] for item in provider_steps.list_retrieval_profiles()
-               if (item["ref"] or {}).get("profile_id") == "cae-provider-relevance-v1")
-    return path, ref
+    return path, _assessment_ref(version)
 
 
 def _ask_theory(path, question="penalty contact", **kwargs):
@@ -1109,9 +1112,140 @@ def test_d20_comparison_preserves_both_sources_but_honours_each_tool_filter(
     assert not discussions.discussion_issues(path)
 
 
+def _quote_reply(request, quote="penalty stiffness"):
+    cid = request["candidates"][0]["candidate_id"]
+    return {
+        "type": "retrieval_assessment",
+        "checks": [{"requirement_id": req["requirement_id"], "candidate_ids": [cid],
+                    "relation": "satisfied", "quoted_spans": [{"candidate_id": cid, "quote": quote}],
+                    "reason": "Direct passage"} for req in request["requirements"]],
+        "out_of_scope": {"is_non_cae": False, "original_spans": [], "reason": "CAE"},
+        "limitations": [],
+    }
+
+
+def test_d20_literal_quote_from_public_manual_maps_to_original_unicode_and_citation(tmp_path, monkeypatch):
+    sample = Path(__file__).resolve().parents[1] / "docs/tutorials/assets/poisson"
+    built = tmp_path / "corpus"
+    corpus.build_corpus(sample / "manifest.json", output_root=built)
+    monkeypatch.setenv("CAELAB_CORPUS_INDEX_DIR", str(built))
+    path = tmp_path / "discussion.json"
+    discussions.create_discussion(path)
+    quote = "-div(k grad(u)) = f"
+    question = "What is the Poisson equation?"
+    ref = _assessment_ref(2)
+    calls = []
+
+    class Provider(_ScriptedToolProvider):
+        def step(self, messages, *, tools, **kwargs):
+            calls.append((messages, tools))
+            if not tools:
+                request = json.loads(messages[1]["content"])
+                return provider_steps.ProviderStep(
+                    assistant_message={}, final_text=json.dumps(_quote_reply(request, quote)))
+            source, = [json.loads(line) for line in messages[1]["content"].splitlines()
+                       if line.startswith('{"citation":')]
+            return provider_steps.ProviderStep(
+                assistant_message={}, final_text=f"{quote} {source['citation_tag']}")
+
+    monkeypatch.setattr(experts, "get_provider", lambda _id: Provider([]))
+    turn = _ask_theory(path, question, retrieval_assessment_profile_ref=ref)
+    assert turn["status"] == "completed" and turn["budget_used"]["rounds"] == len(calls) == 2
+    assert not calls[0][1] and calls[1][1]
+    assert json.loads(calls[0][0][1]["content"])["question"] == question
+    decision, = turn["retrieval_decisions"]
+    assert decision["status"] == "supported" and decision["assessment_profile_id"] == ref["profile_id"]
+    check, = decision["candidate_checks"]
+    span, = check["quoted_spans"]
+    material, = turn["provided_materials"]
+    assert material["text"] == (sample / "manual.md").read_text(encoding="utf-8")
+    assert material["text"][span["start"]:span["end"]] == quote
+    assert turn["citations"]["verified"] == [material["citation_id"]] == [check["candidate_id"]]
+    assert turn["claims"][0]["support"] == "not_assessed"
+    assert discussions.load_discussion(path)["turns"][-1] == turn
+    assert not discussions.discussion_issues(path)
+
+
+@pytest.mark.parametrize("text,quote", [
+    ("unique statement", "Unique statement"),
+    ("unique statement", "statement "),
+    ("X", "X"),
+    ("강\u200b", "강\u200b"),
+    ("  \t", "  \t"),
+    ("aaaa", "aaa"),
+    ("alpha then alpha", "alpha"),
+    ("# Manual heading\nDetails", "Manual heading"),
+    ("Body\n## Other header\nDetails", "\n## Other header\n"),
+    ("Manual heading\nDetails", "Manual heading"),
+])
+def test_d20_literal_quote_rejects_ambiguous_or_non_body_matches(text, quote):
+    from caelab.assist import relevance
+
+    spec = SimpleNamespace(text=text, section_path=("Manual heading",), page_start=None)
+    request = {"candidates": [{"candidate_id": "a"}], "requirements": [{"requirement_id": "topic"}]}
+    raw = json.dumps(_quote_reply(request, quote))
+    with pytest.raises(ValueError):
+        relevance._parse_result(raw, {"a": spec}, relevance.QUOTE_PROFILE_ID)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "wrong-id", "mismatched", "v1", "hybrid", "secret"])
+def test_d20_invalid_literal_assessment_does_not_grant_support(tmp_path, monkeypatch, invalid):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=2)
+
+    def assess(request):
+        result = _quote_reply(request)
+        span = result["checks"][0]["quoted_spans"][0]
+        if invalid == "missing":
+            span["quote"] = "penalty stiffness never observed"
+        elif invalid == "wrong-id":
+            span["candidate_id"] = "invented:source"
+        elif invalid == "mismatched":
+            result["checks"][0]["candidate_ids"] = []
+        elif invalid == "v1":
+            result = _assessment_reply(request)
+        elif invalid == "hybrid":
+            span.update(start=0, end=1)
+        else:
+            result["limitations"] = ["Bearer rejected-secret"]
+        return json.dumps(result)
+
+    provider = _PromptAssessor(assess)
+    monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
+    turn = _ask_theory(path, retrieval_assessment_profile_ref=ref)
+    assert len(provider.prompts) == turn["budget_used"]["rounds"] == 2
+    decision, = turn["retrieval_decisions"]
+    assert decision["status"] == "insufficient"
+    assert "RETRIEVAL_ASSESSMENT_INVALID_RESPONSE" in decision["missing_evidence"]
+    assert not turn["capability_limits"]["semantic_relevance_assessed"] and not turn["citations"]["verified"]
+    assert not discussions.discussion_issues(path)
+    for file in (path, *(tmp_path / "assets").rglob("*.json")):
+        assert "rejected-secret" not in file.read_text(encoding="utf-8")
+
+
+def test_d20_literal_quote_uses_named_candidate_and_host_page_breaks_only():
+    from caelab.assist import relevance
+
+    request = {"candidates": [{"candidate_id": "a"}], "requirements": [{"requirement_id": "topic"}]}
+    text = "원문 Ω\nsecond page"
+    specs = {
+        "a": SimpleNamespace(text=text, section_path=("Manual",), page_start=3, page_breaks=(5,)),
+        "b": SimpleNamespace(text="Other passage", section_path=("Other",), page_start=None),
+    }
+    raw = json.dumps(_quote_reply(request, "Other passage"))
+    with pytest.raises(ValueError):
+        relevance._parse_result(raw, specs, relevance.QUOTE_PROFILE_ID)
+    raw = json.dumps(_quote_reply(request, text))
+    result = relevance._parse_result(raw, specs, relevance.QUOTE_PROFILE_ID)
+    assert result["checks"][0]["quoted_spans"] == [
+        {"candidate_id": "a", "start": 0, "end": len(text), "text": text, "page_start": 3, "page_end": 4}]
+    with pytest.raises(ValueError):
+        relevance._parse_result(raw, specs, relevance.PROFILE_ID)
+
+
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("approved", [True, False])
-def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeypatch, approved):
-    path, ref = _assessment_setup(tmp_path, monkeypatch, approved=approved)
+def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeypatch, approved, version):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, approved=approved, version=version)
     monkeypatch.setenv("CAELAB_EXPERT_ENDPOINT", "http://localhost.invalid/v1")
     monkeypatch.setenv("CAELAB_EXPERT_API_KEY", "secret-for-assessment")
     monkeypatch.setenv("CAELAB_EXPERT_MODEL", "test-model")
@@ -1122,7 +1256,7 @@ def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeyp
         calls.append((body, timeout))
         if len(calls) == 1:
             data = json.loads(body["messages"][1]["content"])
-            content = json.dumps(_assessment_reply(data))
+            content = json.dumps(_quote_reply(data) if version == 2 else _assessment_reply(data))
         else:
             content = "Answer"
         return _FakeHTTPResp({"choices": [{"message": {"role": "assistant", "content": content},
@@ -1152,6 +1286,16 @@ def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeyp
     ev = next(e for e in recorded if e["stage"] == "retrieval_assessment")
     assert ev["round"] == 1 and ev["usage"]["total_tokens"] == 42
     assert ev["assessment_trace_ref"] == decision["assessment_trace_ref"]
+    assessment = json.loads((assets / decision["assessment_trace_ref"]["path"]).read_bytes())
+    assert assessment["profile_ref"] == ref and assessment["profile"]["profile_id"] == ref["profile_id"]
+    assert assessment["profile"]["prompt_sha256"] == hashlib.sha256(first[0]["messages"][0]["content"].encode()).hexdigest()
+    assert decision["assessment_profile_sha256"] == ref["content_sha256"]
+    if version == 2:
+        quote = assessment["events"][0]["response"]["checks"][0]["quoted_spans"][0]
+        assert quote["text"] == "penalty stiffness"
+        assert turn["provided_materials"][0]["text"][quote["start"]:quote["end"]] == quote["text"]
+    else:
+        assert ref["content_sha256"] == "ebe0ed5fa0a993f9ca7ed269265d3f6f18995d14b33059bd6d63917a0db9a6d8"
     for file in (path, *assets.rglob("*.json")):
         written = file.read_text(encoding="utf-8")
         assert "localhost.invalid" not in written and "secret-for-assessment" not in written
@@ -1202,13 +1346,15 @@ def test_d20_token_limit_never_accepts_an_answer_or_runs_a_tool(tmp_path, monkey
     assert not discussions.discussion_issues(path)
 
 
-def test_d20_token_limit_rejects_even_valid_assessment_and_preserves_answer_round(tmp_path, monkeypatch):
-    path, ref = _assessment_setup(tmp_path, monkeypatch)
+@pytest.mark.parametrize("version", [1, 2])
+def test_d20_token_limit_rejects_even_valid_assessment_and_preserves_answer_round(tmp_path, monkeypatch, version):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=version)
 
     class Provider(_ScriptedToolProvider):
         def step(self, messages, *, tools, **kwargs):
             if not tools:
-                valid = _assessment_reply(json.loads(messages[1]["content"]))
+                reply = _quote_reply if version == 2 else _assessment_reply
+                valid = reply(json.loads(messages[1]["content"]))
                 return provider_steps.ProviderStep(assistant_message={}, final_text=json.dumps(valid),
                                                    finish_reason="MAX_TOKENS", usage={"candidatesTokenCount": 512})
             return provider_steps.ProviderStep(assistant_message={}, final_text="General guidance", finish_reason="stop")
@@ -1248,9 +1394,11 @@ class _PromptAssessor(experts.ExpertProvider):
         return "General answer"
 
 
-def test_d20_no_implicit_calls_for_stale_deselected_or_missing_sources(tmp_path, monkeypatch):
-    path, ref = _assessment_setup(tmp_path, monkeypatch)
-    provider = _PromptAssessor(lambda request: json.dumps(_assessment_reply(request)))
+@pytest.mark.parametrize("version", [1, 2])
+def test_d20_no_implicit_calls_for_stale_deselected_or_missing_sources(tmp_path, monkeypatch, version):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=version)
+    reply = _quote_reply if version == 2 else _assessment_reply
+    provider = _PromptAssessor(lambda request: json.dumps(reply(request)))
     monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
     first = _ask_theory(path, question="What is penalty stiffness?", retrieval_assessment_profile_ref=ref)
     assert first["budget_used"]["rounds"] == 2
@@ -1269,20 +1417,22 @@ def test_d20_no_implicit_calls_for_stale_deselected_or_missing_sources(tmp_path,
     assert not discussions.discussion_issues(path)
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("first_choice", [None, True, False], ids=["existing", "first-send", "first-deselect"])
-def test_d20_expert_selector_roundtrip_and_explicit_deselection(tmp_path, monkeypatch, first_choice):
+def test_d20_expert_selector_roundtrip_and_explicit_deselection(tmp_path, monkeypatch, first_choice, version):
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication, QFileDialog
     from apps.workbench_qt.expert_window import ExpertWindow
 
     app = QApplication.instance() or QApplication([])
-    path, ref = _assessment_setup(tmp_path, monkeypatch)
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=version)
     first_save = first_choice is not None
     if first_save:
         path = tmp_path / "first-question.json"
         choices = iter(["", str(path)])
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (next(choices), ""))
-    provider = _PromptAssessor(lambda request: json.dumps(_assessment_reply(request)))
+    reply = _quote_reply if version == 2 else _assessment_reply
+    provider = _PromptAssessor(lambda request: json.dumps(reply(request)))
     monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
     monkeypatch.setenv("CAELAB_EXPERT_SETTINGS_PATH", str(tmp_path / "expert.ini"))
     monkeypatch.setenv("CAELAB_UI_SETTINGS_PATH", str(tmp_path / "ui.ini"))
@@ -1357,8 +1507,9 @@ def test_d20_failed_or_invalid_assessment_counts_without_granting_support(tmp_pa
         assert "failure-secret" not in file.read_text(encoding="utf-8")
 
 
-def test_d20_assessment_and_answer_share_round_limit(tmp_path, monkeypatch):
-    path, ref = _assessment_setup(tmp_path, monkeypatch)
+@pytest.mark.parametrize("version", [1, 2])
+def test_d20_assessment_and_answer_share_round_limit(tmp_path, monkeypatch, version):
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=version)
     search = provider_steps.ProviderStep(
         assistant_message={"role": "assistant", "content": ""},
         tool_calls=(query_tools.ToolCallV1("search", "knowledge.search", {"query": "contact"}),),
@@ -1433,10 +1584,11 @@ def test_d20_manual_input_never_reaches_literature_assessor(tmp_path, monkeypatc
     assert not discussions.discussion_issues(path)
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("stop", ["cancelled", "timed_out"])
-def test_d20_interrupt_during_assessment_does_not_launch_answer_or_save_late_result(tmp_path, monkeypatch, stop):
+def test_d20_interrupt_during_assessment_does_not_launch_answer_or_save_late_result(tmp_path, monkeypatch, stop, version):
     import threading
-    path, ref = _assessment_setup(tmp_path, monkeypatch)
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=version)
     entered = threading.Event()
     release = threading.Event()
     exited = threading.Event()
@@ -1444,7 +1596,7 @@ def test_d20_interrupt_during_assessment_does_not_launch_answer_or_save_late_res
         entered.set()
         release.wait(5)
         exited.set()
-        return json.dumps(_assessment_reply(request))
+        return json.dumps(_quote_reply(request) if version == 2 else _assessment_reply(request))
     provider = _PromptAssessor(held)
     monkeypatch.setattr(experts, "get_provider", lambda _id: provider)
     def cancel():
