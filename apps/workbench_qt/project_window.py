@@ -1889,6 +1889,8 @@ class ProjectWindow(QMainWindow):
                 unit_button.setVisible(editable and bool(ref) and not saved_result)
         if program and not program.available:
             self.program_summary.setText(_problem_text(program.reason))
+        if getattr(reference, 'warning', '') and self._file_status(reference) in {'ready', 'stale'}:
+            self.program_summary.setText('\n'.join(filter(None, (self.program_summary.text(), reference.warning))))
         if node.kind == 'analysis' and self.project.path is not None:
             try:
                 run = self.workbench.selected_native_run(self.project, node.id)
@@ -2053,6 +2055,8 @@ class ProjectWindow(QMainWindow):
             self.open_box(selected[0], use_input=True)
 
     def _node_note(self, node, reference) -> str:
+        if getattr(reference, 'warning', '') and self._file_status(reference) in {'ready', 'stale'}:
+            return reference.warning
         return _problem_text(node.reason) if node.state == 'failed' and node.reason else ''
 
     def select_input_owner(self):
@@ -2496,6 +2500,8 @@ class ProjectWindow(QMainWindow):
                                     'missing': '연구 문서 누락', 'unknown': '연구 문서 확인 불가'}[study_status]
                 box.status_warning = study_status in {'stale', 'changed'}
                 box.status_error = study_status in {'missing', 'unknown'}
+        if getattr(reference, 'warning', ''):
+            box.status_warning = True
         file_label = self._file_tooltip(display_reference.path) if display_reference else "입력 파일 없음"
         box.setToolTip(f"{box.title}\n{box.subtitle}\n{file_label}\n{self._node_note(node, reference)}")
 

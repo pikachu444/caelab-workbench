@@ -275,6 +275,60 @@ def test_parent_reports_the_selected_viewer_file_and_counts_each_flag_once(app, 
         win.close()
 
 
+@pytest.mark.parametrize("state", ["completed", "cancelled"])
+def test_parent_can_open_the_unhashed_preserved_frd_after_interrupted_conversion(app, tmp_path, monkeypatch, state):
+    from apps.workbench_qt.project_window import ProjectWindow
+    from caelab.native import evidence
+    from caelab.native.input_snapshot import fingerprint
+    from caelab.native.run_store import RunStore
+    from test_native_evidence import make_run
+
+    run = make_run(tmp_path)
+    wb = Workbench()
+    project = wb.new_native_project()
+    solver = wb.add_program_node(project, "analysis", "calculix")
+    pmx = wb.add_program_node(project, "results", "prepomax")
+    wb.set_node_file(project, solver.id, run.input_path, units=run.units, unit_source=run.unit_source)
+    wb.connect_nodes(project, solver.id, pmx.id)
+    wb.save_native_project(project, tmp_path / "project.json")
+    frd = run.workdir / "model.frd"
+    run.node_id, run.state, run.parse_state = solver.id, state, "failed"
+    run.snapshot.update(preserved_frd=fingerprint(frd), artifacts={}, outputs={})
+    run.result = {"status": "failed", "warnings": [evidence.PreservedFRD.warning]}
+    store = RunStore(project.run_store)
+    store.write(run)
+    store.select(solver.id, run.id)
+    opened = []
+
+    def launch(project, node_id):
+        assert node_id == pmx.id
+        selected = wb.resolve_evidence_run(project, node_id)
+        opened.append(evidence.native_results_file(selected, native_format="frd"))
+        return SimpleNamespace(state="running", error="", pid=1)
+
+    monkeypatch.setattr(wb, "open_native_results", launch)
+    monkeypatch.setattr(evidence, "_sha", lambda *_: pytest.fail("unrecorded FRD digest"))
+    win = ProjectWindow(workbench=wb, project_path=project.path)
+    try:
+        box = win.boxes[pmx.id]
+        box.setSelected(True)
+        win._selection_changed()
+        assert box.file_label == "model.frd" and box.status_warning
+        assert "SHA-256" in box.toolTip() and "SHA-256" in win.program_summary.text()
+        assert "output" not in win.project.nodes[solver.id].files
+        assert not win._needs_upstream(box)
+        win.open_selected()
+        assert opened == [frd]
+        frd.write_bytes(b"tampered")
+        win._poll_runs()
+        assert "변경됨" in win.input_summary.text()
+        with pytest.raises(ValueError, match="변경"):
+            evidence.native_results_file(run, native_format="frd")
+    finally:
+        win._dirty = False
+        win.close()
+
+
 def test_parent_updates_connected_result_when_other_window_selects_failed_run(app, tmp_path):
     from apps.workbench_qt.project_window import ProjectWindow
     from caelab.native.run_store import NativeRun, RunStore

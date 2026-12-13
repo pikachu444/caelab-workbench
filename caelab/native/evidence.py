@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -431,6 +432,36 @@ def _result_name(run, native_format, frame_index):
     return chosen
 
 
+@dataclass(frozen=True)
+class PreservedFRD:
+    """Display-only reference after interrupted conversion. Never a project output."""
+    path: str
+    revision: tuple[int, int]
+    units: dict
+    unit_source: str
+    stale: bool
+    warning = "보존된 원본 FRD를 PrePoMax에서 열 수 있습니다. SHA-256 무결성은 확인되지 않았습니다."
+
+    @property
+    def status(self):
+        current = fingerprint(self.path)
+        if not current or not Path(self.path).is_file():
+            return "missing"
+        if (current["st_size"], current["st_mtime_ns"]) != self.revision:
+            return "changed"
+        return "stale" if self.stale else "ready"
+
+
+def _preserved_reference(run, path, native_format):
+    preserved = run.snapshot.get('preserved_frd')
+    if (native_format == 'frd' and run.parse_state == 'failed' and run.returncode == 0
+            and run.state in ('completed', 'cancelled') and isinstance(preserved, dict)
+            and all(type(preserved.get(key)) is int for key in ('st_size', 'st_mtime_ns'))):
+        return PreservedFRD(str(path), (preserved['st_size'], preserved['st_mtime_ns']),
+                            dict(run.units), run.unit_source, run.stale)
+    raise ValueError('교환 파일 무결성을 확인할 수 없습니다. 새로 계산한 실행을 선택하세요.')
+
+
 def recorded_result_reference(run, *, native_format=None):
     """Display the recorded target. Opening still verifies the entire exchange below."""
     from ..project import FileReference
@@ -439,7 +470,7 @@ def recorded_result_reference(run, *, native_format=None):
     path = _inside(run.workdir, name)
     digest = run.snapshot.get('artifacts', {}).get(name)
     if not digest:
-        raise ValueError('교환 파일 무결성을 확인할 수 없습니다.')
+        return _preserved_reference(run, path, native_format)
     return FileReference(str(path), digest, dict(run.units), run.unit_source, run.stale)
 
 
@@ -453,17 +484,10 @@ def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
         if not path.is_file():
             raise ValueError(f'교환 파일이 없습니다: {relative}')
         if not expected.get(relative):
-            preserved = run.snapshot.get('preserved_frd')
-            if (native_format == 'frd' and run.parse_state == 'failed' and run.returncode == 0
-                    and run.state in ('completed', 'cancelled') and preserved):
-                # No content digest exists after a conversion timeout, so match
-                # the size and modification time recorded at solver exit. These
-                # survive a project Save As copy; content is not re-verified.
-                current = fingerprint(path) or {}
-                if any(current.get(key) != preserved.get(key) for key in ('st_size', 'st_mtime_ns')):
-                    raise ValueError('보존된 원본 FRD가 솔버 종료 이후 변경되었습니다.')
-                return path
-            raise ValueError('교환 파일 무결성을 확인할 수 없습니다. 새로 계산한 실행을 선택하세요.')
+            preserved = _preserved_reference(run, path, native_format)
+            if preserved.status not in {'ready', 'stale'}:
+                raise ValueError('보존된 원본 FRD가 솔버 종료 이후 변경되었습니다.')
+            return path
         if _sha(path) != expected[relative]:
             raise ValueError(f'교환 파일 해시가 일치하지 않습니다: {relative}')
         return path
