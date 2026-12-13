@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+from timeout_helpers import scaled_timeout
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "scripts" / "install_and_run_windows.ps1"
 
@@ -123,7 +125,7 @@ foreach ($statement in $editableStatements) { . ([scriptblock]::Create($statemen
         cwd=ROOT,
         env=env,
         capture_output=True,
-        timeout=30,
+        timeout=scaled_timeout(30),
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     probe = json.loads(result.stdout)
