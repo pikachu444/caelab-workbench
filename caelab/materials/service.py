@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
 import hashlib
@@ -53,7 +54,7 @@ from caelab.materials.experiments import (
     load_experiment_channel_arrays,
     preview_csv_rows,
 )
-from caelab.materials.prep_live import PrepLiveClient
+from caelab.materials.prep_live import PrepLiveClient, checked_receipt, commit_parameters
 from caelab.materials.registry import (
     AdapterRegistry,
     ApplyPlan,
@@ -219,6 +220,20 @@ def _opt_config_to_dict(cfg: OptimizationConfig | Mapping[str, Any] | None) -> d
     }
 
 
+@dataclass(repr=False)
+class _PreparedApply:
+    """In-memory authority. A saved request ID alone never authorizes replay."""
+    plan: ApplyPlan
+    owner: PrepLiveClient
+    request_id: str
+    receipt: ApplyReceipt | None = None
+
+    def unknown(self) -> MaterialStudyError:
+        return MaterialStudyError("INTEGRATION_FAILED", "commit_apply", {
+            "reason": "unknown_after_disconnect", "request_id": self.request_id, "plan_id": self.plan.plan_id,
+        })
+
+
 class CalibrationStudyService:
     """Headless calibration study service managing C2 revisions, C4 holdout seal, C7 execution, and C8 storage."""
 
@@ -258,6 +273,7 @@ class CalibrationStudyService:
         self._diagnostics: list[Any] = []
         self._corrupt_artifacts: list[dict[str, Any]] = []
         self._eval_cache_index: dict[str, str] = {}
+        self._prepared_applies: dict[str, _PreparedApply] = {}
 
         self._refresh_integrity_diagnostics()
 
@@ -3499,6 +3515,14 @@ class CalibrationStudyService:
             rpc_params["axes"] = dict(_to_plain_json(payload_obj.axes))
 
         res = client.request("material.prepare_apply", rpc_params, stage="prepare_apply")
+        prepared_handle = res.get("handle", handle)
+        if (not isinstance(prepared_handle, Mapping) or set(handle) != {"document_id", "document_epoch", "revision"}
+                or prepared_handle != handle or any(type(prepared_handle[k]) is not type(v) for k, v in handle.items())
+                or not isinstance(handle["document_id"], str)
+                or any(not (type(v) is int and v >= 0 or isinstance(v, str) and v.strip()) for v in handle.values())
+                or card_target.get("document_id", handle["document_id"]) != handle["document_id"]
+                or res.get("evaluation_digest", evaluation_digest) != evaluation_digest):
+            raise MaterialStudyError("INTEGRATION_FAILED", "prepare_apply", {"reason": "PREP_REPLY_MISMATCH"})
         raw_expires = res.get("expires_at")
         if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool):
             expires_str: str | None = datetime.fromtimestamp(float(raw_expires), tz=timezone.utc).isoformat()
@@ -3507,7 +3531,7 @@ class CalibrationStudyService:
         else:
             expires_str = None
 
-        return ApplyPlan(
+        plan = ApplyPlan(
             plan_id=str(res["plan_id"]),
             evaluation_id=art.evaluation_id,
             target=card_target,
@@ -3521,10 +3545,10 @@ class CalibrationStudyService:
             expires_at=expires_str,
             profile_id=payload_obj.profile_id,
             profile_revision=payload_obj.profile_revision,
-            handle=dict(_to_plain_json(res.get("handle") or handle)),
+            handle=handle,
             baseline_hashes=dict(_to_plain_json(res.get("baseline_hashes") or {})),
             candidate_hashes=dict(_to_plain_json(res.get("candidate_hashes") or {})),
-            evaluation_digest=str(res.get("evaluation_digest") or evaluation_digest),
+            evaluation_digest=evaluation_digest,
             provenance=provenance,
             parameters=dict(_to_plain_json(payload_obj.parameters)),
             curves=tuple(dict(_to_plain_json(c)) for c in payload_obj.curves),
@@ -3532,6 +3556,62 @@ class CalibrationStudyService:
             work_units={str(k): str(v) for k, v in (res.get("work_units") or {}).items()},
             connection=conn,
         )
+        with self._state_lock:
+            self._check_writable_and_cas(expected_revision, "prepare_apply")
+            if plan.plan_id in self._prepared_applies:
+                raise MaterialStudyError("INTEGRATION_FAILED", "prepare_apply", {"reason": "DUPLICATE_APPLY_PLAN"})
+            self._prepared_applies[plan.plan_id] = _PreparedApply(plan, client, str(uuid.uuid4()))
+        return plan
+
+    @staticmethod
+    def _apply_target(target: Mapping[str, Any]) -> dict[str, Any]:
+        return {key: target[key] for key in (
+            "document_id", "resource_id", "object_id", "kind", "native_scope", "mesh_revision",
+            "material_id", "keyword") if type(target.get(key)) in (str, int)}
+
+    def apply_history(self, evaluation_id: str) -> list[dict[str, Any]]:
+        """Detached receipts and unresolved attempts, newest original request first."""
+        history = []
+        with self._state_lock:
+            for collection in ("applies", "pending_applies"):
+                for item in reversed(self._manifest.get(collection, ())):
+                    if item["evaluation_id"] != evaluation_id:
+                        continue
+                    row = _to_plain_json(item)
+                    if "request_id" not in row:
+                        # Older studies stored a receipt but no request identity
+                        # or original send time. They cannot authorize recovery.
+                        row.update(legacy=True, request_id=None, requested_at=row.get("applied_at", ""),
+                                   target=self._apply_target(row.get("target", {})))
+                    history.append(row)
+        return sorted(history, key=lambda row: row["requested_at"], reverse=True)
+
+    def _pending_row(self, evaluation_id: str, request_id: str | None) -> dict[str, Any] | None:
+        for row in reversed(self._manifest.get("pending_applies", ())):
+            if (row["evaluation_id"] == evaluation_id and not row.get("superseded_by")
+                    and (request_id is None or row["request_id"] == request_id)):
+                return row
+        return None
+
+    def pending_apply_status(self, evaluation_id: str) -> dict[str, Any] | None:
+        """Most recent unresolved request, including after closing and reopening the study."""
+        with self._state_lock:
+            row = self._pending_row(evaluation_id, None)
+            return _to_plain_json(row) if row is not None else None
+
+    def pending_apply(self, evaluation_id: str, *, request_id: str | None = None) -> ApplyPlan | None:
+        with self._state_lock:
+            row = self._pending_row(evaluation_id, request_id)
+            if row is not None:
+                attempt = self._prepared_applies.get(row["plan_id"])
+                if attempt is not None and attempt.request_id == row["request_id"]:
+                    return attempt.plan
+        return None
+
+    def recover_apply_receipt(self, plan: ApplyPlan, *, expected_revision: str,
+                              connection: Any = None) -> ApplyReceipt:
+        """Check an attempted commit. Never initiate a new application."""
+        return self._apply(plan, expected_revision, connection, recover_only=True)
 
     def commit_apply(
         self,
@@ -3540,6 +3620,9 @@ class CalibrationStudyService:
         expected_revision: str,
         connection: Any = None,
     ) -> ApplyReceipt:
+        return self._apply(plan, expected_revision, connection, recover_only=False)
+
+    def _apply(self, plan: ApplyPlan, expected_revision: str, connection: Any, *, recover_only: bool) -> ApplyReceipt:
         with self._state_lock:
             self._check_writable_and_cas(expected_revision, "commit_apply")
             if self._corrupt_artifacts:
@@ -3552,77 +3635,101 @@ class CalibrationStudyService:
                     "commit_apply",
                     {"plan_id": plan.plan_id, "model_id": cap.model_id},
                 )
-            start_doc_rev = self._document_revision
+            attempt = self._prepared_applies.get(plan.plan_id)
+            if attempt is None or attempt.plan is not plan:
+                raise MaterialStudyError("INVALID_CONFIGURATION", "commit_apply", {"reason": "UNBOUND_APPLY_PLAN"})
+            if attempt.receipt is not None:
+                return attempt.receipt
+            recovery = any(row["request_id"] == attempt.request_id for row in self._manifest.get("pending_applies", ()))
+            if recover_only and not recovery:
+                raise MaterialStudyError("INVALID_CONFIGURATION", "commit_apply", {"reason": "NO_PENDING_COMMIT"})
+            self._busy_operation = "commit_apply"
+            self._active_operation_id = attempt.request_id
+            self._active_workers.add(threading.current_thread())
 
-        # Re-verify evaluation artifact integrity & holdout seal before committing to external Prep session.
-        self.evaluation(plan.evaluation_id)
+        try:
+            # Re-verify the original evaluation, including the holdout seal.
+            self.evaluation(plan.evaluation_id)
+            ref = self._manifest["evaluations"][plan.evaluation_id]["artifact_ref"]
+            if ref["sha256"] != plan.evaluation_digest:
+                raise MaterialStudyError("CORRUPT_ARTIFACT", "commit_apply", {"reason": "EVALUATION_CHANGED"})
+            conn = connection if connection is not None else plan.connection
+            try:
+                client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
+                if not attempt.owner.same_owner(client):
+                    raise MaterialStudyError("REVISION_MISMATCH", "commit_apply", {"reason": "PREP_OWNER_CHANGED"})
+                if recovery and not client.can_recover_commit(plan.handle):
+                    raise attempt.unknown()
+            except MaterialStudyError:
+                if recovery:
+                    raise attempt.unknown() from None
+                raise
 
-        conn = connection if connection is not None else plan.connection
-        if conn is None:
-            conn = os.environ.get("CAELAB_PREP_LIVE_DESCRIPTOR")
-        if conn is None:
-            raise MaterialStudyError(
-                "INVALID_CONFIGURATION",
-                "commit_apply",
-                {"reason": "MISSING_PREP_LIVE_CONNECTION", "plan_id": plan.plan_id},
-            )
+            params = commit_parameters(plan)
+            with self._state_lock:
+                self._check_disk_cas(expected_revision, "commit_apply")
+                if not recovery:
+                    # Persist only public metadata before sending. A crash after
+                    # Prep applies the card must not erase the unresolved action.
+                    updated = _to_plain_json(self._manifest)
+                    updated.setdefault("pending_applies", []).append({
+                        "status": "unknown_after_disconnect", "request_id": attempt.request_id,
+                        "server_id": client.server_id, "plan_id": plan.plan_id, "evaluation_id": plan.evaluation_id,
+                        "target": self._apply_target(plan.target),
+                        "handle": dict(plan.handle), "requested_at": utc_now(),
+                    })
+                    self._commit_manifest_unlocked(updated, "commit_apply")
 
-        client = conn if isinstance(conn, PrepLiveClient) else PrepLiveClient(conn)
-        cand_hashes = dict(_to_plain_json(plan.candidate_hashes))
-        commit_params: dict[str, Any] = {
-            "plan_id": plan.plan_id,
-            "handle": dict(_to_plain_json(plan.handle)),
-            "candidate_hashes": cand_hashes,
-        }
-        if "provenance" not in cand_hashes and plan.provenance:
-            commit_params["provenance"] = dict(_to_plain_json(plan.provenance))
+            try:
+                result = client.request("material.commit_apply", params, request_id=attempt.request_id,
+                                        stage="commit_apply")
+            except MaterialStudyError as error:
+                # On a retry even an explicit 'stale plan' can be a cache miss,
+                # not proof the original request failed.
+                if not recovery and (error.code in {"REVISION_MISMATCH", "UNSUPPORTED_ATOMIC_APPLY",
+                                                      "UNSUPPORTED_UNIT", "INVALID_CONFIGURATION"}
+                                     or error.details.get("remote_code", error.code) in
+                                     {"invalid_handle", "invalid_request", "method_not_found", "draft_pending",
+                                      "owner_busy", "server_busy", "authentication_failed"}):
+                    self._finish_apply(attempt, None)
+                    raise
+                raise attempt.unknown() from None
+            try:
+                receipt = checked_receipt(plan, result)
+                self._finish_apply(attempt, receipt, recovered=recovery)
+            except (ValueError, TypeError, KeyError, OSError, MaterialStudyError):
+                raise attempt.unknown() from None
+            return receipt
+        finally:
+            self._finish_operation()
 
-        res = client.request("material.commit_apply", commit_params, stage="commit_apply")
-        raw_cmd = res.get("command_id")
-        cmd_id = str(raw_cmd) if isinstance(raw_cmd, str) and raw_cmd.strip() else None
-        raw_eval_digest = res.get("evaluation_digest") or plan.evaluation_digest
-        eval_digest = str(raw_eval_digest) if isinstance(raw_eval_digest, str) and raw_eval_digest else None
-        applied_hashes = {str(k): str(v) for k, v in (res.get("applied_hashes") or {}).items()}
-        handle_after = dict(_to_plain_json(res.get("handle_after") or {}))
-        prov_out = {
-            str(k): str(v)
-            for k, v in (res.get("provenance") or plan.provenance or {}).items()
-        }
-
-        receipt = ApplyReceipt(
-            plan_id=plan.plan_id,
-            evaluation_id=plan.evaluation_id,
-            status=str(res.get("status") or "committed"),
-            reason_codes=tuple(str(rc) for rc in res.get("reason_codes", ())),
-            applied_hashes=applied_hashes,
-            handle_after=handle_after,
-            command_id=cmd_id,
-            evaluation_digest=eval_digest,
-            provenance=prov_out,
-        )
-
+    def _finish_apply(self, attempt: _PreparedApply, receipt: ApplyReceipt | None, *, recovered: bool = False) -> None:
         with self._state_lock:
-            self._check_disk_cas(start_doc_rev, "commit_apply")
-            new_manifest = json.loads(json.dumps(self._manifest))
-            new_manifest.setdefault("applies", []).append(
-                {
-                    "plan_id": receipt.plan_id,
-                    "evaluation_id": receipt.evaluation_id,
-                    "status": receipt.status,
-                    "target": _to_plain_json(plan.target),
-                    "profile_id": plan.profile_id,
-                    "profile_revision": plan.profile_revision,
-                    "applied_hashes": dict(receipt.applied_hashes),
-                    "handle_after": dict(receipt.handle_after),
-                    "command_id": receipt.command_id,
-                    "evaluation_digest": receipt.evaluation_digest,
-                    "provenance": dict(receipt.provenance),
-                    "applied_at": utc_now(),
-                }
-            )
-            self._commit_manifest_unlocked(new_manifest, "commit_apply")
-
-        return receipt
+            updated = _to_plain_json(self._manifest)
+            pending = updated["pending_applies"]
+            index = next(i for i, item in enumerate(pending) if item["request_id"] == attempt.request_id)
+            row = pending.pop(index)
+            if not pending:
+                del updated["pending_applies"]
+            if receipt is not None:
+                # Recovering an earlier receipt cannot resolve a newer attempt.
+                for prior in pending[:index]:
+                    if (row["server_id"] and all(prior[key] == row[key] for key in ("evaluation_id", "target", "server_id"))
+                            and all(prior["handle"][key] == row["handle"][key]
+                                    for key in ("document_id", "document_epoch"))):
+                        prior.setdefault("superseded_by", attempt.request_id)
+                plan = attempt.plan
+                confirmed_at = utc_now()
+                updated.setdefault("applies", []).append({
+                    **row, "status": receipt.status, "profile_id": plan.profile_id,
+                    "profile_revision": plan.profile_revision, "applied_hashes": dict(receipt.applied_hashes),
+                    "handle_after": dict(receipt.handle_after), "command_id": receipt.command_id,
+                    "evaluation_digest": receipt.evaluation_digest, "provenance": dict(receipt.provenance),
+                    "applied_at": row["requested_at"] if recovered else confirmed_at,
+                    "recovered": recovered, "receipt_confirmed_at": confirmed_at,
+                })
+            self._commit_manifest_unlocked(updated, "commit_apply")
+            attempt.receipt = receipt
 
     def _finish_operation(self) -> None:
         with self._state_lock:

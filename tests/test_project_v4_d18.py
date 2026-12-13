@@ -14,11 +14,12 @@ import uuid
 import numpy as np
 import pytest
 
-from PySide6.QtWidgets import QApplication, QDialog, QFormLayout, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QMessageBox
 
 from apps.workbench_qt.material_study import (
     ExperimentImportDialog,
     MaterialStudyWindow,
+    NewStudyDialog,
     PrepMaterialApplyDialog,
 )
 from apps.workbench_qt.project_window import ProjectWindow
@@ -260,7 +261,10 @@ class _LoopbackPrepServer:
         self.calls: list[tuple[str, dict]] = []
         self.fail_commit = False
         self.committed_requests: list[dict] = []
-        self.handle = {"document_id": "doc-1", "document_epoch": 1, "revision": "rev-10"}
+        self.handle = {"document_id": "doc-1", "document_epoch": 1, "revision": 10}
+        self.drop_once = False
+        self.no_delivery = False
+        self.receipts = {}
         self.cards = [
             {
                 "ref": {"native_scope": "/MAT/LAW1/7", "material_id": 7, "keyword": "/MAT/LAW1"},
@@ -290,10 +294,11 @@ class _LoopbackPrepServer:
                 outer.calls.append((method, params))
 
                 if method == "document.describe":
-                    result = {"handle": dict(outer.handle)}
+                    result = {"handle": dict(outer.handle), "server_id": outer.server_id}
                 elif method == "document.cards":
                     result = {"handle": dict(outer.handle), "cards": list(outer.cards)}
                 elif method == "material.prepare_apply":
+                    outer.evaluation_digest = params["evaluation_digest"]
                     p = params.get("parameters") or {}
                     e_val = float(p.get("E", {}).get("value", 210000.0))
                     nu_val = float(p.get("nu", {}).get("value", 0.3))
@@ -301,7 +306,7 @@ class _LoopbackPrepServer:
                     base_sha = hashlib.sha256(b"baseline").hexdigest()
                     cand_sha = hashlib.sha256(f"{e_val}:{nu_val}:{rho_val}".encode("utf-8")).hexdigest()
                     result = {
-                        "plan_id": "prep-plan-1",
+                        "plan_id": str(uuid.uuid4()),
                         "supported": True,
                         "reason_codes": [],
                         "changes_preview": [
@@ -317,21 +322,34 @@ class _LoopbackPrepServer:
                         resp = {"id": req_id, "error": {"code": "document_conflict", "message": "stale revision"}}
                         self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
                         return
+                    if outer.no_delivery:
+                        return
+                    if req_id in outer.receipts:
+                        self.wfile.write(outer.receipts[req_id])
+                        return
                     outer.committed_requests.append(params)
-                    outer.handle = {"document_id": "doc-1", "document_epoch": 1, "revision": "rev-11"}
+                    outer.handle["revision"] += 1
                     result = {
                         "status": "committed",
                         "reason_codes": [],
-                        "applied_hashes": {"card_sha256": hashlib.sha256(b"committed").hexdigest()},
+                        "applied_hashes": params["candidate_hashes"],
+                        "evaluation_digest": outer.evaluation_digest,
+                        "provenance": params["provenance"],
                         "handle_after": dict(outer.handle),
-                        "command_id": "cmd-mat-101",
+                        "command_id": f"1:{outer.handle['revision']}",
                     }
                 else:
                     resp = {"id": req_id, "error": {"code": "method_not_found", "message": method}}
                     self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
                     return
 
-                self.wfile.write((json.dumps({"id": req_id, "result": result}) + "\n").encode("utf-8"))
+                payload = (json.dumps({"id": req_id, "result": result}) + "\n").encode("utf-8")
+                if method == "material.commit_apply":
+                    outer.receipts[req_id] = payload
+                    if outer.drop_once:
+                        outer.drop_once = False
+                        return
+                self.wfile.write(payload)
 
         class _Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
             allow_reuse_address = True
@@ -433,7 +451,19 @@ def test_project_window_research_box_launch_and_toolbox(tmp_path: Path, monkeypa
     monkeypatch.setattr(window.workbench.jobs, "launch", fake_launch)
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Save)
     box = window.add_box("research", "caelab_material_study")
+    monkeypatch.setattr(NewStudyDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
     window.open_box(box)
+    assert not launches and not window.project.nodes[box.node_id].files
+    assert not (window.project.run_store / "materials" / box.node_id).exists()
+
+    def choose_elastic(dialog):
+        assert dialog.model_combo.currentData() == "B-VIS-TRS-1"
+        dialog.model_combo.setCurrentIndex(dialog.model_combo.findData("A-ELA-ISO-1"))
+        dialog.name_edit.setText("탄성 동정")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(NewStudyDialog, "exec", choose_elastic)
+    window.open_selected()
 
     assert len(launches) == 1
     req = launches[0]
@@ -442,6 +472,24 @@ def test_project_window_research_box_launch_and_toolbox(tmp_path: Path, monkeypa
     assert "--project" in req.argv and "--node" in req.argv
     mat_ref = window.project.nodes[box.node_id].files["material_study"]
     assert Path(mat_ref.path).is_file()
+    with CalibrationStudyService.open(mat_ref.path) as opened:
+        assert opened._descriptor().model_id == "A-ELA-ISO-1" and opened.name == "탄성 동정"
+        original_id = opened.study_id
+        csv_file = tmp_path / "tensile.csv"
+        _write_uniaxial_csv(csv_file, E=210_000, nu=.30)
+        _seed_elastic_study(opened, csv_file)
+        evaluation = opened.evaluate({"E": 210000., "nu": .30, "rho": 7.85e-9},
+                                     expected_revision=opened.snapshot().document_revision)
+        opened.save(view_state={"selected_eval_id": evaluation.evaluation_id})
+    monkeypatch.setattr(NewStudyDialog, "exec", lambda self: pytest.fail("opened an existing study as new"))
+    window._dirty = False
+    assert window.open_project(proj_file, confirm=False)
+    window.open_box(window.boxes[box.node_id])
+    assert len(launches) == 2
+    target = window.project.nodes[box.node_id].files["material_study"]
+    with CalibrationStudyService.open(target.path) as reopened:
+        assert reopened.study_id == original_id
+        assert reopened.evaluation(evaluation.evaluation_id).physical_parameters["E"] == 210000.
 
     window._dirty = False
     window.close()
@@ -557,7 +605,7 @@ def test_prep_live_prepare_commit_and_conflict_failure(tmp_path: Path):
 
             receipt = svc.commit_apply(plan, expected_revision=svc.snapshot().document_revision, connection=client)
             assert receipt.status == "committed"
-            assert receipt.command_id == "cmd-mat-101"
+            assert receipt.command_id == "1:11"
             assert len(srv.committed_requests) == 1
             sent = srv.committed_requests[0]
             assert isinstance(sent.get("provenance"), dict)
@@ -713,7 +761,220 @@ def test_entry_points_plugin_discovery_and_native_run_hook(tmp_path: Path, monke
     assert observed_contexts[0].run_store_root == tmp_path / "native_runs"
 
 
+def test_new_study_action_keeps_original_until_both_choices_are_confirmed(tmp_path, monkeypatch):
+    _qt_app()
+    target = tmp_path / "steel.caemat.json"
+    win = MaterialStudyWindow()
+    try:
+        original = win.service.study_id
+        monkeypatch.setattr(NewStudyDialog, "exec", lambda _: QDialog.DialogCode.Rejected)
+        win.act_new.trigger()
+        assert win.service.study_id == original and not target.exists()
+
+        def elastic(dialog):
+            dialog.model_combo.setCurrentIndex(dialog.model_combo.findData("A-ELA-ISO-1"))
+            dialog.name_edit.setText("인장 시험")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(NewStudyDialog, "exec", elastic)
+        destinations = iter(["", str(target)])
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (next(destinations), ""))
+        win.act_new.trigger()
+        assert win.service.study_id == original and not target.exists()
+        win.act_new.trigger()
+        created = win.service.study_id
+        assert created != original and win.study_title_label.text() == "인장 시험"
+    finally:
+        win.close()
+    with CalibrationStudyService.open(target) as reopened:
+        assert reopened.study_id == created
+        assert reopened._descriptor().model_id == "A-ELA-ISO-1"
+        assert {p.id for p in reopened.parameters()} == {"E", "nu", "rho"}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_prep_apply_dialog_preserves_uncertain_commit_without_reapplying(tmp_path, monkeypatch, restart):
+    _qt_app()
+    monkeypatch.delenv("CAELAB_PREP_LIVE_DESCRIPTOR", raising=False)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, text: warnings.append(title))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.No)
+    server = _LoopbackPrepServer(tmp_path)
+    server.drop_once = True
+    path = tmp_path / "steel.caemat.json"
+    csv = tmp_path / "steel.csv"
+    _write_uniaxial_csv(csv)
+    try:
+        with CalibrationStudyService.create(path, name="Steel", model="A-ELA-ISO-1") as svc:
+            _seed_elastic_study(svc, csv)
+            eid = svc.evaluate({"E": 205_000., "nu": .31, "rho": 7.85e-9},
+                               expected_revision=svc.snapshot().document_revision).evaluation_id
+            dlg = PrepMaterialApplyDialog(svc, eid, connection=server.descriptor_path)
+            assert dlg.prepare_preview()
+            diff = dlg.preview_edit.toPlainText()
+            dlg.btn_commit.click()
+            assert warnings == ["적용 여부 미확인"]
+            assert dlg.apply_receipt is None and len(server.committed_requests) == 1
+            assert not dlg.btn_prepare.isEnabled() and "영수증" in dlg.btn_commit.text()
+            assert not dlg.load_material_cards() and not dlg.prepare_preview()
+            dlg.close()
+            if not restart:
+                server.handle["revision"] = 12  # Undo in Prep.
+                dlg = PrepMaterialApplyDialog(svc, eid)
+                assert dlg.preview_edit.toPlainText() == diff
+                dlg.btn_commit.click()
+                assert dlg.recovered and dlg.apply_receipt.command_id == "1:11"
+                assert dlg.apply_receipt.handle_after["revision"] == 11 and server.handle["revision"] == 12
+                assert not dlg.commit_prepared()
+                dlg.close()
+        with CalibrationStudyService.open(path) as reopened:
+            assert bool(reopened.pending_apply_status(eid)) == restart
+            if restart:
+                before = list(server.calls)
+                dlg = PrepMaterialApplyDialog(reopened, eid, connection=server.descriptor_path)
+                assert "미확인" in dlg.unit_summary_label.text() and not dlg.btn_commit.isEnabled()
+                assert not dlg.commit_prepared() and not dlg.load_material_cards()
+                assert server.calls == before
+                monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+                assert dlg.load_material_cards() and not dlg.btn_commit.isEnabled()
+                assert dlg.prepare_preview() and dlg.btn_commit.isEnabled()
+                dlg.close()
+        assert len(server.committed_requests) == 1
+        assert server.token not in path.read_text(encoding="utf8")
+    finally:
+        server.close()
+
+
+def test_select_one_of_two_unconfirmed_card_edits_and_reopen_receipt(tmp_path, monkeypatch):
+    _qt_app()
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    server = _LoopbackPrepServer(tmp_path)
+    server.cards.append(dict(server.cards[0], ref={"native_scope": "/MAT/LAW1/8", "material_id": 8,
+                                                   "keyword": "/MAT/LAW1"}, label="Plate"))
+    server.drop_once = True
+    path = tmp_path / "steel.caemat.json"
+    csv = tmp_path / "steel.csv"
+    _write_uniaxial_csv(csv)
+    try:
+        with CalibrationStudyService.create(path, name="Steel", model="A-ELA-ISO-1") as svc:
+            _seed_elastic_study(svc, csv)
+            eid = svc.evaluate({"E": 205_000., "nu": .31, "rho": 7.85e-9},
+                               expected_revision=svc.snapshot().document_revision).evaluation_id
+            dlg = PrepMaterialApplyDialog(svc, eid, connection=server.descriptor_path)
+            assert dlg.prepare_preview() and not dlg.commit_prepared()
+            first = svc.pending_apply_status(eid)["request_id"]
+            assert dlg.load_material_cards()
+            dlg.card_combo.setCurrentIndex(1)
+            server.no_delivery = True
+            assert dlg.prepare_preview() and not dlg.commit_prepared()
+            second = svc.pending_apply_status(eid)["request_id"]
+            dlg.close()
+            assert first != second and len(server.committed_requests) == 1
+            server.no_delivery = False
+            dlg = PrepMaterialApplyDialog(svc, eid)
+            assert "/MAT/LAW1/8" in dlg.apply_history.currentText()
+            dlg.apply_history.setCurrentIndex(2)
+            assert "/MAT/LAW1/7" in dlg.apply_history.currentText()
+            assert dlg.commit_prepared() and dlg.recovered
+            assert svc.pending_apply_status(eid)["request_id"] == second
+        with CalibrationStudyService.open(path) as reopened:
+            dlg = PrepMaterialApplyDialog(reopened, eid)
+            assert "미확인" in dlg.apply_history.currentText() and not dlg.btn_commit.isEnabled()
+            dlg.apply_history.setCurrentIndex(2)
+            assert "개정 11" in dlg.preview_edit.toPlainText() and "1:11" in dlg.preview_edit.toPlainText()
+            assert not dlg.btn_commit.isEnabled()
+            dlg.close()
+            other = reopened.evaluate({"E": 207_000., "nu": .31, "rho": 7.85e-9},
+                                      expected_revision=reopened.snapshot().document_revision).evaluation_id
+        before = path.read_bytes(), list(server.calls)
+        monkeypatch.setenv("CAELAB_PREP_LIVE_DESCRIPTOR", str(server.descriptor_path))
+        inspected = []
+
+        def inspect(dlg):
+            inspected.append(dlg.apply_history.currentText())
+            assert not dlg.btn_load_cards.isEnabled() and not dlg.btn_commit.isEnabled()
+            assert not dlg.prepare_preview() and not dlg.commit_prepared() and not dlg.load_material_cards()
+            dlg.apply_history.setCurrentIndex(2)
+            inspected.append(dlg.preview_edit.toPlainText())
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(PrepMaterialApplyDialog, "exec", inspect)
+        win = MaterialStudyWindow(study_path=path, read_only=True)
+        try:
+            from PySide6.QtCore import Qt
+
+            table = win.history_table
+            indices = {table.item(i, 0).data(Qt.ItemDataRole.UserRole): i for i in range(table.rowCount())}
+            for selected in (eid, other, eid):
+                table.selectRow(indices[selected])
+                assert win.btn_apply_prep.isEnabled() == win.act_apply_prep.isEnabled() == (selected == eid)
+            win.act_apply_prep.trigger()
+            assert "미확인" in inspected[0] and "개정 11" in inspected[1]
+        finally:
+            win.close()
+        assert before == (path.read_bytes(), server.calls)
+        assert len(server.committed_requests) == 1
+    finally:
+        server.close()
+
+
+def test_elastic_csv_scales_follow_the_selected_channels_and_units(tmp_path, monkeypatch):
+    _qt_app()
+    csv = tmp_path / "sample.csv"
+    _write_uniaxial_csv(csv)
+    path = tmp_path / "example.caemat.json"
+    with CalibrationStudyService.create(path, name="Elastic", model="A-ELA-ISO-1"):
+        pass
+    win = MaterialStudyWindow(study_path=path)
+    try:
+        def edit(dlg):
+            assert dlg.kind_combo.currentData() == "uniaxial"
+            dlg.val2_col_combo.setCurrentText("lat_strain")
+            assert not dlg.aux_scale_spin.isHidden()
+            assert dlg.build_import_kwargs()["scales"] == {"axial_stress": 100., "transverse_strain": .001}
+            dlg.dep_unit_combo.setCurrentText("Pa")
+            dlg.scale_spin.setValue(.25)
+            dlg.dep_unit_combo.setCurrentText("GPa")
+            assert dlg.scale_spin.value() == 2.5e-10
+            dlg.dep_unit_combo.setCurrentText("Pa")
+            assert dlg.scale_spin.value() == .25
+            dlg.dep_unit_combo.setCurrentText("MPa")
+            dlg.scale_spin.setValue(200.)
+            dlg.aux_scale_spin.setValue(.0001)
+            for unit, stress in (("GPa", .2), ("kPa", 200_000.), ("Pa", 2e8), ("MPa", 200.)):
+                dlg.dep_unit_combo.setCurrentText(unit)
+                assert unit in dlg.scale_label.text()
+                assert dlg.build_import_kwargs()["scales"] == {"axial_stress": stress, "transverse_strain": .0001}
+            dlg.val2_col_combo.setCurrentIndex(0)
+            assert dlg.aux_scale_spin.isHidden()
+            assert dlg.build_import_kwargs()["scales"] == {"axial_stress": 200.}
+            dlg.val2_col_combo.setCurrentText("lat_strain")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(csv), ""))
+        monkeypatch.setattr(ExperimentImportDialog, "exec", edit)
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+        win.on_import_csv()
+        assert not warnings
+        dialog = ExperimentImportDialog(csv, win)
+        dialog.val2_col_combo.setCurrentText("lat_strain")
+        dialog.kind_combo.setCurrentIndex(dialog.kind_combo.findData("shear"))
+        assert dialog.aux_scale_spin.isHidden()
+        assert set(dialog.build_import_kwargs()["scales"]) == {"shear_stress"}
+        dialog.close()
+    finally:
+        win.close()
+    with CalibrationStudyService.open(path, read_only=True) as svc:
+        comps = svc.comparisons()
+        assert {c.observable_id: c.scale for c in comps} == {"axial_stress": 200., "transverse_strain": .0001}
+        assert all(c.acceptance_limit is None and c.weight == .5 for c in comps)
+
+
 def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
+    from PySide6.QtCore import Qt
+
     _qt_app()
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -733,6 +994,24 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
 
     win = MaterialStudyWindow(study_path=study_path)
     try:
+        roots = [win.study_tree.topLevelItem(i) for i in range(win.study_tree.topLevelItemCount())]
+        initial = next(item for item in roots if item.text(0).startswith("매개변수 초기값"))
+        e_row = next(i for i in range(win.param_table.rowCount())
+                     if win.param_table.item(i, 0).data(Qt.ItemDataRole.UserRole) == "E")
+        assert initial.child(e_row).text(0).startswith("E = ")
+        assert float(win.param_table.item(e_row, 7).text()) == 210_000.0
+        plotted = {}
+        for index in range(win.plot_selector.count()):
+            win.plot_selector.setCurrentIndex(index)
+            channel = win.plot_selector.currentData()
+            assert channel[:2] == ("channel", "u_train")
+            assert len(win.ax_curve.lines) == 2 and len(win.ax_resid.lines) >= 1
+            assert all(data[2] == channel[2] for data in win._plot_channels.values())
+            assert win.ax_curve.get_xscale() == win.ax_resid.get_xscale() == "linear"
+            plotted[channel[2]] = (win.ax_curve.get_ylabel(), np.array(win.ax_curve.lines[1].get_ydata()))
+        assert "MPa" in plotted["axial_stress"][0]
+        assert "횡방향 변형률" in plotted["transverse_strain"][0] and "MPa" not in plotted["transverse_strain"][0]
+        np.testing.assert_allclose(plotted["transverse_strain"][1], -.30 * plotted["axial_stress"][1] / 210000.)
         imp = ExperimentImportDialog(u_csv, win)
         kinds = [imp.kind_combo.itemData(i) for i in range(imp.kind_combo.count())]
         assert kinds == ["uniaxial", "shear"]
@@ -792,7 +1071,7 @@ def test_offscreen_elastic_dialogs_and_provenance(tmp_path: Path, monkeypatch):
             assert dlg.btn_commit.isEnabled() is True
             assert "/MAT/LAW1" in dlg.card_combo.currentText()
             assert dlg.commit_prepared() is True, f"commit_prepared warnings={warnings}"
-            assert dlg.apply_receipt is not None and dlg.apply_receipt.command_id == "cmd-mat-101"
+            assert dlg.apply_receipt is not None and dlg.apply_receipt.command_id == "1:11"
             dlg.close()
         finally:
             srv.close()
