@@ -66,7 +66,10 @@ def window(app, tmp_path, monkeypatch):
     instance = ExpertWindow(tmp_path / 'discussion.json')
     instance.role.setCurrentIndex(instance.role.findData('interpretation'))
     yield instance, provider
-    instance.close()
+    if not instance._closed:
+        assert instance.close()
+    from trace_wait import dispose_closed_window
+    dispose_closed_window(instance)
 
 
 def attach(window, tmp_path, text, name='input.inp'):
@@ -1103,6 +1106,8 @@ def test_trace_reports_assessment_as_part_of_provider_requests(window, monkeypat
                                 budget_used=dict(rounds=3, assessment_calls=1, tool_calls=1))]
     summaries = []
     def inspect(dialog):
+        from trace_wait import wait_for_trace
+        wait_for_trace(dialog)
         summaries.append(dialog.findChild(QLabel, 'trace_verification_badge').text())
         return QDialog.Accepted
     monkeypatch.setattr(QDialog, 'exec', inspect)
