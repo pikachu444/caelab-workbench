@@ -52,12 +52,13 @@ class _Prep:
             self.describes += 1
             reply = {"result": {"handle": self.handle, "server_id": self.server_id}}
         elif method == "material.prepare_apply":
+            card = params["target"]["object_id"]
             self.digest = params["evaluation_digest"]
             self.provenance = {k: params[k] for k in prep_live.PROVENANCE_FIELDS}
             reply = {"result": {
                 "plan_id": str(uuid4()), "handle": self.handle, "evaluation_digest": self.digest,
-                "baseline_hashes": {"steel": ("b" if self.noop else "a") * 64},
-                "candidate_hashes": {"steel": "b" * 64, "provenance": self.provenance},
+                "baseline_hashes": {card: ("b" if self.noop else "a") * 64},
+                "candidate_hashes": {card: "b" * 64, "provenance": self.provenance},
                 "supported": True,
             }}
         else:
@@ -77,7 +78,8 @@ class _Prep:
                     revision = self.handle["revision"]
                     self.cache[key] = {"result": {
                         "status": "committed", "reason_codes": [], "evaluation_digest": self.digest,
-                        "applied_hashes": {"steel": "b" * 64}, "provenance": dict(self.provenance),
+                        "applied_hashes": {k: v for k, v in params["candidate_hashes"].items() if k != "provenance"},
+                        "provenance": dict(self.provenance),
                         "handle_after": dict(self.handle), "command_id": None if self.noop else f"epoch:{revision}",
                     }}
             if self.drop:
@@ -239,6 +241,8 @@ def test_new_preview_after_uncertain_commit_retains_history_and_allows_noop(live
     pending, = saved["pending_applies"]
     assert pending["request_id"] == row["request_id"]
     assert pending["superseded_by"] == saved["applies"][0]["request_id"]
+    assert svc.pending_apply(plan.evaluation_id, request_id=row["request_id"]) is None
+    assert svc.apply_history(plan.evaluation_id) == [saved["applies"][0], pending]
 
 
 def test_recovery_never_initiates_a_commit_and_stale_or_forged_plan_never_sends(live):
@@ -330,3 +334,64 @@ def test_receipt_write_failure_leaves_only_the_original_request_recoverable(live
     receipt = svc.recover_apply_receipt(plan, expected_revision=svc.snapshot().document_revision)
     assert receipt.command_id == "epoch:1" and prep.commands == 1
     assert len(json.loads(path.read_text(encoding="utf-8"))["applies"]) == 1
+
+
+def test_select_earlier_card_receipt_while_another_is_unconfirmed(live):
+    prep, svc, prepare = live
+    first = prepare()
+    eid = first.evaluation_id
+    a = _unknown(svc, first)
+    prep.target.update(object_id="bolt", native_scope="/MAT/LAW1/8")
+    prep.drop = True
+    second = prepare()
+    b = _unknown(svc, second)
+    assert svc.apply_history(eid) == [b, a]
+    assert svc.apply_history("other") == []
+    assert svc.pending_apply(eid) is second
+    assert svc.pending_apply(eid, request_id="other") is None
+    assert svc.pending_apply("other", request_id=a["request_id"]) is None
+
+    # Editing the copy neither rebinds the request nor changes the saved target.
+    svc.apply_history(eid)[1]["target"]["object_id"] = "wrong"
+    selected = svc.pending_apply(eid, request_id=a["request_id"])
+    assert selected is first
+    svc.recover_apply_receipt(selected, expected_revision=svc.snapshot().document_revision)
+    assert [request["id"] for request in prep.commits] == [a["request_id"], b["request_id"], a["request_id"]]
+    assert prep.commands == 2
+    assert svc.pending_apply(eid, request_id=a["request_id"]) is None
+    assert svc.pending_apply(eid, request_id=b["request_id"]) is second
+    pending, saved = svc.apply_history(eid)
+    assert pending == b and saved["request_id"] == a["request_id"]
+    assert saved["target"]["object_id"] == "steel" and pending["target"]["object_id"] == "bolt"
+    assert saved["status"] == "committed" and saved["command_id"] == "epoch:1"
+    assert saved["handle_after"]["revision"] == 1 and prep.handle["revision"] == 2
+
+    path = svc.snapshot().path
+    svc.close()
+    with CalibrationStudyService.open(path) as reopened:
+        assert reopened.apply_history(eid) == [b, saved]
+        assert reopened.pending_apply_status(eid) == b
+        assert reopened.pending_apply(eid, request_id=b["request_id"]) is None
+
+
+def test_legacy_receipt_is_readable_without_an_invented_request_id(live):
+    _, svc, prepare = live
+    plan = prepare()
+    path = Path(svc.snapshot().path)
+    svc.close()
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["applies"] = [{
+        "evaluation_id": plan.evaluation_id, "plan_id": plan.plan_id, "status": "committed",
+        "target": {"object_id": "steel", "connection": {"token": "old-secret"}},
+        "handle_after": {**plan.handle, "revision": 1}, "command_id": "epoch:1",
+        "applied_at": "2026-01-01T00:00:00+00:00",
+    }]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    before = path.read_bytes()
+    with CalibrationStudyService.open(path, read_only=True) as reopened:
+        row, = reopened.apply_history(plan.evaluation_id)
+        assert row["legacy"] and row["request_id"] is None
+        assert row["requested_at"] == row["applied_at"] and row["command_id"] == "epoch:1"
+        assert row["target"] == {"object_id": "steel"}
+        assert reopened.pending_apply(plan.evaluation_id) is None
+    assert path.read_bytes() == before
