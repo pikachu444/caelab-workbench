@@ -21,6 +21,7 @@ else:
 
 PORTABLE_FILENAME = "CAELab_v1.0_Portable.zip"
 SETUP_FILENAME = "CAELab_v1.0_Setup.exe"
+PREP_CHECKS = ("prep_executable", "install_registry", "v3_kernel_dll", "openmp_dll", "gmsh_dll")
 
 
 def _write_sha256(target: Path) -> Path:
@@ -85,7 +86,9 @@ def build_v1_release(
     if not isinstance(app_version, str) or not app_version.startswith("1.0."):
         raise RuntimeError(f"Expected CAELab v1.0.x project version in manifest, got {app_version!r}")
     prep_checks = manifest.get("unified_prep_checks")
-    if require_prep and (not isinstance(prep_checks, dict) or not all(prep_checks.values())):
+    if require_prep and (not isinstance(prep_checks, dict) or
+                         any(prep_checks.get(name) is not True for name in PREP_CHECKS) or
+                         not all(prep_checks.values())):
         raise RuntimeError(f"Unified Prep packaging checks failed: {prep_checks!r}")
 
     verified_zip = archive.archive_candidate(manifest_path, archive_dir)
@@ -124,7 +127,27 @@ def build_v1_release(
     if f"AppVersion={app_version}" not in iss_text:
         raise RuntimeError(f"setup.iss does not declare expected AppVersion={app_version}")
 
-    (dist_dir / "release-summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # The local return value locates private build records. Only portable names,
+    # digests and validated scalar values belong in the downloadable directory.
+    public = {
+        "schema_version": 1,
+        "app_version": app_version,
+        "source_revision": manifest["source_revision"],
+        "base_revision": manifest["base_revision"],
+        "original_build_manifest_sha256": archive._sha(manifest_path),
+        "portable_zip": portable_out.name,
+        "portable_sha256_file": portable_sha.name,
+        "portable_sha256": portable_sha.read_text(encoding="ascii").split()[0],
+        "unified_prep_checks": {name: prep_checks.get(name) is True for name in PREP_CHECKS}
+        if isinstance(prep_checks, dict) else None,
+        "setup_exe": None,
+        "setup_sha256_file": None,
+        "setup_sha256": None,
+    }
+    if iscc is not None:
+        public.update(setup_exe=setup_out.name, setup_sha256_file=setup_sha.name,
+                      setup_sha256=setup_sha.read_text(encoding="ascii").split()[0])
+    (dist_dir / "release-summary.json").write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result
 
 
