@@ -379,6 +379,14 @@ class SystemBox(QGraphicsItem):
         self.detail = detail
         self.update()
 
+    @property
+    def has_error(self):
+        return self.status_error or self.state in {"failed", "missing"}
+
+    @property
+    def has_warning(self):
+        return self.status_warning or self.state in {"stale", "changed", "cancelled", "interrupted"}
+
     def paint(self, painter, option, widget=None) -> None:
         p = get_palette()
         painter.save()
@@ -397,8 +405,7 @@ class SystemBox(QGraphicsItem):
                          QColor(str(p["box_selected_header_bg"] if self.isSelected() else p["box_header_bg"])))
         painter.setPen(QPen(QColor(str(p["border_subtle"])), 1))
         painter.drawLine(QPointF(1.5, 26.5), QPointF(BOX_W - 1.5, 26.5))
-        is_err = self.status_error or self.state in {"failed", "missing"}
-        is_warn = self.status_warning or self.state in {"stale", "changed", "cancelled", "interrupted"}
+        is_err, is_warn = self.has_error, self.has_warning
         is_run = self.state in {"queued", "preparing", "running"}
         is_ok = self.state in {"ready", "completed", "opened"}
         tone, symbol = (("error", "×") if is_err else ("warning", "!") if is_warn else
@@ -922,7 +929,6 @@ class ProjectWindow(QMainWindow):
         self.run_timer.setInterval(1500)
         self.run_timer.timeout.connect(self._poll_runs)
         self.run_timer.start()
-        self._run_signature = None
 
     def _build_ui(self) -> None:
         file_menu = self.menuBar().addMenu("파일(&F)")
@@ -1529,6 +1535,8 @@ class ProjectWindow(QMainWindow):
             event.ignore()
 
     def _show_project(self) -> None:
+        self._display_runs = {}
+        self._run_signature = None
         self._loading = True
         self.scene.clearSelection()
         self.connectors.clear()
@@ -1627,8 +1635,29 @@ class ProjectWindow(QMainWindow):
             node_id, role = edge.source_id, edge.source_role
         return node_id, role
 
+    def _display_input(self, node_id):
+        reference = self.workbench.input_file(self.project, node_id)
+        node = self.project.nodes[node_id]
+        if node.kind != 'results' or node.program_id not in {'paraview', 'prepomax'}:
+            return reference
+        owner, role = self._file_owner(node_id)
+        run = self._display_runs.get(owner) if role == 'output' else None
+        if run is None:
+            # A broken or removed selection must not fall back to the previous solver output.
+            if role == 'output' and reference and self._is_run_file(reference.path):
+                return None
+            return reference
+        if not run.finished_at:
+            return reference
+        from caelab.native.evidence import recorded_result_reference
+
+        try:
+            return recorded_result_reference(run, native_format='frd' if node.program_id == 'prepomax' else None)
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            return None
+
     def _box_name(self, box):
-        reference = self.workbench.input_file(self.project, box.node_id) or self.project.nodes[box.node_id].files.get('output')
+        reference = self._display_input(box.node_id) or self.project.nodes[box.node_id].files.get('output')
         return f'{box.title} · {self._summary_file_name(reference.path)[0]}' if reference else box.title
 
     @staticmethod
@@ -1657,7 +1686,7 @@ class ProjectWindow(QMainWindow):
         self.exec_metrics_card.hide()
         if not selected:
             self.project_brief_title.setText(f"프로젝트 개요 — {self.project.name}")
-            problems = sum(1 for box in self.boxes.values() if box.status_warning or box.status_error)
+            problems = sum(1 for box in self.boxes.values() if box.has_warning or box.has_error)
             self.project_brief_body.setText(
                 f"프로그램 {len(self.boxes)}개 · 연결 {len(self.project.connections)}개 · 확인 필요 {problems}개\n"
                 "프로그램 상자를 선택하면 입력과 출력을 확인하고 전용 프로그램을 열 수 있습니다.")
@@ -1756,7 +1785,7 @@ class ProjectWindow(QMainWindow):
             self.program_choice.blockSignals(False)
             self.program_choice_row.show()
         self.selection_name.setText(_program_title(node.program_id, node.kind))
-        reference = self.workbench.input_file(self.project, node.id)
+        reference = self._display_input(node.id)
         if node.kind == 'preprocessor':
             document = node.files.get('document')
             self.document_section.show()
@@ -1906,14 +1935,14 @@ class ProjectWindow(QMainWindow):
             document = self.project.nodes[box.node_id].files.get('document')
             if document is not None:
                 return self._file_status(document) == 'missing'
-        reference = self.workbench.input_file(self.project, box.node_id)
+        reference = self._display_input(box.node_id)
         direct = self._file_owner(box.node_id) == (box.node_id, 'input')
         return direct and box.kind in {'geometry', 'preprocessor', 'mesh', 'results'} and (reference is None or self._file_status(reference) == 'missing')
 
     def _needs_upstream(self, box):
         if box.kind in {'preprocessor', 'geometry'} and self.project.nodes[box.node_id].files.get('document') is not None:
             return False
-        reference = self.workbench.input_file(self.project, box.node_id)
+        reference = self._display_input(box.node_id)
         return (box.kind in {'geometry', 'preprocessor', 'mesh', 'results'}
                 and self._file_owner(box.node_id) != (box.node_id, 'input')
                 and (reference is None or self._file_status(reference) == 'missing'))
@@ -2392,7 +2421,7 @@ class ProjectWindow(QMainWindow):
 
     def _reflect_node(self, node_id: str) -> None:
         node, box = self.project.nodes[node_id], self.boxes[node_id]
-        reference = self.workbench.input_file(self.project, node_id)
+        reference = self._display_input(node_id)
         unit_ref = reference or node.files.get('output')
         if unit_ref is not None and unit_ref.units:
             vals = [str(v).strip() for v in unit_ref.units.values() if str(v).strip()]
@@ -2492,6 +2521,7 @@ class ProjectWindow(QMainWindow):
 
     def _poll_runs(self) -> None:
         if self.project.path is None:
+            self._display_runs = {}
             return
         signature = []
         run_states = {}
@@ -2512,6 +2542,7 @@ class ProjectWindow(QMainWindow):
                 run_states[node_id] = ("failed", _problem_text(error))
                 signature.append((node_id, str(error)))
         # Selecting a run can replace/remove outputs and invalidate downstream nodes.
+        self._display_runs = run_objects
         for node_id in self.boxes:
             self._reflect_node(node_id)
         for node_id, (state, reason) in run_states.items():
@@ -2522,6 +2553,8 @@ class ProjectWindow(QMainWindow):
                 box.status_label = _run_text(run)
                 box.status_error = run.state == 'completed' and run.parse_state == 'failed'
                 box.status_warning = bool(run.stale or run.parse_state in {'missing', 'partial', 'unsupported'})
+        signature.extend((box.node_id, box.file_label, box.state, box.status_label,
+                          box.status_warning, box.status_error) for box in self.boxes.values())
         signature = tuple(signature)
         if signature != getattr(self, "_run_signature", None):
             self._run_signature = signature

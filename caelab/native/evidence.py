@@ -404,8 +404,7 @@ def verify_evidence(evidence: dict, asset_root: Path) -> list[str]:
     return issues
 
 
-def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
-    """Open verified exchange files or a preserved CalculiX FRD from the selected run."""
+def _result_name(run, native_format, frame_index):
     _terminal(run)
     files = run.result.get('exchange_files', [])
     if frame_index is not None:
@@ -429,6 +428,25 @@ def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
         chosen = 'model.frd'
     if chosen is None:
         raise ValueError('선택 실행에 열 수 있는 PVD/VTU 결과 파일이 없습니다.')
+    return chosen
+
+
+def recorded_result_reference(run, *, native_format=None):
+    """Display the recorded target. Opening still verifies the entire exchange below."""
+    from ..project import FileReference
+
+    name = _result_name(run, native_format, None)
+    path = _inside(run.workdir, name)
+    digest = run.snapshot.get('artifacts', {}).get(name)
+    if not digest:
+        raise ValueError('교환 파일 무결성을 확인할 수 없습니다.')
+    return FileReference(str(path), digest, dict(run.units), run.unit_source, run.stale)
+
+
+def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
+    """Open verified exchange files or a preserved CalculiX FRD from the selected run."""
+    chosen = _result_name(run, native_format, frame_index)
+    files = run.result.get('exchange_files', [])
     expected = run.snapshot.get('artifacts', {})
     def verify(relative):
         path = _inside(run.workdir, relative)

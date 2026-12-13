@@ -218,6 +218,63 @@ def test_dat_only_sets_are_visible_without_inventing_frd_or_reaction(analysis, t
     assert window.result_unit_badge.text() == '단위: mm · N (MPa)'
 
 
+def test_parent_reports_the_selected_viewer_file_and_counts_each_flag_once(app, tmp_path, monkeypatch):
+    from apps.workbench_qt.project_window import ProjectWindow
+    from caelab.native import evidence
+    from caelab.native.run_store import RunStore
+    from test_native_evidence import make_run
+
+    run = make_run(tmp_path)
+    wb = Workbench()
+    project = wb.new_native_project()
+    solver = wb.add_program_node(project, "analysis", "calculix")
+    pv = wb.add_program_node(project, "results", "paraview")
+    pmx = wb.add_program_node(project, "results", "prepomax")
+    expert = wb.add_program_node(project, "expert", "expert")
+    wb.set_node_file(project, solver.id, run.input_path, units=run.units, unit_source=run.unit_source)
+    for viewer in (pv, pmx):
+        wb.connect_nodes(project, solver.id, viewer.id)
+    wb.connect_nodes(project, pv.id, expert.id, source_role="input")
+    wb.save_native_project(project, tmp_path / "project.json")
+    run.node_id = solver.id
+    store = RunStore(project.run_store)
+    store.write(run)
+    store.select(solver.id, run.id)
+    pvd = evidence.native_results_file(run)
+    frd = evidence.native_results_file(run, native_format="frd")
+    monkeypatch.setattr(evidence, "_sha", lambda *_: pytest.fail("polling rehashed the exchange"))
+    win = ProjectWindow(workbench=wb, project_path=project.path)
+    try:
+        box = win.boxes[pv.id]
+        assert box.file_label == pvd.name and pvd.name in box.toolTip()
+        assert win.boxes[pmx.id].file_label == win.boxes[expert.id].file_label == frd.name
+        assert Path(win.project.input_file(pv.id).path) == frd
+        assert "확인 필요 3개" in win.project_brief_body.text()
+        box.setSelected(True)
+        win._selection_changed()
+        assert win.input_value.text() == pvd.name and pvd.name in win.input_value.toolTip()
+        assert pvd.name in win._box_name(box)
+        saved = pvd.read_bytes()
+        pvd.write_bytes(saved + b" ")
+        win._poll_runs()
+        assert "변경됨" in win.input_summary.text()
+        pvd.unlink()
+        win._poll_runs()
+        # The store rejects the whole selection if a recorded asset disappears.
+        assert win.boxes[solver.id].state == "failed" and win._needs_upstream(box)
+        assert not win.input_value.text() and not win.input_value.toolTip()
+        assert frd.name not in box.file_label + box.toolTip()
+        pvd.write_bytes(saved)
+        win._poll_runs()
+        assert win.input_value.text() == pvd.name and not win._needs_upstream(box)
+        win.scene.clearSelection()
+        assert "확인 필요 3개" in win.project_brief_body.text()
+        assert not wb.jobs.launches
+    finally:
+        win._dirty = False
+        win.close()
+
+
 def test_parent_updates_connected_result_when_other_window_selects_failed_run(app, tmp_path):
     from apps.workbench_qt.project_window import ProjectWindow
     from caelab.native.run_store import NativeRun, RunStore
