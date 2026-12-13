@@ -1335,6 +1335,7 @@ def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeyp
     assert turn["budget_used"]["assessment_calls"] == 1
     first, second = calls
     assert "tools" not in first[0] and "tools" in second[0]
+    assert all("response_format" not in body for body, _ in calls)
     assert 0 < second[1] <= first[1] <= 60
     assert turn["capability_limits"]["semantic_relevance_assessed"] is True
     decision, = turn["retrieval_decisions"]
@@ -1369,6 +1370,141 @@ def test_explicit_provider_assessment_binds_sources_and_rounds(tmp_path, monkeyp
     assert len(calls) == 2
     (assets / decision["assessment_trace_ref"]["path"]).write_bytes(b"{}")
     assert discussions.discussion_issues(path)
+
+
+@pytest.mark.parametrize("mode", ["ok", "ignored", "wrong-quote", "missing", "uncertain", "out-of-scope",
+                                  "length", 400, 422])
+def test_d20_local_v2_schema_applies_to_assessment_only(tmp_path, monkeypatch, mode):
+    from urllib.error import HTTPError
+    from caelab.artifact_refs import canonical_sha256
+
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=2)
+    calls = []
+
+    def respond(req, timeout):
+        body = json.loads(req.data)
+        calls.append((body, timeout))
+        finish = "stop"
+        if len(calls) == 1:
+            if mode in (400, 422):
+                raise HTTPError(req.full_url, mode, "Rejected", {}, io.BytesIO(b"private-provider-error"))
+            data = json.loads(body["messages"][1]["content"])
+            result = _quote_reply(data, "never supplied" if mode == "wrong-quote" else "penalty stiffness")
+            if mode in ("missing", "uncertain", "out-of-scope"):
+                result["checks"][0].update(relation="missing" if mode == "out-of-scope" else mode,
+                                           candidate_ids=[], quoted_spans=[])
+            if mode == "out-of-scope":
+                result["out_of_scope"].update(is_non_cae=True, original_spans=[{"start": 0, "end": 7}])
+            if mode == "length":
+                finish = "length"
+            content = "No JSON was generated." if mode == "ignored" else json.dumps(result)
+        else:
+            content = "Answer without a citation"
+        return _FakeHTTPResp({"choices": [{"message": {"role": "assistant", "content": content},
+                                           "finish_reason": finish}]})
+
+    monkeypatch.setattr(provider_steps.urllib.request, "urlopen", respond)
+    monkeypatch.setattr(experts, "get_provider", lambda _: experts.LocalLLMProvider())
+    turn = _ask_theory(path, retrieval_assessment_profile_ref=ref)
+    assert turn["status"] == "completed" and turn["reply"] == "Answer without a citation"
+    assert not turn["citations"]["verified"]
+    assert len(calls) == turn["budget_used"]["rounds"] == 2 and turn["budget_used"]["assessment_calls"] == 1
+    assert 0 < calls[1][1] <= calls[0][1] <= 60
+    first, second = (body for body, _ in calls)
+    assert "tools" not in first and "response_format" not in second and "tools" in second
+    fmt = first["response_format"]
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is True
+    root = fmt["json_schema"]["schema"]
+    check = root["properties"]["checks"]["items"]
+    span = check["properties"]["quoted_spans"]["items"]
+    scope = root["properties"]["out_of_scope"]
+    for obj in (root, check, span, scope, scope["properties"]["original_spans"]["items"]):
+        assert obj["additionalProperties"] is False and set(obj["properties"]) == set(obj["required"])
+    request = json.loads(first["messages"][1]["content"])
+    assert check["properties"]["requirement_id"]["enum"] == [r["requirement_id"] for r in request["requirements"]]
+    assert check["properties"]["relation"]["enum"] == ["satisfied", "missing", "uncertain"]
+    assert check["properties"]["candidate_ids"]["items"] == span["properties"]["candidate_id"]
+    assert span["properties"]["candidate_id"]["enum"] == turn["citations"]["shown_ids"]
+    assert span["properties"]["quote"] == {"type": "string"}
+    assert scope["properties"]["is_non_cae"] == {"type": "boolean"}
+    decision, = turn["retrieval_decisions"]
+    assert decision["status"] == ("supported" if mode == "ok" else "insufficient")
+    assets = tmp_path / "assets"
+    trace = json.loads((assets / turn["tool_trace_ref"]["path"]).read_bytes())
+    event = json.loads((assets / trace["events"][1]["path"]).read_bytes())
+    assert event["stage"] == "retrieval_assessment"
+    assert event["response_format_sha256"] == canonical_sha256(fmt)
+    if mode in (400, 422):
+        assert "RETRIEVAL_ASSESSMENT_SCHEMA_REQUEST_REJECTED" in decision["missing_evidence"]
+        assert event["http_status"] == mode
+        assert all(b"private-provider-error" not in p.read_bytes() for p in [path, *assets.rglob("*.json")])
+    elif mode in ("ignored", "wrong-quote"):
+        assert "RETRIEVAL_ASSESSMENT_INVALID_RESPONSE" in decision["missing_evidence"]
+    elif mode == "length":
+        assert "RETRIEVAL_ASSESSMENT_TRUNCATED" in decision["missing_evidence"]
+    else:
+        assert "RETRIEVAL_ASSESSMENT_INVALID_RESPONSE" not in decision["missing_evidence"]
+    assert discussions.load_discussion(path)["turns"][-1] == turn and not discussions.discussion_issues(path)
+
+
+@pytest.mark.parametrize("version", [None, 1, "stale-v2"])
+def test_d20_local_non_schema_profiles_keep_original_wire_contract(tmp_path, monkeypatch, version):
+    path, v1 = _assessment_setup(tmp_path, monkeypatch)
+    ref = v1 if version == 1 else None
+    if version == "stale-v2":
+        ref = dict(_assessment_ref(2), content_sha256="71d8730203f1f82595213b96ace25e414315b5c154c4a2217a99c72dc864e574")
+    calls = []
+
+    def respond(req, timeout):
+        body = json.loads(req.data)
+        calls.append(body)
+        content = "General answer" if "tools" in body else json.dumps(
+            _assessment_reply(json.loads(body["messages"][1]["content"])))
+        return _FakeHTTPResp({"choices": [{"message": {"role": "assistant", "content": content},
+                                           "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(provider_steps.urllib.request, "urlopen", respond)
+    monkeypatch.setattr(experts, "get_provider", lambda _: experts.LocalLLMProvider())
+    turn = _ask_theory(path, retrieval_assessment_profile_ref=ref)
+    assert turn["status"] == "completed" and len(calls) == (2 if version == 1 else 1)
+    assert not any("response_format" in call for call in calls)
+    if version == "stale-v2":
+        assert "RETRIEVAL_PROFILE_UNAVAILABLE" in turn["retrieval_decisions"][0]["missing_evidence"]
+
+
+def test_d20_cancel_local_schema_post_never_retries_or_settles_late(tmp_path, monkeypatch):
+    import threading
+
+    path, ref = _assessment_setup(tmp_path, monkeypatch, version=2)
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def respond(req, timeout):
+        body = json.loads(req.data)
+        calls.append(body)
+        entered.set()
+        release.wait(5)
+        content = json.dumps(_quote_reply(json.loads(body["messages"][1]["content"])))
+        exited.set()
+        return _FakeHTTPResp({"choices": [{"message": {"role": "assistant", "content": content},
+                                           "finish_reason": "stop"}]})
+
+    def cancel():
+        if entered.is_set():
+            raise RuntimeError("cancelled")
+
+    monkeypatch.setattr(provider_steps.urllib.request, "urlopen", respond)
+    monkeypatch.setattr(experts, "get_provider", lambda _: experts.LocalLLMProvider())
+    try:
+        turn = _ask_theory(path, retrieval_assessment_profile_ref=ref, check_cancelled=cancel)
+        assert entered.is_set() and turn["status"] == "cancelled"
+        assert turn["budget_used"]["rounds"] == turn["budget_used"]["assessment_calls"] == 1
+        assert not turn["citations"]["verified"] and not turn["capability_limits"]["semantic_relevance_assessed"]
+    finally:
+        release.set()
+    assert exited.wait(1) and len(calls) == 1 and "response_format" in calls[0] and "tools" not in calls[0]
+    assert not list((tmp_path / "assets").rglob("retrieval_trace_*.json"))
+    assert discussions.load_discussion(path)["turns"][-1] == turn and not discussions.discussion_issues(path)
 
 
 @pytest.mark.parametrize("adapter, response, finish", [

@@ -415,6 +415,7 @@ class ChatToolsAdapter:
         tools: Sequence[Mapping[str, Any]],
         deadline: float | None = None,
         cancel: Callable[[], Any] | None = None,
+        response_format: Mapping[str, Any] | None = None,
     ) -> ProviderStep:
         headers: dict[str, str] = {**self.extra_headers}
         if self.api_key:
@@ -424,6 +425,10 @@ class ChatToolsAdapter:
             "messages": [dict(m) for m in messages],
             "stream": False,
         }
+        if response_format is not None:
+            if tools:
+                raise ValueError("Assessment response format cannot be combined with query tools")
+            payload["response_format"] = dict(response_format)
         if tools:
             payload["tools"] = [dict(t) for t in tools]
             payload["tool_choice"] = "auto"

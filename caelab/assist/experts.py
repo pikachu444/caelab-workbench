@@ -350,11 +350,12 @@ class OpenAICompatibleProvider(_NativeToolsCapabilityMixin, ExpertProvider):
             api_key=self.api_key,
         )
 
-    def step(self, messages, *, tools, deadline=None, cancel=None):
+    def step(self, messages, *, tools, deadline=None, cancel=None, response_format=None):
         ok, reason = self.availability()
         if not ok:
             raise RuntimeError(reason)
-        return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel)
+        return self._adapter().step(messages, tools=tools, deadline=deadline, cancel=cancel,
+                                    response_format=response_format)
 
     def discuss(self, prompt: str) -> str:
         ok, reason = self.availability()
