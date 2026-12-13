@@ -4,15 +4,17 @@
 
 원격 `main`의 `04ab9be`에서 시작했다. 아래는 로컬 검증 범위다. GitHub CI 실행과 Windows 실화면 인수, 설치본 공개는 남아 있다.
 
-### 통합 후보 `3b07de0` 검증
+### 통합 후보 `a45c5fb` 검증
 
 | 환경 | 확인한 결과 |
 |---|---|
-| Windows, Python 3.13.5, Qt offscreen | 전체 4,363건 중 4,325건 통과, 실패·오류 0건, 38건 건너뜀. UC1 6부품 체결, UC2 5부품 충돌 3가지 출력 간격, UC3 재료 동정, UC4 4변수 최적화가 모두 실행됐다. 건너뛴 항목에는 Windows용 CalculiX, 별도 Linux OpenRadioss, FEniCSx·Code_Aster·Salome, 심볼릭 링크 권한 등이 필요하다. |
-| Ubuntu 24.04, Python 3.12, WSL | 별도 검사 31건 통과. 고정한 Prep의 CAD 확장과 네이티브 커널을 설치한 뒤 조립체 1건의 JUnit 실행을 확인했다. 실제 CalculiX 8건과 변환·결과 전달 등 추가 검사 22건도 통과했다. |
+| Windows, Python 3.13.5, Qt offscreen | 전체 4,366건 중 4,328건 통과, 실패·오류 0건, 38건 건너뜀. UC1 6부품 체결, UC2 5부품 충돌 3가지 출력 간격, UC3 재료 동정, UC4 4변수 최적화가 모두 실행됐다. 건너뛴 항목에는 Windows용 CalculiX, 별도 Linux OpenRadioss, FEniCSx·Code_Aster·Salome, 심볼릭 링크 권한 등이 필요하다. |
+| Ubuntu 24.04, Python 3.12, WSL | Windows에서 건너뛴 검사 중 같은 19건을 실행해 모두 통과했다. 7부품 조립체, CalculiX 최적화·변환·실행·결과 전달, POSIX 실행과 심볼릭 링크가 포함된다. 별도로 Xvfb에서 첫 질문과 판정을 모의 공급자로 확인한 5건이 통과했다. |
 | Windows 통합 배포 후보 | Portable ZIP과 Inno Setup 7.1.1로 만든 설치 파일을 따로 풀었다. 각각 8,823개 파일의 해시와 고지를 대조했고 두 실행 파일에 포함된 코드 각 116개를 원본과 비교했다. 두 추출본 모두 Prep 작업자·등록 정보·Workbench Qt 및 VTK 진단을 통과했다. VTK에는 테스트용 Mesa를 사용했다. 실제 설치·업데이트·복구, Prep 단독판, 배포 페이지에서 대응 소스를 제공하는 절차는 미확인이다. |
 
-후속 검증에서 [OpenCourant 검사](tests/test_radioss_runs.py)를 추가했다. Windows에서는 실행·GUI·판독 관련 54건이 통과했다. Ubuntu 24.04(WSL)에서 CI에 고정된 Linux용 20261011 배포본의 해시를 확인한 뒤 `-k actual_radioss` 5건이 통과했다. 이 중 2건은 Xvfb의 Qt 창에서 해석을 시작하고 프로젝트를 다시 연 검사다. 위 전체 회귀 수에는 포함하지 않았다.
+두 환경에서 모두 남은 19건은 별도 OpenRadioss 설치가 필요한 15건과 FEniCSx, Code_Aster, Salome, OpenCourant 비틀림 예제 각 1건이다. Windows의 38건 건너뜀은 원래대로 집계했다.
+
+[OpenCourant 검사](tests/test_radioss_runs.py)는 Windows에서 실행·GUI·판독 관련 54건을 별도로 확인했고 최종 전체 회귀에도 포함했다. 전문가 창을 수정하기 전 Ubuntu에서 CI에 고정된 Linux용 20261011 배포본의 해시를 확인한 뒤 `-k actual_radioss` 5건이 통과했다. 이 중 2건은 Xvfb의 Qt 창에서 해석을 시작하고 프로젝트를 다시 연 검사다.
 
 ### 주요 동작과 한계
 
@@ -25,7 +27,8 @@
 
 - **출력 한도**. 실제 로컬 Qwen3 4B와 llama.cpp에서 512토큰으로 제한한 답변이 인용 ID를 포함한 채 중간에 끊기는 경우를 재현했다. 같은 요청 5개를 수정 전후에 대조했다. 수정 후에는 모두 중단 사유·호출 횟수·토큰 사용량을 기록했고, 잘린 답변이나 승인된 인용은 남지 않았다. 출력 한도에서 끊긴 도구 호출도 실행하지 않는다. 실제 모델이 문헌 판정과 답변을 끝까지 마치는 경로와 답변 품질은 아직 미확인이다.
 - <a id="local-assessment-check"></a>**첫 질문의 문헌 판정**. 빈 전문가 창에서 첫 질문을 저장할 때 사용자가 선택한 판정 방식이 초기화되는 문제를 수정했다. Qt offscreen과 모의 공급자로 첫 저장 취소·재시도, 판정 선택 시 2회와 해제 시 1회 호출, 대화 재열기를 확인했다. [색인 연결과 예제 질문](docs/tutorials/workbench_quickstart.md#local-literature)에 재현용 원문과 출처를 함께 제공한다.
-- **실제 AI 판정의 한계**. `Workbench.open_expert_discussion`으로 새 파일을 만들고 `ask_expert_discussion`에 이론 질문과 `cae-provider-relevance-v1`을 지정했다. 이 시험은 독립 창을 거치지 않았다. `local_llm`으로 별도 루프백 포트의 llama.cpp b12977과 Qwen3 4B를 사용했다. 512토큰 제한을 풀고 문맥 8,192, 온도 0.2, 판정과 답변 합계 4회·60초로 설정했다. 네 경우 모두 첫 판정에서 시간이 초과됐다. 재열기 후 원문과 해시가 일치했고 승인된 인용은 없었다.
+- **실제 로컬 답변**. `a45c5fb`에서 [Qwen2.5 1.5B Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf)와 llama.cpp b12977을 임시로 연결했다. 내장 템플릿, 문맥 8,192, 온도 0.2, 시드 42로 Workbench에서 4건 모두 답변을 끝내고 대화를 다시 열었다. 기본 질문에는 k=1인 특수형을, AI 판정을 선택한 질문에는 원문의 −div(k∇u) = f를 답했다. 별도 관련성 판정 1회는 응답 검증에 실패했다. 두 도구 요청에서 모델이 문서 제목을 판본으로 지정해 검색 결과가 없었다. 처음 제공된 발췌문과 답변은 보존됐고 검증된 인용은 0건이다. 답변 생성과 근거 검증을 구분해야 한다.
+- **Qwen3 4B의 시간 초과**. `Workbench.open_expert_discussion`으로 새 파일을 만들고 `ask_expert_discussion`에 이론 질문과 `cae-provider-relevance-v1`을 지정했다. 이 시험은 독립 창을 거치지 않았다. `local_llm`으로 별도 루프백 포트의 llama.cpp b12977과 Qwen3 4B를 사용했다. 512토큰 제한을 풀고 문맥 8,192, 온도 0.2, 판정과 답변 합계 4회·60초로 설정했다. 네 경우 모두 첫 판정에서 시간이 초과됐다. 재열기 후 원문과 해시가 일치했고 승인된 인용은 없었다.
   - 임시 대화 템플릿 네 조합은 빈 사고 블록을 닫고 reasoning off·budget 0, 닫힌 블록과 시스템 메시지의 `/no_think` 및 reasoning off, 열린 블록과 `/no_think` 및 reasoning on·deepseek·budget 0, 블록 없는 assistant 접두어와 `/no_think` 및 reasoning off다. 일반 Ollama 설정의 시험 결과와 구분한다.
   - 별도 서버 시험에서 JSON 형식만 강제하자 원문의 첫 글자만 인용했다. 직접 인용문을 요구한 한 응답도 문제 이름만 골랐다. 수식을 뒷받침하는 완결된 답변은 확인하지 못했다.
 - **외부 프로그램 실행**. Ubuntu의 가상 화면에서 저장된 프로젝트를 다시 열고 Workbench의 `open_native_results`로 실제 ParaView를 실행했다. 선택된 재해석의 `results.pvd`를 불러온 뒤 Apply와 두 번째 단계 표시, 정상 종료를 확인했다. 이 검사는 Windows 데스크톱 인수와 별개다.
