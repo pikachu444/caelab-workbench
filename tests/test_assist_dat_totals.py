@@ -96,6 +96,8 @@ def test_trace_drawer_compares_the_same_reply_and_dat_without_resaving_on_close(
     views = []
 
     def inspect(dialog):
+        from trace_wait import wait_for_trace
+        wait_for_trace(dialog)
         views.append(dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText())
         return QDialog.Accepted
 

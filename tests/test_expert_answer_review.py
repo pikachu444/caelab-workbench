@@ -1,5 +1,7 @@
 """Exercise the explicit review action, original text and unsent draft in Qt."""
 import os
+import threading
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -10,6 +12,8 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QPlainTextEdit, QPushButton
 
 from apps.workbench_qt.expert_window import ExpertWindow
+from test_assist_d20_tools import _dispose_expert_window
+from timeout_helpers import scaled_timeout
 from test_discussion_reviews import discussion, local, wire, _reply  # noqa: F401
 from test_expert_window import app, finish, isolated_view_preferences  # noqa: F401
 
@@ -17,8 +21,16 @@ from test_expert_window import app, finish, isolated_view_preferences  # noqa: F
 def _trace(win, *, submit=False):
     result = {}
 
+    deadline = time.monotonic() + scaled_timeout(5)
+
     def click():
         dialog = next(d for d in win.findChildren(QDialog, "expert_trace_dialog") if d.isVisible())
+        if dialog.property("trace_loading"):
+            if time.monotonic() < deadline:
+                QTimer.singleShot(10, click)
+            else:
+                dialog.reject()
+            return
         result["body"] = dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText()
         button = dialog.findChild(QPushButton, "request_answer_review")
         result["enabled"] = button.isVisible() and button.isEnabled()
@@ -47,7 +59,7 @@ def test_review_from_selected_question_reopens_with_original_and_draft(app, disc
         assert win.question.toPlainText() == "다른 질문을 작성 중입니다."
         assert "수정 필요" in win.transcript.toPlainText()
     finally:
-        win.close()
+        _dispose_expert_window(app, win)
     saved = path.read_bytes()
     reopen = ExpertWindow(path)
     reopen.show()
@@ -59,7 +71,7 @@ def test_review_from_selected_question_reopens_with_original_and_draft(app, disc
             assert text in trace["body"]
         assert reopen.question.toPlainText() == "다른 질문을 작성 중입니다."
     finally:
-        reopen.close()
+        _dispose_expert_window(app, reopen)
     assert len(sent) == 1 and path.read_bytes() == saved
 
 
@@ -90,8 +102,16 @@ def test_answer_an_objection_recheck_selected_issue_and_reopen_decision(app, dis
         def click(action):
             outcomes = []
 
+            deadline = time.monotonic() + scaled_timeout(5)
+
             def act():
                 dialog = next(d for d in win.findChildren(QDialog, "expert_trace_dialog") if d.isVisible())
+                if dialog.property("trace_loading"):
+                    if time.monotonic() < deadline:
+                        QTimer.singleShot(10, act)
+                    else:
+                        dialog.reject()
+                    return
                 button = dialog.findChild(QPushButton, action)
                 outcomes.append(button.isVisible() and button.isEnabled())
                 if outcomes[-1]:
@@ -113,7 +133,16 @@ def test_answer_an_objection_recheck_selected_issue_and_reopen_decision(app, dis
         assert len(checked) == 1 and checked[0]["prior_issues"][0]["reason"] == item["reason"]
         assert win.document["review_requests"][-1]["status"] == "failed"
         assert not win.document["review_resolution_events"]
+        writers = []
+        original_record = win.workbench.record_expert_review_decision
+
+        def record(*args, **kwargs):
+            writers.append(threading.get_ident())
+            return original_record(*args, **kwargs)
+
+        monkeypatch.setattr(win.workbench, "record_expert_review_decision", record)
         click("record_review_decision")
+        assert len(writers) == 1 and writers[0] != threading.get_ident()
         assert review_events.item_statuses(win.document)[first["review_id"], item["item_id"]] == "resolved"
         assert len(checked) == 1
         win.reload_document()
@@ -122,4 +151,58 @@ def test_answer_an_objection_recheck_selected_issue_and_reopen_decision(app, dis
         assert win.document["review_resolution_events"][0]["reason"] == "판단 사유"
         assert not win._asset_issues
     finally:
-        win.close()
+        _dispose_expert_window(app, win)
+
+
+def test_trace_rejects_stale_read_on_rapid_reselection(app, discussion, monkeypatch):
+    from PySide6.QtWidgets import QComboBox
+    from caelab.assist import discussions
+
+    path, _, _ = discussion
+    win = ExpertWindow(path)
+    win.show()
+    released = threading.Event()
+    started = threading.Event()
+    readers, observed = [], []
+    try:
+        finish(win, app)
+        # Two choices are enough to exercise A -> B -> A while A is in flight.
+        win.document["turns"].insert(0, dict(id="older", question="다른 질문"))
+        original = discussions.verified_turn_trace
+
+        def read(*args, **kwargs):
+            readers.append(threading.get_ident())
+            if len(readers) == 1:
+                started.set()
+                released.wait(scaled_timeout(5))
+                raise ValueError("obsolete result")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(discussions, "verified_turn_trace", read)
+        deadline = time.monotonic() + scaled_timeout(5)
+
+        def inspect():
+            dialog = next(d for d in win.findChildren(QDialog, "expert_trace_dialog") if d.isVisible())
+            if time.monotonic() >= deadline:
+                dialog.reject()
+                return
+            if started.is_set() and not released.is_set():
+                combo = dialog.findChild(QComboBox, "trace_turn_combo")
+                combo.setCurrentIndex(0)
+                combo.setCurrentIndex(1)
+                observed.append(dialog.findChild(QPushButton, "request_answer_review").isVisible())
+                released.set()
+            if dialog.property("trace_loading"):
+                QTimer.singleShot(10, inspect)
+                return
+            observed.append(dialog.findChild(QPlainTextEdit, "trace_detail_view").toPlainText())
+            dialog.reject()
+
+        QTimer.singleShot(0, inspect)
+        win.show_trace_drawer()
+        assert len(readers) == 2 and threading.get_ident() not in readers
+        assert observed[0] is False and "원답변" in observed[1] and "obsolete" not in observed[1]
+    finally:
+        released.set()
+        win.reload_document()
+        _dispose_expert_window(app, win)

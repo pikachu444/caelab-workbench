@@ -1134,7 +1134,9 @@ class ExpertWindow(QMainWindow):
     def show_trace_drawer(self):
         if not self._ensure_document():
             return
-        turns = list(self.document.get('turns') or [])
+        document = copy.deepcopy(self.document)
+        path, root = self.path, self.assets
+        turns = document.get('turns') or []
         dialog = QDialog(self)
         dialog.setObjectName('expert_trace_dialog')
         dialog.setWindowTitle('도구·근거 추적 및 검증 수준')
@@ -1180,7 +1182,63 @@ class ExpertWindow(QMainWindow):
             actions.addWidget(button)
         layout.addLayout(actions)
 
+        # One reader per drawer. Collapse rapid changes to the latest selection.
+        results = queue.SimpleQueue()
+        timer = QTimer(dialog)
+        generation = 0
+        running = False
+
+        def _current():
+            return (self.path == path and self.document.get('id') == document.get('id')
+                    and self.document.get('revision') == document.get('revision')
+                    and self.document.get('turns') == document.get('turns'))
+
+        def _read(token, turn):
+            try:
+                trace = {}
+                if turn.get('tool_trace_ref') or turn.get('provided_materials'):
+                    trace = discussions.verified_turn_trace(document, turn, root)
+                lines = []
+                if turn.get('question_scope') == 'theory' and turn.get('status') == 'completed':
+                    lines = expert_reviews.details(document, root, turn, trace)
+                results.put((token, turn, trace, lines, None))
+            except Exception as exc:
+                results.put((token, turn, {}, [], str(exc)))
+
+        def _load():
+            nonlocal running
+            index = turn_combo.currentIndex()
+            if 0 <= index < len(turns) and not running:
+                running = True
+                threading.Thread(target=_read, args=(generation, turns[index]), daemon=True).start()
+                timer.start(15)
+
+        def _poll_trace():
+            nonlocal running
+            try:
+                token, turn, trace, lines, error = results.get_nowait()
+            except queue.Empty:
+                return
+            timer.stop()
+            running = False
+            if token != generation:
+                _load()
+                return
+            if not _current():
+                error = '대화가 변경되었습니다. 추적 창을 다시 열어 주세요.'
+            if error is not None:
+                summary_label.setText('무결성 확인 실패')
+                detail_view.setPlainText(error)
+            else:
+                _display(turn, trace, lines)
+            dialog.setProperty('trace_loading', False)
+
+        timer.timeout.connect(_poll_trace)
+
         def _render_turn(_idx=None):
+            nonlocal generation
+            generation += 1
+            detail_view.clear()
             for button in (review_button, respond, decide):
                 button.setVisible(False)
             index = turn_combo.currentIndex()
@@ -1210,22 +1268,12 @@ class ExpertWindow(QMainWindow):
                 f"도구 호출 {budget.get('tool_calls', 0)}회 / 6회, "
                 f"총 {budget.get('total_seconds', 0.0):.2f}초 / 85초"
             )
-            trace = {}
-            if turn.get('tool_trace_ref') or turn.get('provided_materials'):
-                try:
-                    trace = discussions.verified_turn_trace(self.document, turn, self.assets)
-                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                    summary_label.setText('무결성 확인 실패')
-                    detail_view.setPlainText(str(exc))
-                    return
-            lines = []
+            dialog.setProperty('trace_loading', True)
+            detail_view.setPlainText('보존된 근거를 확인하는 중입니다…')
+            _load()
+
+        def _display(turn, trace, lines):
             if turn.get('question_scope') == 'theory' and turn.get('status') == 'completed':
-                try:
-                    lines.extend(expert_reviews.details(self.document, self.assets, turn, trace))
-                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                    summary_label.setText('검토 기록 무결성 확인 실패')
-                    detail_view.setPlainText(str(exc))
-                    return
                 idle = not self._operation and not (self.document.get('pending_request') or {}).get('live')
                 respond.setVisible(bool(list(expert_reviews.review_choices(self.document, turn))))
                 respond.setEnabled(bool(idle and self._provider_available))
@@ -1319,6 +1367,9 @@ class ExpertWindow(QMainWindow):
             detail_view.setPlainText('\n'.join(lines))
 
         def _request():
+            if not _current() or dialog.property('trace_loading'):
+                dialog.reject()
+                return
             turn = turns[turn_combo.currentIndex()]
             targets = ()
             if turn.get('responds_to_review_ids'):
@@ -1340,6 +1391,9 @@ class ExpertWindow(QMainWindow):
             return rows[label] if ok else None
 
         def _respond():
+            if not _current() or dialog.property('trace_loading'):
+                dialog.reject()
+                return
             turn = turns[turn_combo.currentIndex()]
             rid = _choose('이견에 답하기', expert_reviews.review_choices(self.document, turn))
             if not rid:
@@ -1352,6 +1406,9 @@ class ExpertWindow(QMainWindow):
                 self.respond_to_review(rid, text.strip())
 
         def _decide():
+            if not _current() or dialog.property('trace_loading'):
+                dialog.reject()
+                return
             turn = turns[turn_combo.currentIndex()]
             selected = _choose('이견 처리', expert_reviews.decision_choices(self.document, turn))
             if not selected:
@@ -1374,7 +1431,11 @@ class ExpertWindow(QMainWindow):
         close_box.rejected.connect(dialog.reject)
         close_box.accepted.connect(dialog.accept)
         layout.addWidget(close_box)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            timer.stop()
+            dialog.deleteLater()
 
     def respond_to_review(self, review_id, text):
         if self._operation or not self.path or not self._provider_available or not self.save_document():
@@ -1394,15 +1455,11 @@ class ExpertWindow(QMainWindow):
     def record_review_decision(self, turn_id, review_id, item_id, decision, reason):
         if self._operation or not self.path or not self.save_document():
             return
-        try:
-            self.document = self.workbench.record_expert_review_decision(
-                self.path, review_id, item_id, responding_turn_id=turn_id, decision=decision,
-                reason=reason, expected_revision=self.document['revision'])
-            self._start_asset_verification()
-            self._notice('검토 기록에 판단 근거를 추가했습니다.')
-            self.render()
-        except Exception as error:
-            self._error(error)
+        path, revision = self.path, self.document['revision']
+        record = self.workbench.record_expert_review_decision
+        self._start('decision', lambda: record(
+            path, review_id, item_id, responding_turn_id=turn_id, decision=decision,
+            reason=reason, expected_revision=revision))
 
     def request_answer_review(self, turn_id, targets=()):
         if self._operation or not self.path or not self._provider_available or not self.save_document():
@@ -1695,7 +1752,8 @@ class ExpertWindow(QMainWindow):
         self._stage_token = stage_token
         self._cancel.clear()
         self._set_busy(True)
-        self._set_wait_text({'ask': '자료 준비 중…', 'review': '답변과 문헌을 검토하는 중…'}.get(
+        self._set_wait_text({'ask': '자료 준비 중…', 'review': '답변과 문헌을 검토하는 중…',
+                             'decision': '검토 기록을 확인하고 판단 근거를 저장하는 중…'}.get(
             operation, '첨부 자료를 보존하는 중'))
         self.render()
         if operation == 'ask':
@@ -1805,6 +1863,10 @@ class ExpertWindow(QMainWindow):
                     self.document = self.workbench.attach_expert_evidence(
                         self.path, value, expected_revision=self.document['revision'])
                     self._notice('자료를 첨부했습니다.')
+                    self._start_asset_verification()
+                elif operation == 'decision':
+                    self.document = value
+                    self._notice('검토 기록에 판단 근거를 추가했습니다.')
                     self._start_asset_verification()
                 elif operation == 'review':
                     self.document = value
