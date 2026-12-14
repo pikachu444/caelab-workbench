@@ -1,5 +1,9 @@
 # 현재 상태
 
+## 4저장소 역할 정리 및 문서 동기화 — 2026-12-14
+
+- **통합 방향 반영**: 전처리기·공용 CAE 코어·메시 채택 계층은 `caelab-prep`, 독립 CAD 메셔 엔진(`CLEAN` 모듈)은 `caelab-mesher`(Stage 2 추출 PR #2 드래프트 진행 중), 프로젝트·실행·결과·배포 허브는 `caelab-workbench`, 원제품 동등성 비교·평가 자료는 `REA-BeidPrep`으로 소유 범위를 정리했습니다. `Stage 3~7`(소비 전환·메셔 통합·코어 병합·Windows 배포 묶음 포함)은 후속 단계로 열어 둡니다.
+
 <a id="native-windows-check"></a>
 
 ## Windows에서 설계를 계산하고 같은 실행을 다시 열기 — 2026-12-13

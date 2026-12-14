@@ -10,6 +10,15 @@
 
 **외부 CAE 프로그램의 입력·실행·결과와 전문가 대화를 프로젝트로 관리하는 Windows용 Qt 워크벤치입니다.** CAD·메시·해석 조건의 정밀 편집은 각 전용 프로그램에서 수행합니다. Workbench는 파일 연결, 실행별 입력 사본·로그·결과의 출처, 저장과 재개를 관리합니다.
 
+## 저장소 역할과 소유 범위 (2026-12-14 통합 방향)
+
+| 저장소 | 정식 소유 범위 (목표 구조) | 현재 단계 / 상태 |
+|---|---|---|
+| [caelab-mesher](https://github.com/pikachu444/caelab-mesher) | Qt·Radioss·Prep 비의존 독립 CAD 메셔 백엔드 (`STEP`/`BREP` → `MSH`, 보고서 JSON, INP 등) | **Stage 2 진행 중** (`CLEAN` 메셔 분리 PR #2 드래프트) |
+| [caelab-prep](https://github.com/pikachu444/caelab-prep) | 단일 정식 공용 CAE 코어·8개 프로그램 방식 GUI·OpenRadioss/OpenCourant 전처리기·메시 채택/솔버 게이트/Undo 계층 | **활성** (Stage 3~6에서 메셔 소비 전환 및 기능 통합 예정) |
+| **caelab-workbench** (이 저장소) | 프로젝트·솔버 실행·결과 허브, 전문가 자문, MDO 스튜디오, Windows 통합 배포 묶음 | **현재 구현 기준** (Stage 7에서 `caelab-mesher` 포함 Windows 배포 통합 예정) |
+| [REA-BeidPrep](https://github.com/pikachu444/REA-BeidPrep) | 원제품 동등성 비교·평가 기준 저장소 (`docs/reconstruction`, `scripts/evaluation`, 벤치마크 근거) | **Stage 1 출처 감사 완료** (Stage 3~6 이후 비교 기준 저장소로 전환) |
+
 ## 설계 변경을 해석하고 같은 결과로 자문받기
 
 1. 전처리기에서 만든 CalculiX 입력 덱을 프로젝트의 해석 노드에 연결하고 단위를 확인합니다. Windows에서 [PrePoMax의 동봉 솔버](docs/tutorials/cad-file-handoff.md)를 쓰려면 PrePoMax.exe 경로를 지정하고 검색된 CalculiX 경로를 확인하세요. 기준 해석을 실행한 뒤 그 노드에서 [MDO Studio](docs/tutorials/01_end_to_end_calculix_mdo_guide.md)를 엽니다.
