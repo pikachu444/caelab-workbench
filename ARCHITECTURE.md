@@ -6,7 +6,7 @@ MDO 구현: 수치 API는 `caelab/mdo/`, 실행·저장·출처·현재 설계 �
 
 ## 설계 원칙 (목표)
 
-- **연결이 본선입니다** (`caelab/connections`). FreeCAD는 CAD를 담당하고 STEP를 전문 전처리기로 넘깁니다. CalculiX는 PrePoMax 우선·FreeCAD FEM 호환, Code_Aster는 Salome-Meca 경로를 평가합니다. OpenRadioss/OpenCourant는 전처리 후보를 검증하며 Gmsh는 메시 도구로 구분합니다. 후처리는 전용 프로그램과 ParaView를 연결합니다. 워크벤치는 이 프로그램들을 찾고, 상태를 보여주고, 파일을 넘겨 실행합니다.
+- **연결이 본선입니다** (`caelab/connections`). FreeCAD는 CAD를 담당하고 STEP를 전문 전처리기로 넘깁니다. CalculiX는 PrePoMax 우선·FreeCAD FEM 호환, Code_Aster는 Salome-Meca 경로를 평가합니다. OpenRadioss/OpenCourant는 전처리 후보를 검증하며, 2026-12-14 승인된 4저장소 통합 구조에서는 독립 CAD 메셔 엔진(`caelab-mesher`, Stage 2 분리 중)과 단일 정식 공용 코어·전처리기(`caelab-prep`)로 역할을 분리하고 Workbench는 실행·결과·프로젝트·Windows 배포 허브(`Stage 7` 통합 예정)를 소유합니다(`REA-BeidPrep`은 원제품 비교·평가 기준 저장소로 전환). 워크벤치는 연결 프로그램들을 찾고, 상태를 보여주고, 파일을 넘겨 실행합니다.
 - **자체 변환기는 보조입니다** (`caelab/solvers`). 네이티브 전처리기가 없는 솔버 경로에서만 쓰며, 지원표는 변환기 안에 한 곳에서 선언합니다.
 - **자체 공통 형식은 작게 유지합니다.** 프로젝트·파일·작업 관계와 토론 근거로 쓸 결과 요약(`caelab/result_summary`)을 공통으로 둡니다. 기존 모델 스키마(`caelab/model`)는 보조 변환기와 검사·실행 경로의 내부 표현으로 제한할 대상이며, 현재 제품 경로에서의 분리는 아직 끝나지 않았습니다.
 - 입력 검사만 하고 허용 목록은 없습니다 (`caelab/validate`). 검증 사례가 없다는 이유로 실행을 막지 않고, 결과에 검증 상태를 표시합니다.

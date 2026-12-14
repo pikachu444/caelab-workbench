@@ -5,6 +5,7 @@
 ## 기준 문서와 적용 범위
 
 - 제품 판단은 [DESIGN.md](DESIGN.md)의 제품 정의 → 기준 결정 5가지 → 그에 부합하는 본문 순으로 한다. 사용자에게 미결정으로 남긴 제품 선택을 작업자가 임의 확정하지 않는다.
+- **4저장소 통합 소유 규칙 (2026-12-14 승인)**: `caelab-workbench`는 프로젝트·솔버 실행·결과 허브·전문가 자문·MDO 스튜디오·Windows 배포 패키징을 소유한다. 독립 CAD 메셔 엔진은 `caelab-mesher`(Stage 2 분리 진행 중), 공용 CAE 코어·전처리 UI·메시 채택/게이트/Undo 계층은 `caelab-prep`가 단독 정식 소유하며, `REA-BeidPrep`은 원제품 비교·평가 기준 저장소로 전환한다. 공용 코어를 다른 저장소에 복사하지 않으며 Stage 7 이전까지 미구현 연동을 완료로 표기하지 않는다.
 - 시작할 때 README → DESIGN → ARCHITECTURE → CURRENT_STATE → 해당 경로의 AGENTS → [기존 리뷰](docs/review/2026-10-23-implementation-review.md)와 [개선 계획](docs/review/2026-10-23-codex-improvement-plan.md)을 읽는다. 상태 문서의 주장과 현재 코드·원격 반영 여부를 구분한다.
 - 이 파일은 전체 경로에 적용된다. 하위 AGENTS는 해당 폴더의 책임·경계·검사만 추가한다. 예를 들어 `caelab/assist`는 루트 → `caelab/AGENTS.md` → `caelab/assist/AGENTS.md`를 함께 따른다. AGENTS가 없는 폴더도 상위 규칙의 적용을 받는다.
 - 문서의 책임은 DESIGN=제품 기준, ARCHITECTURE=구조, CURRENT_STATE=현황, 개선 계획=작업 순서·완료 조건, AGENTS=개발 운영이다. 다른 문서와 시작 프롬프트에는 이 규칙을 복사하지 않고 참조한다.
