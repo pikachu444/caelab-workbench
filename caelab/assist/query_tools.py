@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any
 
-from ..artifact_refs import NumericResultV1, canonical_json_bytes, canonical_sha256
+from ..artifact_refs import NumericResultV1, ResultRefV1, canonical_json_bytes, canonical_sha256
 from ..native import operations, result_adapters
 from ..native.operations import ResultError
 from ..native.run_store import RunStore
@@ -457,6 +457,68 @@ def filter_tool_declarations(
     ]
 
 
+def field_tool_result(numeric, projection_id, *, call_id, operator, op_id, cap, provenance, elapsed_ms):
+    """Project the same verified samples for dispatch and for saved-source checks."""
+    audit = numeric.operator_provenance
+    values = list((numeric.values or ())[:cap])
+    truncated = len(numeric.values or ()) > cap
+    prov = dict(provenance)
+    prov["units"] = dict(numeric.ref.units)
+    prov["basis"] = dict(numeric.ref.basis)
+    prov["measure"] = numeric.ref.measure
+
+    trace = {
+        "dataset_id": numeric.ref.dataset_id,
+        "projection_id": projection_id,
+        "operation_id": op_id,
+        "frame_id": numeric.ref.frame_id,
+        "field_id": numeric.ref.field_id,
+        "result_ref_sha256": audit["requested_ref_sha256"],
+        **{key: audit[key] for key in ("frame_index", "step", "increment", "native_value", "coordinate_kind",
+                                       "analysis_type", "frd_sha256", "vtu_sha256", "job_sha256",
+                                       "base_ref_sha256", "requested_ref_sha256")},
+    }
+    data = {
+        **trace, "dataset_kind": "field",
+        "component": numeric.ref.component,
+        "operator": operator,
+        "operator_version": audit["version"],
+        "status": numeric.status,
+        "reason_codes": list(numeric.reason_codes),
+        "warnings": list(numeric.warnings),
+        "units": dict(numeric.ref.units),
+        "basis": dict(numeric.ref.basis),
+        "measure": numeric.ref.measure,
+        "fit": False,
+        "counts": dict(numeric.counts),
+        "values": values,
+        "entity_ids": list(audit["entity_ids"][:cap]),
+        "validity": [value is not None for value in values],
+        "sample_coordinates": [],
+    }
+    return ToolResultV1(
+        call_id=call_id,
+        status="partial" if truncated else "ok",
+        data=data,
+        error=None,
+        evidence_refs=[{"kind": "result_ref", **trace}],
+        provenance=prov,
+        limits={
+            "truncated": truncated,
+            "valid_count": numeric.counts["valid"],
+            "total_count": numeric.counts["total"],
+        },
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def attached_run_store(asset_root, run_id):
+    """Find the store enclosing this discussion. Never use a path from an evidence record."""
+    if asset_root is None or not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        return None
+    return next((RunStore(parent) for parent in Path(asset_root).parents if (parent / run_id).is_dir()), None)
+
+
 class QueryToolDispatcher:
     """Policy-enforcing, provenance-preserving host dispatcher for cae-read-v1 tools."""
 
@@ -493,6 +555,27 @@ class QueryToolDispatcher:
         self.collected_search_batches: list[tuple[QueryPlan, list[CorpusChunkSpec]]] = []
         self.collected_material_labels: list[str] = []
         self.collected_tool_chunks: list[dict[str, Any]] = []
+        self._numeric_projection = None
+
+    def take_numeric_projection(self, result: ToolResultV1) -> tuple[NumericResultV1, ResultRefV1, str] | None:
+        """Consume a host-only candidate for this result before the next dispatch.
+
+        A later answer request must independently establish what was delivered.
+        Tool IDs come from the model and cannot identify the host's result object.
+        """
+        pending = self._numeric_projection
+        if pending is None:
+            return None
+        owner, wire, projection = pending
+        if owner is not result:
+            return None
+        self._numeric_projection = None
+        try:
+            if result.to_bounded_json() == (wire, False):
+                return projection
+        except (TypeError, ValueError):
+            pass
+        return None
 
     def available_tool_declarations(self) -> list[dict[str, Any]]:
         """Return OpenAI tool schema entries allowed before calling provider."""
@@ -588,6 +671,7 @@ class QueryToolDispatcher:
         check_cancelled: Callable[[], Any] | None = None,
     ) -> ToolResultV1:
         """Validate permissions, args, and budgets before reading any source."""
+        self._numeric_projection = None
         started = time.monotonic()
         canonical = call.canonical_name
         if canonical is None:
@@ -1120,60 +1204,29 @@ class QueryToolDispatcher:
             if len(matches) != 1 or not matches[0]["query_field_supported"]:
                 return self._error(call.call_id, "MISSING_DATASET", "선택 프레임과 일치하는 단일 데이터셋이 필요합니다.", started)
             op_id = matches[0]["operation_id"]
-        numeric: NumericResultV1 = result_adapters.read_pinned_field(
+        projection = result_adapters.read_pinned_projection(
             store, pinned, field_id.strip(), component=component, operator=operator, selection=dict(selection),
             projections=self.role_policy.allowed_result_projections, operation_id=op_id, check=check,
         )
-        audit = numeric.operator_provenance
-        values = list((numeric.values or ())[:cap])
-        truncated = len(numeric.values or ()) > cap
-        prov = self._base_provenance()
-        prov["units"] = dict(numeric.ref.units)
-        prov["basis"] = dict(numeric.ref.basis)
-        prov["measure"] = numeric.ref.measure
-
-        trace = {
-            "dataset_id": numeric.ref.dataset_id,
-            "operation_id": op_id,
-            "frame_id": numeric.ref.frame_id,
-            "field_id": numeric.ref.field_id,
-            "result_ref_sha256": audit["requested_ref_sha256"],
-            **{key: audit[key] for key in ("frame_index", "step", "increment", "native_value", "coordinate_kind",
-                                           "analysis_type", "frd_sha256", "vtu_sha256", "job_sha256",
-                                           "base_ref_sha256", "requested_ref_sha256")},
-        }
-        data = {
-            **trace, "dataset_kind": "field",
-            "component": numeric.ref.component,
-            "operator": operator,
-            "operator_version": audit["version"],
-            "status": numeric.status,
-            "reason_codes": list(numeric.reason_codes),
-            "warnings": list(numeric.warnings),
-            "units": dict(numeric.ref.units),
-            "basis": dict(numeric.ref.basis),
-            "measure": numeric.ref.measure,
-            "fit": False,
-            "counts": dict(numeric.counts),
-            "values": values,
-            "entity_ids": list(audit["entity_ids"][:cap]),
-            "validity": [value is not None for value in values],
-            "sample_coordinates": [],
-        }
-        return ToolResultV1(
-            call_id=call.call_id,
-            status="partial" if truncated else "ok",
-            data=data,
-            error=None,
-            evidence_refs=[{"kind": "result_ref", **trace}],
-            provenance=prov,
-            limits={
-                "truncated": truncated,
-                "valid_count": numeric.counts["valid"],
-                "total_count": numeric.counts["total"],
-            },
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
+        numeric, base, projection_id = projection
+        result = field_tool_result(
+            numeric, projection_id, call_id=call.call_id, operator=operator, op_id=op_id, cap=cap,
+            provenance=self._base_provenance(), elapsed_ms=(time.monotonic() - started) * 1000.0,
         )
+        data = result.data
+        audit = numeric.operator_provenance
+        # A single returned value can also be an aggregate, a masked sample
+        # or the first row of a longer selection. Keep only explicit node reads.
+        ids = selection.get("ids", [])
+        if (op_id is None and projection_id == "selected-node-vector-v1" and base.field_id == "DISP"
+                and operator in ("values", "identity") and len(ids) == 1 and data["entity_ids"] == ids
+                and not result.limits["truncated"] and data["validity"] == [True] and numeric.status == "available"
+                and not numeric.reason_codes and pinned.consistent_displacement_unit
+                and base == numeric.ref and audit["base_ref_sha256"] == audit["requested_ref_sha256"]):
+            wire, shrunk = result.to_bounded_json()
+            if not shrunk:
+                self._numeric_projection = (result, wire, projection)
+        return result
 
     def _resolve_corpus_dir(self) -> Path | None:
         if self.corpus_root is not None:
@@ -1196,13 +1249,7 @@ class QueryToolDispatcher:
             return None
         if self.run_store is not None:
             return self.run_store
-        if self.asset_root is None:
-            return None
-        # Typical layout: <project_run_store>/discussions/<topic>/assets
-        for parent in self.asset_root.parents:
-            if (parent / run_id).is_dir():
-                return RunStore(parent)
-        return None
+        return attached_run_store(self.asset_root, run_id)
 
     def _list_derived_datasets(self, store, pinned, check) -> list[dict[str, Any]]:
         if store is None:

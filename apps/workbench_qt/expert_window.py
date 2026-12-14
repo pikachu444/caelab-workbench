@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -1170,7 +1171,11 @@ class ExpertWindow(QMainWindow):
         layout.addWidget(detail_view, 1)
 
         from .expert_dat import DatComparison
+        from .expert_displacement import DisplacementLookup
 
+        lookup = DisplacementLookup(dialog)
+        layout.addWidget(lookup)
+        pending_node = None
         comparison = DatComparison(dialog)
         layout.addWidget(comparison)
         pending_selection = None
@@ -1199,11 +1204,19 @@ class ExpertWindow(QMainWindow):
                     and self.document.get('revision') == document.get('revision')
                     and self.document.get('turns') == document.get('turns'))
 
-        def _read(token, turn):
+        def _read(token, turn, node_query):
             try:
                 trace = {}
                 if turn.get('tool_trace_ref') or turn.get('provided_materials'):
                     trace = discussions.verified_turn_trace(document, turn, root)
+                if node_query and trace.get('numeric_delivery'):
+                    from caelab.assist.numeric_citations import lookup_displacement
+
+                    evidence = document['evidences'][turn['evidence_id']]
+                    try:
+                        trace['direct_displacement'] = lookup_displacement(root, evidence, *node_query)
+                    except (OSError, ValueError):
+                        trace['direct_displacement'] = None
                 if trace.get('dat_totals'):
                     from caelab.native.result_adapters import verified_dat_rows
                     from caelab.result_readers import ResultError
@@ -1220,14 +1233,22 @@ class ExpertWindow(QMainWindow):
                     lines = expert_reviews.details(document, root, turn, trace)
                 results.put((token, turn, trace, lines, None))
             except Exception as exc:
-                results.put((token, turn, {}, [], str(exc)))
+                from caelab.assist.numeric_delivery import NumericSourceError
+
+                if isinstance(exc, NumericSourceError):
+                    label = ('수치 근거 파일 누락' if exc.availability == 'source_unavailable'
+                             else '수치 근거 불일치')
+                else:
+                    label = '무결성 확인 실패'
+                # Do not retain the worker traceback and its dialog closures.
+                results.put((token, turn, {}, [], (label, str(exc))))
 
         def _load():
             nonlocal running
             index = turn_combo.currentIndex()
             if 0 <= index < len(turns) and not running:
                 running = True
-                threading.Thread(target=_read, args=(generation, turns[index]), daemon=True).start()
+                threading.Thread(target=_read, args=(generation, turns[index], pending_node), daemon=True).start()
                 timer.start(15)
 
         def _poll_trace():
@@ -1242,11 +1263,12 @@ class ExpertWindow(QMainWindow):
                 _load()
                 return
             if not _current():
-                error = '대화가 변경되었습니다. 추적 창을 다시 열어 주세요.'
+                error = ('무결성 확인 실패', '대화가 변경되었습니다. 추적 창을 다시 열어 주세요.')
             if error is not None:
+                lookup.reset()
                 comparison.reset()
-                summary_label.setText('무결성 확인 실패')
-                detail_view.setPlainText(error)
+                summary_label.setText(error[0])
+                detail_view.setPlainText(error[1])
             else:
                 _display(turn, trace, lines)
             dialog.setProperty('trace_loading', False)
@@ -1258,6 +1280,7 @@ class ExpertWindow(QMainWindow):
             if running or not comparison.button.isEnabled():
                 return
             pending_selection = comparison.selection()
+            lookup.reset()
             comparison.setEnabled(False)
             comparison.output.setText('첨부한 DAT 원문을 다시 확인하는 중입니다…')
             dialog.setProperty('trace_loading', True)
@@ -1265,10 +1288,23 @@ class ExpertWindow(QMainWindow):
 
         comparison.requested.connect(_compare)
 
+        def _lookup():
+            nonlocal pending_node
+            if running or not lookup.button.isEnabled():
+                return
+            pending_node = lookup.start()
+            comparison.setEnabled(False)
+            dialog.setProperty('trace_loading', True)
+            _load()
+
+        lookup.requested.connect(_lookup)
+
         def _render_turn(_idx=None):
-            nonlocal generation, pending_selection
+            nonlocal generation, pending_selection, pending_node
             generation += 1
             pending_selection = None
+            pending_node = None
+            lookup.reset()
             comparison.reset()
             detail_view.clear()
             for button in (review_button, respond, decide):
@@ -1305,6 +1341,13 @@ class ExpertWindow(QMainWindow):
             _load()
 
         def _display(turn, trace, lines):
+            nonlocal pending_node
+            if trace.get('numeric_delivery'):
+                lookup.setEnabled(True)
+                lookup.show()
+                if pending_node:
+                    lookup.finish(trace.get('direct_displacement'))
+            pending_node = None
             if turn.get('question_scope') == 'theory' and turn.get('status') == 'completed':
                 idle = not self._operation and not (self.document.get('pending_request') or {}).get('live')
                 respond.setVisible(bool(list(expert_reviews.review_choices(self.document, turn))))
@@ -1324,7 +1367,11 @@ class ExpertWindow(QMainWindow):
             lines.append(f"  미검증: {cites.get('unverified', [])}")
             lines.append('')
             totals = trace.get('dat_totals')
-            if totals:
+            numeric = trace.get('numeric_citations') or {}
+            reply = (turn.get('reply') or '') if trace.get('numeric_delivery') else ''
+            marker_ids = set(re.findall(r'\[수치:\s*(N-[0-9a-f]{16})\]', reply))
+            plain_ids = set(re.findall(r'(?<![A-Za-z0-9_-])N-[0-9a-f]{16}(?![A-Za-z0-9_-])', reply))
+            if totals or trace.get('numeric_delivery'):
                 # Free text may itself contain a pasted data table. Identify every
                 # quoted line so it cannot impersonate the host's recorded rows.
                 for heading, text in (('[질문]', turn['question']), ('[답변]', turn.get('reply') or '—')):
@@ -1333,7 +1380,27 @@ class ExpertWindow(QMainWindow):
                     lines.append('')
                 attached = self.document['evidences'][turn['evidence_id']]
                 label = ' '.join(_evidence_name(attached).splitlines())
-                lines.extend((f"[첨부 자료] {label}", f"  실행 {totals['run_id']}", ''))
+                lines.extend((f"[첨부 자료] {label}", f"  실행 {attached.get('run_id') or '—'}", ''))
+            if numeric or marker_ids:
+                lines.append('[선택 절점 변위 · 최종 답변 요청에 전달한 수치]')
+                for alias, item in numeric.items():
+                    record = item['record']
+                    source = record['source']
+                    ref = source['source_result_ref']
+                    if alias in marker_ids:
+                        status = '답변에 표기됨'
+                    elif alias in plain_ids:
+                        status = '답변에 ID만 있음'
+                    else:
+                        status = '답변에 표기되지 않음'
+                    lines.append(f"  [수치: {alias}] · {status}")
+                    lines.append(f"    │ {item['display']}")
+                    lines.append(f"    원본 프레임 {ref['frame_id']} · 수치 결과 JSON {source['locator']['json_pointer']}")
+                    lines.append(f"    인용 ID {record['citation_id']}")
+                for alias in sorted(marker_ids.difference(numeric)):
+                    lines.append(f"  [수치: {alias}] · 최종 요청에서 확인되지 않은 표기")
+                lines.extend(('  답변에 같은 표기가 있어도 해석이나 결론의 타당성은 별도로 확인해야 합니다.', ''))
+            if totals:
                 frame = totals['frame']
                 coordinates = ' · '.join(f'{label} {frame[key]}' for key, label in (
                     ('step', '단계'), ('increment', '증분'), ('value', '값')) if frame.get(key) is not None)
