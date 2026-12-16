@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +75,7 @@ def linux_installer_host(monkeypatch):
     monkeypatch.setattr("caelab.solvers.installer.engine.host_platform", lambda: "linux")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux-specific installer entry: Code_Aster Apptainer wrapper and manual-skip logic require Linux paths")
 def test_manual_entry_skips_with_reason(tmp_path, linux_installer_host):
     installer = Installer(tmp_path)
     results = installer.install(only=["codeaster"])
@@ -85,6 +87,7 @@ def test_manual_entry_skips_with_reason(tmp_path, linux_installer_host):
     assert "CAELAB_CODEASTER" not in registry["env"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux-specific installer entry: Code_Aster SIF placement and Apptainer wrapper script generation require Linux")
 def test_manual_entry_registers_placed_file(tmp_path, linux_installer_host):
     entry_file = tmp_path / "codeaster" / "salome_meca-lgpl-2025.1.0-1-20251026-scibian-12.sif"
     entry_file.parent.mkdir(parents=True)
@@ -119,6 +122,7 @@ def _tiny_manifest(archive: Path, size: int) -> dict:
     }
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux-specific installer entry: archive extraction with chmod +x and registry env registration require Linux paths")
 def test_archive_install_and_idempotency(tmp_path, linux_installer_host):
     tmp_path = tmp_path / "설치 경로"
     tmp_path.mkdir()

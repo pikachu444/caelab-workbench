@@ -19,6 +19,13 @@ _WORKER_MODULES = frozenset({
     "caelab_prep.adapters.mesher_v3.quality_audit",
     "caelab_prep.application.mesh_candidates",
     "caelab_prep.application.structured_mesh_worker",
+    "caelab_mesher.adapters.gmsh_worker",
+    "caelab_mesher.adapters.hybrid_hex_core_worker",
+    "caelab_mesher.adapters.msh_worker",
+    "caelab_mesher.adapters.field_hex_worker",
+    "caelab_mesher.adapters.joint_tet_worker",
+    "caelab_mesher.adapters.pyramid_free_worker",
+    "caelab_mesher.adapters.netgen_hybrid_worker",
 })
 
 
@@ -131,6 +138,19 @@ def _run_prep_diagnostics(argv: list[str]) -> int:
             prop_id = next(c["id"] for c in session.list_cards() if c["keyword"] == "/PROP/SOLID/1")
             adopted = session.adopt_mesh_candidate(res.to_native_mesh(), material_id=mat_id, property_id=prop_id)
             checks["prep_session_adopt"] = bool(adopted and session.list_cards())
+
+        # Optional: verify caelab_mesher integration when available
+        try:
+            import caelab_mesher  # noqa: F401
+            checks["caelab_mesher_import"] = True
+            try:
+                from caelab_mesher.adapters import gmsh_worker as _mw  # noqa: F401
+                checks["caelab_mesher_worker"] = True
+            except Exception as exc:
+                checks["caelab_mesher_worker"] = False
+                errors.append(f"caelab_mesher worker import: {type(exc).__name__}: {exc}")
+        except ImportError:
+            checks["caelab_mesher_import"] = None  # not installed
 
         required = (
             "vtk_import",

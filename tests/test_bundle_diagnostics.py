@@ -71,6 +71,66 @@ def test_slow_check_retains_functional_outcome(tmp_path, monkeypatch, status):
     assert result['elapsed_s'] == pytest.approx(78.6)
 
 
+def test_soft_timeout_pass_with_slow_warning(tmp_path, monkeypatch):
+    """Functional checks pass but elapsed exceeds soft threshold -> exit 0, slow_warning=True."""
+    def runtime(path, report):
+        return 0  # all checks pass
+    output = tmp_path / 'slow_pass'
+    monkeypatch.setattr(diagnostics, '_run', runtime)
+    # 15 seconds elapsed, default soft timeout is 10
+    monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=iter([0.0, 15.0]).__next__))
+    assert diagnostics.main(['--output', str(output)]) == 0
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
+    assert result['status'] == 'passed'
+    assert result['slow'] is True
+    assert result['slow_warning'] is True
+
+
+def test_hard_timeout_hang_failure(tmp_path, monkeypatch):
+    """When the event loop times out, status is timed_out and exit code is 1."""
+    def runtime(path, report):
+        report['timed_out'] = True
+        return 1
+    output = tmp_path / 'hard_hang'
+    monkeypatch.setattr(diagnostics, '_run', runtime)
+    monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=iter([0.0, 70.0]).__next__))
+    assert diagnostics.main(['--output', str(output)]) == 1
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
+    assert result['status'] == 'timed_out'
+    assert result['slow_warning'] is False
+
+
+def test_cli_timeout_flags(tmp_path, monkeypatch):
+    """--timeout and --soft-timeout CLI flags configure report thresholds."""
+    def runtime(path, report):
+        return 0
+    output = tmp_path / 'cli_timeout'
+    monkeypatch.setattr(diagnostics, '_run', runtime)
+    monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=iter([0.0, 5.0]).__next__))
+    assert diagnostics.main(['--output', str(output), '--timeout', '120', '--soft-timeout', '3.0']) == 0
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
+    assert result['hard_timeout_s'] == 120.0
+    assert result['slow_threshold_s'] == 3.0
+    assert result['slow'] is True  # 5s > 3s soft threshold
+    assert result['slow_warning'] is True
+
+
+def test_env_var_timeout_configuration(tmp_path, monkeypatch):
+    """CAELAB_DIAGNOSTICS_TIMEOUT and CAELAB_DIAGNOSTICS_SOFT_TIMEOUT env vars configure thresholds."""
+    def runtime(path, report):
+        return 0
+    output = tmp_path / 'env_timeout'
+    monkeypatch.setattr(diagnostics, '_run', runtime)
+    monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=iter([0.0, 2.0]).__next__))
+    monkeypatch.setenv('CAELAB_DIAGNOSTICS_TIMEOUT', '90')
+    monkeypatch.setenv('CAELAB_DIAGNOSTICS_SOFT_TIMEOUT', '5')
+    assert diagnostics.main(['--output', str(output)]) == 0
+    result = json.loads((output / 'diagnostics.json').read_text(encoding='utf-8'))
+    assert result['hard_timeout_s'] == 90.0
+    assert result['slow_threshold_s'] == 5.0
+    assert result['slow'] is False  # 2s < 5s
+
+
 def test_vtk_cleanup_failure_still_closes_owned_qt_widget():
     calls = []
     def failed_finalize():

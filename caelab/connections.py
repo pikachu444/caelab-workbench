@@ -71,6 +71,7 @@ PROGRAMS: tuple[ProgramSpec, ...] = (
         "caelab_prep", "CAELab Prep", "preprocessor", "CAELAB_PREP",
         ("caelab-prep",),
         "RAD 입력과 RAD 작업 문서(.caeprep)를 독립 GUI에서 엽니다. "
+        "caelab-mesher 연동 범용 CAD 메싱과 CalculiX 메시 포함 내보내기를 지원합니다. "
         "작업 문서 저장·RAD 내보내기·솔버 실행은 별도 작업입니다.",
     ),
     ProgramSpec(

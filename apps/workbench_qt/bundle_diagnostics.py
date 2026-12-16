@@ -10,9 +10,26 @@ import sys
 import time
 
 
-SLOW_SECONDS = 10
-EVENT_LOOP_TIMEOUT_SECONDS = 120
-CALLER_TIMEOUT_SECONDS = 180
+DEFAULT_SOFT_TIMEOUT = 10.0
+DEFAULT_HARD_TIMEOUT = 120.0
+DEFAULT_CALLER_TIMEOUT = 180.0
+
+# Legacy aliases used by external callers and tests
+SLOW_SECONDS = DEFAULT_SOFT_TIMEOUT
+EVENT_LOOP_TIMEOUT_SECONDS = DEFAULT_HARD_TIMEOUT
+CALLER_TIMEOUT_SECONDS = DEFAULT_CALLER_TIMEOUT
+
+
+def _timeout_from_env(env_name: str, cli_value: float | None, default: float) -> float:
+    if cli_value is not None:
+        return cli_value
+    raw = os.environ.get(env_name)
+    if raw is not None:
+        try:
+            return float(raw)
+        except (ValueError, TypeError):
+            pass
+    return default
 
 
 def check_project(workspace: Path, expected_sha256: str | None) -> dict:
@@ -177,16 +194,18 @@ def _run(output: Path, report: dict) -> int:
             _close_owned(window, canvas, checks, errors)
             app.exit(1 if errors else 0)
 
+    hard_timeout_ms = int(report.get('hard_timeout_s', DEFAULT_HARD_TIMEOUT) * 1000)
+
     def timed_out():
         report['timed_out'] = True
-        errors.append(f'Qt event loop timed out after {EVENT_LOOP_TIMEOUT_SECONDS} seconds.')
+        errors.append(f'Qt event loop timed out after {hard_timeout_ms / 1000:.0f} seconds.')
         canvas.close()
         app.exit(1)
 
     deadline = QtCore.QTimer()
     deadline.setSingleShot(True)
     deadline.timeout.connect(timed_out)
-    deadline.start(EVENT_LOOP_TIMEOUT_SECONDS * 1000)
+    deadline.start(hard_timeout_ms)
     QtCore.QTimer.singleShot(50, perform)
     code = app.exec()
     deadline.stop()
@@ -198,6 +217,10 @@ def _run(output: Path, report: dict) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--output', required=True, type=Path, help='New absolute output directory; parent must exist')
+    parser.add_argument('--timeout', type=float, default=None,
+                        help='Hard hang timeout in seconds (default: 60, env CAELAB_DIAGNOSTICS_TIMEOUT)')
+    parser.add_argument('--soft-timeout', type=float, default=None,
+                        help='Soft latency warning threshold in seconds (default: 10, env CAELAB_DIAGNOSTICS_SOFT_TIMEOUT)')
     args = parser.parse_args(argv)
     output = args.output
     try:
@@ -207,12 +230,17 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as error:
         print(f'Diagnostics output rejected: {error}', file=sys.stderr)
         return 2
+    hard_timeout = _timeout_from_env('CAELAB_DIAGNOSTICS_TIMEOUT', args.timeout, DEFAULT_HARD_TIMEOUT)
+    soft_timeout = _timeout_from_env('CAELAB_DIAGNOSTICS_SOFT_TIMEOUT', args.soft_timeout, DEFAULT_SOFT_TIMEOUT)
+    caller_timeout = max(hard_timeout + 30.0, DEFAULT_CALLER_TIMEOUT)
+
     report = {'schema_version': 1, 'status': 'starting', 'checks': {}, 'errors': [],
               'runtime': {'frozen': bool(getattr(sys, 'frozen', False)), 'executable': sys.executable,
                           'bundle_root': getattr(sys, '_MEIPASS', None)},
               'scope': 'Fixed Qt paint and VTK primitive smoke only; not product GUI, native results, solver or clean-PC acceptance',
-              'timed_out': False, 'slow_threshold_s': SLOW_SECONDS,
-              'external_deadline': f'Caller must enforce {CALLER_TIMEOUT_SECONDS} seconds; a blocked renderer can prevent Qt timers from firing'}
+              'timed_out': False, 'slow_threshold_s': soft_timeout, 'hard_timeout_s': hard_timeout,
+              'slow_warning': False,
+              'external_deadline': f'Caller must enforce {caller_timeout} seconds; a blocked renderer can prevent Qt timers from firing'}
     path = output / 'diagnostics.json'
     path.write_text(json.dumps(report, indent=2), encoding='utf-8')
     started = time.monotonic()
@@ -222,9 +250,17 @@ def main(argv=None) -> int:
         report['errors'].append(f'{type(error).__name__}: {error}')
         code = 1
     # Commit success only after checks, cleanup and the event loop have returned.
-    report['elapsed_s'] = time.monotonic() - started
-    report['slow'] = report['elapsed_s'] >= SLOW_SECONDS
-    report['status'] = 'timed_out' if report['timed_out'] else 'passed' if code == 0 else 'failed'
+    elapsed = time.monotonic() - started
+    report['elapsed_s'] = elapsed
+    report['slow'] = elapsed >= soft_timeout
+    report['slow_warning'] = elapsed >= soft_timeout and code == 0 and not report['timed_out']
+    if report['timed_out']:
+        report['status'] = 'timed_out'
+    elif code == 0:
+        # Functional checks passed: soft-timeout is a warning, not a failure
+        report['status'] = 'passed'
+    else:
+        report['status'] = 'failed'
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     return code
 
