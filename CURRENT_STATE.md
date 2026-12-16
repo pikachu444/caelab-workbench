@@ -4,9 +4,10 @@
 
 - **`prep_entry.py`에 `caelab_mesher` 워커 모듈 7종 등록** (`gmsh_worker`, `hybrid_hex_core_worker`, `msh_worker`, `field_hex_worker`, `joint_tet_worker`, `pyramid_free_worker`, `netgen_hybrid_worker`). 진단에 `caelab_mesher` 가져오기 확인을 추가했습니다.
 - **`connections.py` `caelab_prep` 설명에 `caelab-mesher` 범용 CAD 메싱 연동 반영**.
-- **`bundle_diagnostics.py` 느린 PC 처리 개선** (`WB-14 #132`): `--timeout` / `CAELAB_DIAGNOSTICS_TIMEOUT` (기본 60초 하드 행 가드)과 `--soft-timeout` / `CAELAB_DIAGNOSTICS_SOFT_TIMEOUT` (기본 10초 소프트 경고)로 분리. 소프트 초과 시 기능 통과이면 `status=passed`, `slow_warning=true`를 기록하고 종료 코드 0을 반환합니다.
-- **WB-12 E2E CI 추가** (`prep-mesher-e2e` 작업): `calculix-ccx` + `caelab-mesher` (커밋 `c801917a`) + `caelab-prep` (커밋 `bdc1bcbf`)를 설치하고 `tests/test_prep_mesher_workbench_e2e.py`를 `CAELAB_REQUIRE_WB12_E2E=1`로 실행합니다.
+- **`bundle_diagnostics.py` 느린 PC 처리 개선** (`WB-14 #132`): `--timeout` / `CAELAB_DIAGNOSTICS_TIMEOUT` (기본 120초 하드 행 가드, 외부 타임아웃 180초)과 `--soft-timeout` / `CAELAB_DIAGNOSTICS_SOFT_TIMEOUT` (기본 10초 소프트 경고)로 분리. 소프트 초과 시 기능 통과이면 `status=passed`, `slow_warning=true`를 기록하고 종료 코드 0을 반환합니다.
+- **WB-12 E2E CI 추가** (`prep-mesher-e2e` 작업): `calculix-ccx` + `caelab-mesher` (커밋 `c801917a`) + `caelab-prep` (커밋 `bdc1bcbf`)를 설치하고 `tests/test_prep_mesher_workbench_e2e.py` (3부품 정합 STEP → `caelab-prep` + `caelab-mesher` → `write_calculix_mesh_include` → CalculiX → `ΣF=0`)를 `CAELAB_REQUIRE_WB12_E2E=1`로 실행합니다.
 - **Windows 테스트 호환 수정** (`WB-07 #125`, `WB-15 #133`): Linux 전용 인스톨러 테스트에 `skipif(win32)`, `test_preprocessor_routing.py`에 `encoding="utf-8"`, `test_multipart_assembly_usecases.py` 모듈 독스트링 정확도 개선.
+- **Workbench 프로젝트·연결 GUI/UX 고도화** (`#152`, `tests/test_workbench_stage67_ui.py`): 960px 좁은 창 우측 인스펙터 가로 클리핑 해소, `CAELab Prep · caelab-mesher` 및 `PrePoMax`(`WB-09`) 역할 구분 명확화, `ExternalProgramsDialog`/`CadConnectionEditor` 상태 배지·대비 보강.
 
 ## 4저장소 역할 정리 및 문서 동기화 — 2026-12-14
 
