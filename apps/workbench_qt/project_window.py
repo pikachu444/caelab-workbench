@@ -88,9 +88,9 @@ _KIND_ICONS = {"geometry": "geometry", "preprocessor": "mesh", "mesh": "mesh", "
 
 SYSTEM_KINDS = [
     ("geometry", "FreeCAD", "CAD 형상 설계·STEP 내보내기"),
-    ("preprocessor", "PrePoMax", "CalculiX 전후처리"),
-    ("preprocessor", "CAELab Prep", "RAD 입력 · .caeprep 전처리"),
-    ("mesh", "Gmsh", "메시 작성"),
+    ("preprocessor", "PrePoMax", "CalculiX GUI 전후처리 (.pmx · .inp)"),
+    ("preprocessor", "CAELab Prep", "RAD 전처리 · caelab-mesher 메시"),
+    ("mesh", "Gmsh", "보조 메시 작성"),
     ("analysis", "CalculiX", "구조 해석 (.inp)"),
     ("analysis", "OpenCourant", "명시적 동해석 (.rad)"),
     ("results", "ParaView", "결과 후처리"),
@@ -103,8 +103,30 @@ _SYSTEM_PROGRAM_IDS = {
     "재료 연구실": "caelab_material_study",
 }
 _KIND_CATEGORIES = {
-    "geometry": "형상 · CAD", "preprocessor": "전처리 · 해석 모델", "mesh": "메시", "analysis": "해석 · 계산",
-    "results": "후처리 · 결과", "research": "재료 · 물성 연구", "expert": "전문가 · 논의",
+    "geometry": "CAD", "preprocessor": "전처리", "mesh": "메시", "analysis": "솔버",
+    "results": "후처리", "research": "재료 연구", "expert": "공학 논의",
+}
+_ROLE_TAG_LABELS = {
+    "cad": "형상 · CAD",
+    "preprocessor": "전처리기",
+    "mesh": "메시",
+    "solver": "솔버",
+    "postprocessor": "후처리",
+}
+_CONNECTION_ROLE_SUMMARIES = {
+    "freecad": "FreeCAD · CAD 원본(.FCStd) 편집 및 STEP 형상 교환",
+    "solidcraft": "SolidCraft · CAD 원본(.sc/.solidcraft) 연결",
+    "cadcraft": "CADCraft · 2D 도면(.dxf/.dwg/.dwt) 연결",
+    "prepomax": "PrePoMax · CalculiX GUI 전후처리 연결 (WB-09)",
+    "caelab_prep": "CAELab Prep · caelab-mesher 통합 RAD 전처리·메시 연결",
+    "salome": "Salome · Code_Aster 전처리기 (연결 미구현)",
+    "gmsh": "Gmsh · 보조 형상·메시 도구 (솔버 덱 전체 구성은 전처리기 사용)",
+    "calculix": "CalculiX · 구조 해석 솔버(.inp) 실행 연결",
+    "opencourant": "OpenCourant · 명시적 동해석(.rad) 솔버 실행 연결",
+    "paraview": "ParaView · 결과 후처리 뷰어(.pvd/.vtu) 연결",
+    "opencourant_rp": "OpenCourantRP · 외부 후처리 연동 슬롯",
+    "caelab_material_study": "내장 재료 연구실 · 실험 CSV 보정 및 물성 카드",
+    "expert": "내장 전문가 논의 · 해석 근거 검토",
 }
 STATE_COLORS = {
     "unavailable": "#c9ced4",
@@ -123,7 +145,7 @@ STATE_COLORS = {
 STATE_LABELS = {
     "unavailable": "연결 미구현",
     "needs_input": "입력 필요",
-    "ready": "",
+    "ready": "준비됨",
     "running": "실행 중",
     "done": "최신",
     "failed": "실패",
@@ -188,7 +210,7 @@ class SchematicView(QGraphicsView):
         painter.setClipRect(window.empty_hint.sceneBoundingRect())
         self.drawBackground(painter, window.empty_hint.sceneBoundingRect())
         painter.restore()
-        p = get_palette()
+        p = get_palette(getattr(window, "_theme_mode", None))
         card_w, card_h = min(460, vp.width() - 48), 146
         x = (vp.width() - card_w) // 2
         y = min(max(96, (vp.height() - card_h) // 2), vp.height() - card_h - 12)
@@ -306,35 +328,48 @@ def _box_font(size: float, bold: bool = False) -> QFont:
 
 class _ToolboxItemDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        return QSize(180, 50)
+        return QSize(180, 54)
 
     def paint(self, painter, option, index):
-        p = get_palette()
+        mode = getattr(option.widget.window(), "_theme_mode", None) if option.widget else None
+        p = get_palette(mode)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(option.rect).adjusted(3, 2, -3, -2)
+        rect = QRectF(option.rect).adjusted(4, 2, -4, -2)
         if option.state & (QStyle.State_Selected | QStyle.State_MouseOver):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(str(p["selection_bg"] if option.state & QStyle.State_Selected else p["hover_bg"])))
             painter.drawRoundedRect(rect, 6, 6)
         item_icon = index.data(Qt.DecorationRole)
         if isinstance(item_icon, QIcon):
-            item_icon.paint(painter, int(rect.x() + 7), int(rect.y() + 12), 20, 20)
-        left, width = rect.x() + 35, rect.width() - 43
-        painter.setFont(_box_font(9, bold=True))
-        painter.setPen(QColor(str(p["text_primary"])))
-        title = str(index.data(Qt.DisplayRole) or "")
-        title_w = painter.fontMetrics().horizontalAdvance(title)
-        painter.drawText(QRectF(left, rect.y() + 4, width, 18), Qt.AlignVCenter, title)
+            item_icon.paint(painter, int(rect.x() + 8), int(rect.y() + 14), 20, 20)
+        left, width = rect.x() + 36, rect.width() - 44
+        raw_title = str(index.data(Qt.DisplayRole) or "")
+        raw_cat = str(index.data(Qt.UserRole + 1) or "")
         painter.setFont(_box_font(8))
-        painter.setPen(QColor(str(p["text_accent"])))
-        category_w = max(0, int(width - title_w - 8))
-        category = painter.fontMetrics().elidedText(str(index.data(Qt.UserRole + 1) or ""), Qt.ElideRight, category_w)
-        painter.drawText(QRectF(left + title_w + 8, rect.y() + 4, category_w, 18), Qt.AlignVCenter, category)
+        cat_metrics = painter.fontMetrics()
+        cat_w = cat_metrics.horizontalAdvance(raw_cat) if raw_cat else 0
+        painter.setFont(_box_font(9.5, bold=True))
+        title_metrics = painter.fontMetrics()
+        title_w = title_metrics.horizontalAdvance(raw_title)
+        gap = 8 if raw_cat else 0
+        title_max_w = min(title_w, max(60, int(width - cat_w - gap))) if title_w + cat_w + gap > width else title_w
+        if title_w + cat_w + gap > width and title_w <= int(width * 0.68):
+            title_max_w = title_w
+        painter.setPen(QColor(str(p["text_primary"])))
+        title = title_metrics.elidedText(raw_title, Qt.ElideRight, int(title_max_w))
+        painter.drawText(QRectF(left, rect.y() + 5, title_max_w, 18), Qt.AlignVCenter, title)
+        avail_cat_w = max(0, int(width - title_max_w - gap))
+        if raw_cat and avail_cat_w > 12:
+            painter.setFont(_box_font(8))
+            painter.setPen(QColor(str(p["text_accent"])))
+            category = cat_metrics.elidedText(raw_cat, Qt.ElideRight, avail_cat_w)
+            painter.drawText(QRectF(left + title_max_w + gap, rect.y() + 5, avail_cat_w, 18),
+                             Qt.AlignVCenter | Qt.AlignRight, category)
         painter.setFont(_box_font(8.5))
         painter.setPen(QColor(str(p["text_muted"])))
         subtitle = painter.fontMetrics().elidedText(str(index.data(Qt.UserRole + 2) or ""), Qt.ElideRight, int(width))
-        painter.drawText(QRectF(left, rect.y() + 24, width, 18), Qt.AlignVCenter, subtitle)
+        painter.drawText(QRectF(left, rect.y() + 26, width, 18), Qt.AlignVCenter, subtitle)
         if option.state & QStyle.State_HasFocus:
             painter.setPen(QPen(QColor(str(p["accent"])), 1, Qt.DotLine))
             painter.setBrush(Qt.NoBrush)
@@ -388,7 +423,8 @@ class SystemBox(QGraphicsItem):
         return self.status_warning or self.state in {"stale", "changed", "cancelled", "interrupted"}
 
     def paint(self, painter, option, widget=None) -> None:
-        p = get_palette()
+        mode = getattr(widget.window(), "_theme_mode", None) if widget is not None else None
+        p = get_palette(mode)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         body = QRectF(0.75, 0.75, BOX_W - 1.5, BOX_H - 1.5)
@@ -426,14 +462,14 @@ class SystemBox(QGraphicsItem):
             painter.setPen(QColor("#ffffff"))
             painter.setFont(_box_font(8, bold=True))
             painter.drawText(QRectF(7, 5, 19, 16), Qt.AlignCenter, self.cell_code)
-        title_rect = QRectF(30 if self.cell_code else 10, 4, BOX_W - (56 if self.cell_code else 36), 19)
+        title_rect = QRectF(30 if self.cell_code else 10, 4, BOX_W - (57 if self.cell_code else 37), 19)
         painter.setFont(_box_font(10, bold=True))
         painter.setPen(QColor(str(p["text_primary"])))
         painter.drawText(title_rect, Qt.AlignVCenter,
                          painter.fontMetrics().elidedText(self.choice_title or self.title, Qt.ElideRight, int(title_rect.width())))
-        badge = QRectF(BOX_W - 22, 6, 14, 14)
+        badge = QRectF(BOX_W - 23, 5.5, 15, 15)
         painter.setBrush(QColor(str(p[f"status_{tone}_bg"])))
-        painter.setPen(QPen(QColor(str(p[f"status_{tone}_fg"])), 1.2))
+        painter.setPen(QPen(QColor(str(p[f"status_{tone}_fg"])), 1.3))
         painter.drawEllipse(badge)
         painter.setFont(_box_font(8, bold=True))
         painter.drawText(badge, Qt.AlignCenter, symbol)
@@ -453,11 +489,20 @@ class SystemBox(QGraphicsItem):
             painter.setPen(QColor(str(p["status_warning_fg"] if self.unit_warning else p["text_secondary"])))
             painter.drawText(unit_rect.adjusted(6, 0, -6, 0), Qt.AlignCenter,
                              painter.fontMetrics().elidedText(self.unit_badge, Qt.ElideRight, bw - 12))
+        role_hint = self.subtitle or {
+            "geometry": "CAD",
+            "preprocessor": "전처리",
+            "mesh": "메시",
+            "analysis": "솔버",
+            "results": "후처리",
+            "research": "재료 연구",
+            "expert": "공학 논의",
+        }.get(self.kind, "")
         painter.setFont(_box_font(8))
-        painter.setPen(QColor(str(p["text_muted"])))
+        painter.setPen(QColor(str(p["status_warning_fg"] if self.subtitle else p["text_muted"])))
         subtitle_w = BOX_W - 22 - (bw + 6 if self.unit_badge else 0)
         painter.drawText(QRectF(12, 49, subtitle_w, 18), Qt.AlignVCenter,
-                         painter.fontMetrics().elidedText(self.subtitle, Qt.ElideRight, subtitle_w))
+                         painter.fontMetrics().elidedText(role_hint, Qt.ElideRight, subtitle_w))
         status_color = p["status_error_fg"] if is_err else p["status_warning_fg"] if is_warn else p["status_ready_fg"] if is_ok else p["text_secondary"]
         painter.setPen(QColor(str(status_color)))
         painter.setFont(_box_font(8, bold=bool(self.status_label or is_warn or is_err)))
@@ -793,7 +838,7 @@ def _problem_message(text: str) -> str | None:
         return f'{program}는 {supported} 환경에서 연결할 수 있습니다. 현재 {names.get(host, host)} 연결은 지원하지 않습니다.'
     if re.fullmatch(r'PrePoMax 실행 파일(?:을 찾지 못했습니다 \([^\n]*\)|이 없습니다)\.', text):
         return 'PrePoMax 실행 파일을 찾지 못했습니다. 설치한 Windows GUI 프로그램을 연결 설정에서 지정하세요.'
-    if re.fullmatch(r'(?:FreeCAD|Salome|Gmsh|CalculiX|ParaView|Code_Aster|OpenCourant|FEniCSx|CAELab Prep) 실행 파일(?:을 찾지 못했습니다 \([^\n]*\)|이 없습니다)\.', text):
+    if re.fullmatch(r'(?:FreeCAD|SolidCraft|CADCraft|Salome|Gmsh|CalculiX|ParaView|Code_Aster|OpenCourant|OpenCourantRP|FEniCSx|CAELab Prep) 실행 파일(?:을 찾지 못했습니다 \([^\n]*\)|이 없습니다)\.', text):
         return '프로그램 실행 파일을 찾지 못했거나 사용할 수 없습니다. 설치와 프로그램 연결 설정을 확인하세요.'
     return None
 
@@ -824,37 +869,86 @@ class ExternalProgramsDialog(QDialog):
     def __init__(self, registry_path: Path, statuses, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("외부 프로그램 경로 설정")
-        self.resize(840, 700)
+        self.resize(860, 740)
         self.registry_path = registry_path
         self.path_edits: dict[str, QLineEdit] = {}
         self._configured = configured_program_paths(registry_path)
+        mode = getattr(parent, "_theme_mode", None) if parent is not None else None
+        palette = get_palette(mode)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        offered_statuses = [status for status in statuses if status.spec.offered()]
+        connected_count = sum(1 for status in offered_statuses if status.available)
+        intro_card = QFrame()
+        intro_card.setObjectName("sectionCard")
+        intro_layout = QVBoxLayout(intro_card)
+        intro_layout.setContentsMargins(12, 10, 12, 10)
+        intro_layout.setSpacing(4)
+        intro_top = QHBoxLayout()
+        intro_title = QLabel("프로그램 연결 및 통합 전처리기 구성")
+        intro_title.setObjectName("cardTitle")
+        intro_badge = QLabel(f"연결됨 {connected_count} / {len(offered_statuses)}")
+        intro_badge.setStyleSheet(status_badge_style("ready" if connected_count else "warning", mode))
+        intro_top.addWidget(intro_title, 1)
+        intro_top.addWidget(intro_badge)
+        intro_layout.addLayout(intro_top)
+        intro_note = QLabel(
+            "PrePoMax는 CalculiX GUI 전후처리기이며(WB-09), "
+            "CAELab Prep은 caelab-mesher가 통합된 RAD 전처리·메시 환경입니다."
+        )
+        intro_note.setObjectName("panelHint")
+        intro_note.setWordWrap(True)
+        intro_layout.addWidget(intro_note)
+        layout.addWidget(intro_card)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        layout.addWidget(scroll)
+        layout.addWidget(scroll, 1)
         contents = QWidget()
         contents.setObjectName("programSettingsContents")
-        palette = get_palette()
         scroll.setStyleSheet(f"""
-            QScrollArea, QWidget#programSettingsContents {{ background: {palette['panel_bg']}; }}
+            QScrollArea {{ background: {palette['panel_bg']}; border: 1px solid {palette['border']}; border-radius: 6px; }}
+            QWidget#programSettingsContents {{ background: {palette['panel_bg']}; border: none; }}
             QScrollBar:vertical {{ background: {palette['window_bg']}; width: 12px; margin: 0; }}
-            QScrollBar::handle:vertical {{ background: {palette['border']}; min-height: 28px; border-radius: 4px; }}
+            QScrollBar::handle:vertical {{ background: {palette['border_strong']}; min-height: 28px; border-radius: 4px; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         """)
         scroll.setWidget(contents)
-        form = QFormLayout(contents)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(8)
-        for status in statuses:
+        rows_layout = QVBoxLayout(contents)
+        rows_layout.setContentsMargins(10, 10, 10, 10)
+        rows_layout.setSpacing(8)
+        for status in offered_statuses:
             spec = status.spec
-            # Programs that cannot run here get no path row. A stored path
-            # stays in the registry because saving only updates edited rows.
-            if not spec.offered():
-                continue
             label = "OpenCourant / OpenRadioss" if spec.id == "opencourant" else spec.name
-            row = QVBoxLayout()
-            row.setSpacing(2)
+            card = QFrame()
+            card.setObjectName("sectionCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 8, 10, 8)
+            card_layout.setSpacing(6)
+
+            header = QHBoxLayout()
+            header.setSpacing(8)
+            name_lbl = QLabel(label)
+            name_lbl.setObjectName("cardTitle")
+            role_lbl = QLabel(_ROLE_TAG_LABELS.get(spec.role, spec.role))
+            role_lbl.setStyleSheet(status_badge_style("neutral", mode))
+            state_badge = QLabel("연결됨" if status.available else "연결 필요")
+            state_badge.setStyleSheet(status_badge_style("ready" if status.available else "warning", mode))
+            header.addWidget(name_lbl)
+            header.addWidget(role_lbl)
+            header.addStretch(1)
+            header.addWidget(state_badge)
+            card_layout.addLayout(header)
+
+            role_desc = _CONNECTION_ROLE_SUMMARIES.get(spec.id, spec.notes)
+            if role_desc:
+                desc_lbl = QLabel(role_desc)
+                desc_lbl.setObjectName("panelHint")
+                desc_lbl.setWordWrap(True)
+                card_layout.addWidget(desc_lbl)
+
             controls = QHBoxLayout()
             controls.setSpacing(8)
             edit = QLineEdit(self._configured.get(spec.id, ""))
@@ -866,18 +960,27 @@ class ExternalProgramsDialog(QDialog):
             browse.setAccessibleName(f"{label} 찾아보기")
             browse.clicked.connect(lambda checked=False, edit=edit: self._browse(edit))
             controls.addWidget(browse)
-            row.addLayout(controls)
-            state = "연결됨" if status.available else "연결 필요"
+            card_layout.addLayout(controls)
+
+            state = "실행 파일 확인됨" if status.available else "연결 필요"
             if status.source == "environment":
                 state += " · 시스템 환경변수 우선"
                 if status.path and edit.text() != status.path:
                     state += f" · {status.path}"
+            elif not status.available and not status.path:
+                state += " · 실행 파일 미지정 (찾아보기에서 선택하세요)"
+            elif not status.available and status.reason:
+                problem = _problem_text(status.reason)
+                if problem:
+                    state += f" · {problem}"
             detail = QLabel(state)
+            detail.setObjectName("statusNote")
             detail.setTextFormat(Qt.PlainText)
             detail.setWordWrap(True)
             detail.setToolTip(status.reason)
-            row.addWidget(detail)
-            form.addRow(label, row)
+            card_layout.addWidget(detail)
+            rows_layout.addWidget(card)
+        rows_layout.addStretch(1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setText("저장")
         buttons.button(QDialogButtonBox.Cancel).setText("취소")
@@ -1080,7 +1183,7 @@ class ProjectWindow(QMainWindow):
         props_widget = QWidget()
         props_widget.setObjectName('selectionSettings')
         props_layout = QVBoxLayout(props_widget)
-        props_layout.setSpacing(12)
+        props_layout.setSpacing(10)
         props_layout.setContentsMargins(10, 10, 10, 10)
         self.project_brief_card = QFrame()
         self.project_brief_card.setObjectName("sectionCard")
@@ -1090,6 +1193,7 @@ class ProjectWindow(QMainWindow):
         self.project_brief_title = QLabel()
         self.project_brief_title.setObjectName("cardTitle")
         self.project_brief_body = QLabel()
+        self.project_brief_body.setObjectName("panelHint")
         for label in (self.project_brief_title, self.project_brief_body):
             label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
@@ -1101,18 +1205,33 @@ class ProjectWindow(QMainWindow):
         title_font.setPointSize(title_font.pointSize() + 1)
         self.selection_name.setFont(title_font)
         self.selection_name.setWordWrap(True)
+        self.program_status_badge = QLabel()
+        self.program_status_badge.setObjectName('program_status_badge')
+        self.program_status_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.program_status_badge.hide()
         header = QHBoxLayout()
+        header.setSpacing(6)
         header.addWidget(self.selection_name, 1)
+        header.addWidget(self.program_status_badge, 0, Qt.AlignTop)
+        props_layout.addLayout(header)
+        self.connection_role_label = QLabel()
+        self.connection_role_label.setObjectName('panelHint')
+        self.connection_role_label.setWordWrap(True)
+        self.connection_role_label.setTextFormat(Qt.PlainText)
+        self.connection_role_label.hide()
+        props_layout.addWidget(self.connection_role_label)
         self.open_button = QPushButton('열기')
         self.open_button.setObjectName('primary')
+        self.open_button.setMinimumWidth(0)
+        self.open_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.open_button.clicked.connect(self.open_selected)
-        header.addWidget(self.open_button)
-        props_layout.addLayout(header)
+        props_layout.addWidget(self.open_button)
         self.program_summary = QLabel()
         self.program_summary.setWordWrap(True)
         self.program_summary.setTextFormat(Qt.PlainText)
         props_layout.addWidget(self.program_summary)
         self.selection_connect_button = QPushButton('연결…')
+        self.selection_connect_button.setMinimumWidth(0)
         self.selection_connect_button.clicked.connect(self.connect_selected)
         props_layout.addWidget(self.selection_connect_button)
         self.settings_body = QWidget()
@@ -1122,10 +1241,17 @@ class ProjectWindow(QMainWindow):
         self.program_choice_row = QWidget()
         program_row = QHBoxLayout(self.program_choice_row)
         program_row.setContentsMargins(0, 0, 0, 0)
-        program_row.addWidget(QLabel('프로그램'))
+        program_row.setSpacing(8)
+        program_row_label = QLabel('프로그램')
+        program_row_label.setObjectName('sectionHeading')
+        program_row.addWidget(program_row_label)
         self.program_choice = QComboBox()
         self.program_choice.setObjectName('program_choice')
         self.program_choice.setAccessibleName('전처리기 또는 솔버 선택')
+        self.program_choice.setMinimumWidth(0)
+        self.program_choice.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.program_choice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.program_choice.setMinimumContentsLength(10)
         self.program_choice.currentIndexChanged.connect(self.change_selected_program)
         program_row.addWidget(self.program_choice, 1)
         fields.addWidget(self.program_choice_row)
@@ -1140,16 +1266,19 @@ class ProjectWindow(QMainWindow):
         self.input_summary = QLabel()
         self.input_value = QLineEdit()
         self.input_value.setReadOnly(True)
+        self.input_value.setMinimumWidth(0)
         self.input_button = QPushButton('지정…')
         self.input_button.setAccessibleName('입력 파일 지정')
         self.input_button.clicked.connect(lambda: self.choose_file('input'))
         self.input_units_button = QPushButton('단위…')
         self.input_units_button.clicked.connect(lambda: self.edit_units('input'))
         self.owner_button = QPushButton()
+        self.owner_button.setMinimumWidth(0)
         self.owner_button.clicked.connect(self.select_input_owner)
         self.output_summary = QLabel()
         self.output_value = QLineEdit()
         self.output_value.setReadOnly(True)
+        self.output_value.setMinimumWidth(0)
         self.output_button = QPushButton('지정…')
         self.output_button.setAccessibleName('작성 출력 지정')
         self.output_button.clicked.connect(lambda: self.choose_file('output'))
@@ -1158,10 +1287,12 @@ class ProjectWindow(QMainWindow):
         self.document_summary = QLabel('편집 문서')
         self.document_value = QLineEdit()
         self.document_value.setReadOnly(True)
+        self.document_value.setMinimumWidth(0)
         self.document_button = QPushButton('등록…')
         self.document_button.setAccessibleName('전처리 편집 문서 지정')
         self.document_button.clicked.connect(lambda: self.choose_file('document'))
         self.import_input_button = QPushButton('형상 가져오기')
+        self.import_input_button.setMinimumWidth(0)
         self.import_input_button.setAccessibleName('연결한 입력을 전처리기로 가져오기')
         self.import_input_button.clicked.connect(self.import_selected_input)
         self.input_units_value = QLabel()
@@ -1180,6 +1311,7 @@ class ProjectWindow(QMainWindow):
                 (self.input_summary, self.input_value, self.input_button, self.input_units_button),
                 (self.document_summary, self.document_value, self.document_button, None),
                 (self.output_summary, self.output_value, self.output_button, self.output_units_button)):
+            summary.setObjectName('sectionHeading')
             summary.setTextFormat(Qt.PlainText)
             summary.setWordWrap(True)
             section_widget = QFrame()
@@ -1194,6 +1326,7 @@ class ProjectWindow(QMainWindow):
             else:
                 self.output_section = section_widget
             heading = QHBoxLayout()
+            heading.setSpacing(6)
             heading.addWidget(summary, 1)
             heading.addWidget(button)
             if summary is self.input_summary:
@@ -1202,6 +1335,7 @@ class ProjectWindow(QMainWindow):
             section.addWidget(value)
             if summary is self.document_summary:
                 self.document_hint = QLabel('전처리 프로그램에서 저장한 프로젝트를 등록하면 이어서 편집할 수 있습니다.')
+                self.document_hint.setObjectName('panelHint')
                 self.document_hint.setWordWrap(True)
                 section.addWidget(self.document_hint)
                 section.addWidget(self.import_input_button)
@@ -1210,6 +1344,7 @@ class ProjectWindow(QMainWindow):
             units_widget = QWidget()
             row = QHBoxLayout(units_widget)
             row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
             if summary is self.input_summary:
                 self.input_units_row = units_widget
             else:
@@ -1262,6 +1397,7 @@ class ProjectWindow(QMainWindow):
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.statusBar().addWidget(self.status, 1)
         self.history_toggle = QToolButton()
+        self.history_toggle.setObjectName("historyToggle")
         self.history_toggle.setText("작업 기록")
         self.history_toggle.setCheckable(True)
         self.statusBar().addPermanentWidget(self.history_toggle)
@@ -1705,6 +1841,10 @@ class ProjectWindow(QMainWindow):
         self.open_button.setVisible(len(selected) == 1)
         self.program_summary.clear()
         self.program_summary.hide()
+        self.program_status_badge.clear()
+        self.program_status_badge.hide()
+        self.connection_role_label.clear()
+        self.connection_role_label.hide()
         self.run_summary.clear()
         self.run_summary.hide()
         self.program_choice_row.hide()
@@ -1785,12 +1925,24 @@ class ProjectWindow(QMainWindow):
             self.program_choice.blockSignals(False)
             self.program_choice_row.show()
         self.selection_name.setText(_program_title(node.program_id, node.kind))
+        if node.kind in {'research', 'expert'}:
+            self.program_status_badge.setText('내장 모듈')
+            self.program_status_badge.setStyleSheet(status_badge_style('ready', mode))
+            self.program_status_badge.show()
+        elif program is not None:
+            self.program_status_badge.setText('연결됨' if program.available else '연결 필요')
+            self.program_status_badge.setStyleSheet(status_badge_style('ready' if program.available else 'warning', mode))
+            self.program_status_badge.show()
+        role_summary = _CONNECTION_ROLE_SUMMARIES.get(node.program_id, '')
+        if role_summary:
+            self.connection_role_label.setText(role_summary)
+            self.connection_role_label.show()
         reference = self._display_input(node.id)
         if node.kind == 'preprocessor':
             document = node.files.get('document')
             self.document_section.show()
             self.document_hint.setText(
-                'CAELab Prep의 RAD 작업 문서(.caeprep)를 등록하세요. 내보낸 RAD는 솔버 입력 파일에 따로 등록합니다.'
+                'CAELab Prep · caelab-mesher 통합 작업 문서(.caeprep)를 등록하세요. 내보낸 RAD는 솔버 입력 파일에 따로 등록합니다.'
                 if node.program_id == 'caelab_prep' else
                 '전처리 프로그램에서 저장한 프로젝트를 등록하면 이어서 편집할 수 있습니다.')
             self.document_value.setText(self._summary_file_name(document.path)[0] if document else '')
