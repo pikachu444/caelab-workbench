@@ -32,7 +32,12 @@ from shiboken6 import isValid
 
 from apps.workbench_qt.cad_connection_editor import CadConnectionEditor
 from apps.workbench_qt.icons import icon
-from apps.workbench_qt.project_window import ProjectWindow, RIBBON_MODES, SystemDiagnosticsDialog
+from apps.workbench_qt.project_window import (
+    ExternalProgramsDialog,
+    ProjectWindow,
+    RIBBON_MODES,
+    SystemDiagnosticsDialog,
+)
 from apps.workbench_qt.theme import build_stylesheet, current_theme_mode, get_palette, set_theme_mode, status_badge_style
 from caelab.connections import PROGRAMS, ProgramStatus
 from caelab.project import FileReference, ProgramNode
@@ -206,7 +211,9 @@ def test_project_window_ribbon_compact_chrome_and_narrow_fit(app, tmp_path, monk
 
 
 def test_ribbon_promotes_hub_launchers_and_diagnostics_hook(app, tmp_path, monkeypatch):
-    wb = Workbench()
+    registry_path = tmp_path / "caelab-install-registry.json"
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", str(registry_path))
+    wb = Workbench(registry_path=registry_path)
     monkeypatch.setattr(wb, "programs", lambda: _fake_programs(tmp_path, {"freecad", "caelab_prep", "calculix"}))
     window = ProjectWindow(wb)
     try:
@@ -254,8 +261,19 @@ def test_ribbon_promotes_hub_launchers_and_diagnostics_hook(app, tmp_path, monke
 
         # 4. ExternalProgramsDialog directly from ribbon action
         seen_dialogs = []
-        monkeypatch.setattr(QDialog, "exec", lambda self: seen_dialogs.append(type(self).__name__) or QDialog.Rejected)
+        critical_errors = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda _parent, title, text, *args, **kwargs: critical_errors.append((title, text)),
+        )
+        monkeypatch.setattr(
+            ExternalProgramsDialog,
+            "exec",
+            lambda self: seen_dialogs.append(type(self).__name__) or QDialog.Rejected,
+        )
         window.program_settings_action.trigger()
+        assert critical_errors == []
         assert "ExternalProgramsDialog" in seen_dialogs
 
         # 5. SystemDiagnosticsDialog + bundle_diagnostics runner hook directly from ribbon action
