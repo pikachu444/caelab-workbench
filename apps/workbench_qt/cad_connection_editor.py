@@ -2,7 +2,9 @@
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -55,8 +57,8 @@ class CadConnectionEditor(QWidget):
         self._card = QFrame(self)
         self._card.setObjectName('sectionCard')
         layout = QVBoxLayout(self._card)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 5, 6, 5)
+        layout.setSpacing(4)
 
         program_label = QLabel('CAD 프로그램')
         program_label.setObjectName('sectionHeading')
@@ -97,15 +99,19 @@ class CadConnectionEditor(QWidget):
 
         document_row = QHBoxLayout()
         document_row.setContentsMargins(0, 0, 0, 0)
-        document_row.setSpacing(6)
+        document_row.setSpacing(4)
         self.document_status = QLabel()
         self.document_status.setObjectName('cad_document_status')
         self.document_status.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.document_filename = QLabel()
+        self.document_filename.setObjectName('panelHint')
+        self.document_filename.setMinimumWidth(0)
+        self.document_filename.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.document_button = QPushButton('등록…')
         self.document_button.setObjectName('cad_document_register')
         self.document_button.setAccessibleName('CAD 편집 문서 등록')
         document_row.addWidget(self.document_status, 0)
-        document_row.addStretch(1)
+        document_row.addWidget(self.document_filename, 1)
         document_row.addWidget(self.document_button, 0)
         layout.addLayout(document_row)
 
@@ -153,6 +159,8 @@ class CadConnectionEditor(QWidget):
             self.program_choice.clear()
         self.document_path.clear()
         self.document_path.setToolTip('')
+        self.document_filename.clear()
+        self.document_filename.setToolTip('')
         self.program_status.clear()
         self._program_tone = 'neutral'
         self._document_tone = 'neutral'
@@ -198,8 +206,16 @@ class CadConnectionEditor(QWidget):
         path = reference.path if reference else ''
         self.document_path.setText(path)
         self.document_path.setToolTip(path)
-        self.document_path.setCursorPosition(len(path))
+        self.document_path.setCursorPosition(0)
         self.document_path.setPlaceholderText('편집 문서 지정 안 됨')
+        if path:
+            basename = Path(path).name or path
+            elided_name = self.document_filename.fontMetrics().elidedText(basename, Qt.ElideMiddle, 140)
+            self.document_filename.setText(elided_name)
+            self.document_filename.setToolTip(path)
+        else:
+            self.document_filename.clear()
+            self.document_filename.setToolTip('')
         self._document_tone = _DOCUMENT_TONES.get(document_state, 'neutral') if reference else 'neutral'
         self.document_status.setText(_DOCUMENT_STATES.get(document_state, '상태 미확인') if reference else '미등록')
         self.document_button.setText('변경…' if reference else '등록…')

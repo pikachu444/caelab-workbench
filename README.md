@@ -4,7 +4,7 @@
 
 저장소를 받은 뒤 **[CAELab_Install_And_Run.bat](CAELab_Install_And_Run.bat)을 더블클릭**하세요. 처음 실행할 때 Python 3.11–3.13을 찾아 실행 환경을 설치하고 Workbench를 엽니다. 다음부터는 설치 정보와 실행 환경이 정상일 때 바로 열립니다.
 
-왼쪽 **프로그램** 목록에서 CAELab Prep, OpenCourant 등 작업에 필요한 프로그램을 추가합니다. **도구 → 외부 프로그램 경로 설정...**에서 자동 탐색 결과를 확인하고 실행 파일을 지정합니다. **도구 → 재료 연구실 (Material Study)...**에서 독립 재료 연구 창을 엽니다. 외부 솔버와 전처리기는 별도로 설치합니다.
+왼쪽 **프로그램** 목록에서 CAELab Prep, OpenCourant 등 작업에 필요한 프로그램을 추가합니다. 상단 **허브 명령 리본**(`프로젝트 | 전처리·CAD 연결 | 해석 실행·모니터 | 결과·후처리 | 재료 연구실 | MDO 스튜디오 | 전문가 자문 | 시스템 진단`)과 **도구** 메뉴에서 **외부 프로그램 경로 설정...**, **재료 연구실**, **MDO 스튜디오**, **보조 결과 뷰어**, **시스템/번들 진단 실행**을 바로 열 수 있습니다. 외부 솔버와 전처리기는 별도로 설치합니다.
 
 **지금까지의 진행표와 다음에 할 일은 [작업 재개](NEXT_SESSION.md)를 먼저 읽으세요.** 요구와 완료 조건은 [전체 개발 계획](docs/review/2026-10-23-codex-improvement-plan.md#execution-order)과 [작업별 파일·선행·다음 단계](docs/specs/cae-research/IMPLEMENTATION_TASKS_ko.md#whole-backlog)에 있습니다.
 

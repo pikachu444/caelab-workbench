@@ -1,5 +1,12 @@
 # 현재 상태
 
+## Phase UI-1/UI-2 엔지니어링 크롬 및 8모드 허브 리본 고도화 (`#154`) — 2026-12-16
+
+- **공용 2px 엔지니어링 Qt 크롬 (`apps/workbench_qt/theme.py`, `icons.py`)**: `caelab-prep`과 정합된 다크 기본(`#141920`/`#1d242e`/`#151b23` 입력창) + 라이트 전환 팔레트, `12px` 기본 폰트, `2px` 모서리(`0px` 플러시 뷰/탭 팬), `22–26px` 콤팩트 컨트롤, `1px` 포커스 테두리, SVG 캐시 체크박스·드롭다운·독 타이틀 아이콘, 24단위 테마 반응형 스트로크 아이콘(`new`, `open`, `save`, `connect`, `refresh`, `mdo`, `diagnostics`, `units`, `import`, `viewer`, `settings`, `theme`, `history` 등) 적용.
+- **8모드 허브 명령 리본 (`apps/workbench_qt/project_window.py`)**: 상단 빠른 실행 스트립(`새 프로젝트`·`열기`·`저장`·`새로고침`) + `QTabBar#workbenchRibbonTabs` 8모드(`프로젝트 | 전처리·CAD 연결 | 해석 실행·모니터 | 결과·후처리 | 재료 연구실 | MDO 스튜디오 | 전문가 자문 | 시스템 진단`) + 우측 테마 전환/`작업 기록` 토글과 1행 `QToolBar#workbenchContextBar`(`<= 62px` 헤더, `960px` 폭 반응형) 구성. `재료 연구실 열기`·`MDO 스튜디오 열기`·`보조 결과 뷰어 열기`·`외부 프로그램 경로 설정`·`시스템/번들 진단 실행`(`SystemDiagnosticsDialog` + `bundle_diagnostics`)을 상단 명령 바에 직접 배치.
+- **인스펙터·툴박스·경로 표시 정돈 (`project_window.py`, `cad_connection_editor.py`, `main_window.py`)**: `_ToolboxItemDelegate` `40px` 콤팩트 행(`16×16` 아이콘), `선택 설정` 카드 여백 축소(`6px`/`4px`) 및 `[파일 경로] [단위 chip] [변경…]` 인라인 배치·중복 `[변경…]` 정리·테두리형 `연결` 버튼, `CadConnectionEditor` 경로 시작 위치 고정(`setCursorPosition(0)`)·전체 경로 툴팁·파일명 요약 표기 적용.
+- **회귀 검사**: `tests/test_workbench_ribbon_and_chrome_ui.py` 및 UI 회귀 묶음(`tests/test_workbench_stage67_ui.py` 등) 오프스크린 실행으로 다크/라이트 WCAG AA 대비, 8모드 리본 아이콘/동작, `960×700` 가로 오버플로 없음 확인.
+
 ## Stage 6/7 Prep–Mesher 연동 및 번들 진단 개선 — 2026-12-16
 
 - **`prep_entry.py`에 `caelab_mesher` 워커 모듈 7종 등록** (`gmsh_worker`, `hybrid_hex_core_worker`, `msh_worker`, `field_hex_worker`, `joint_tet_worker`, `pyramid_free_worker`, `netgen_hybrid_worker`). 진단에 `caelab_mesher` 가져오기 확인을 추가했습니다.
