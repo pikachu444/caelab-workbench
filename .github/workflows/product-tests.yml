@@ -210,6 +210,53 @@ jobs:
             tests/test_calculix_converter.py::test_run_reads_reactions_from_dat_totals_only \
             tests/test_calculix_converter.py::test_end_to_end_cantilever
 
+  prep-mesher-e2e:
+    name: WB-12 Prep+Mesher+CalculiX E2E / Python 3.12
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CAELAB_REQUIRE_WB12_E2E: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install CalculiX and headless libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y calculix-ccx libglu1-mesa libegl1 libopengl0 libgl1 libxcursor1 libxft2 libxinerama1
+      - name: Check out caelab-mesher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pikachu444/caelab-mesher
+          ref: c801917aff7cf43b71629ebe113a37c9c0221000
+          path: .mesher-ci
+          persist-credentials: false
+      - name: Check out caelab-prep
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pikachu444/caelab-prep
+          ref: bdc1bcbff71ec35d83e4d1cc2f53146938031536
+          path: .prep-ci
+          persist-credentials: false
+      - name: Install product and external dependencies
+        run: |
+          python -m pip install -e ".[dev,gui,rag,mdo]"
+          python -m pip install -e "./.prep-ci[cad]"
+          python -m pip install --no-deps -e "./.mesher-ci"
+      - name: Verify dependencies
+        run: |
+          ccx_path="$(command -v ccx)"
+          test -x "$ccx_path"
+          printf 'CAELAB_CCX=%s\n' "$ccx_path" >> "$GITHUB_ENV"
+          python -c "import caelab_mesher, caelab_prep; print('Prep+Mesher imports OK')"
+      - name: Run WB-12 E2E test
+        run: python -m pytest -q -s tests/test_prep_mesher_workbench_e2e.py
+
   opencourant:
     name: Actual OpenCourant / GUI two-stage runs
     runs-on: ubuntu-24.04

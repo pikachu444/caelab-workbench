@@ -2,8 +2,10 @@
 
 Assemblies are generated in `tmp_path`. UC1 and UC4 require native or WSL
 CalculiX, UC2 requires Prep and OpenCourant, and UC3 exercises material
-identification. Product CI can skip unavailable solvers. Its dedicated real
-solver jobs have separate inputs, including test_prep_calculix_study.py.
+identification. These use-cases skip cleanly when their required solvers
+are absent; they do NOT currently execute on Linux/Windows CI automatically
+(see WB-15 #133). The dedicated ``calculix`` and ``opencourant`` CI jobs
+run solver-specific subsets via separate test files.
 """
 from __future__ import annotations
 

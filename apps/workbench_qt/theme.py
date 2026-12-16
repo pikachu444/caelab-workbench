@@ -73,8 +73,8 @@ DARK_PALETTE: dict[str, object] = {
     "hover_bg": "#263244",
     # Typography
     "text_primary": "#e6edf5",
-    "text_secondary": "#a9b7c9",
-    "text_muted": "#7b8ba1",
+    "text_secondary": "#b3c0d1",
+    "text_muted": "#8d9db3",
     "text_accent": "#60a5fa",
     # Semantic statuses
     "status_ready_fg": "#4ade80",
@@ -167,8 +167,8 @@ LIGHT_PALETTE: dict[str, object] = {
     "hover_bg": "#e6f0fa",
     # Typography
     "text_primary": "#102033",
-    "text_secondary": "#425265",
-    "text_muted": "#64748b",
+    "text_secondary": "#3c4d61",
+    "text_muted": "#536378",
     "text_accent": "#1668b4",
     # Semantic statuses
     "status_ready_fg": "#156f3d",
@@ -454,7 +454,7 @@ QDockWidget {{
 QDockWidget::title {{
     background: {p['header_bg']};
     color: {p['text_primary']};
-    padding: 6px 10px;
+    padding: 7px 10px;
     font-weight: 600;
     border-bottom: 1px solid {p['border']};
 }}
@@ -608,12 +608,38 @@ QLabel#cardTitle {{
     font-weight: 600;
     font-size: 13px;
 }}
+QLabel#sectionHeading {{
+    color: {p['text_primary']};
+    font-weight: 600;
+    font-size: 12.5px;
+}}
+QLabel#statusNote {{
+    color: {p['text_secondary']};
+    font-size: 12px;
+}}
+QToolButton#historyToggle {{
+    color: {p['text_primary']};
+    background: {p['card_bg']};
+    border: 1px solid {p['border']};
+    border-radius: 4px;
+    padding: 2px 10px;
+}}
+QToolButton#historyToggle:hover {{
+    background: {p['hover_bg']};
+    border-color: {p['accent']};
+}}
+QToolButton#historyToggle:checked {{
+    background: {p['selection_bg']};
+    border-color: {p['selection_border']};
+    color: {p['text_primary']};
+}}
 QPushButton {{
     background: {p['card_bg']};
     color: {p['text_primary']};
     border: 1px solid {p['border_strong']};
     border-radius: 5px;
     padding: 5px 12px;
+    min-height: 20px;
 }}
 QPushButton:hover {{
     background: {p['hover_bg']};
@@ -630,7 +656,8 @@ QPushButton#primary, QToolButton#primary {{
     color: {p['primary_btn_fg']};
     font-weight: 600;
     border-radius: 5px;
-    padding: 5px 16px;
+    padding: 6px 14px;
+    min-height: 20px;
 }}
 QPushButton#primary:hover, QToolButton#primary:hover {{
     background: {p['primary_btn_hover']};
@@ -650,6 +677,7 @@ QComboBox, QLineEdit {{
     border: 1px solid {p['border_strong']};
     border-radius: 5px;
     padding: 4px 8px;
+    min-height: 20px;
 }}
 QSpinBox, QDoubleSpinBox {{
     background: {p['input_bg']};

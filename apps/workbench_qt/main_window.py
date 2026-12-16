@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -207,8 +208,10 @@ class MainWindow(QMainWindow):
         # centre: viewport with a view toolbar
         centre = QWidget()
         centre_layout = QVBoxLayout(centre)
-        centre_layout.setContentsMargins(0, 0, 0, 0)
+        centre_layout.setContentsMargins(6, 6, 6, 4)
+        centre_layout.setSpacing(6)
         view_bar = QHBoxLayout()
+        view_bar.setSpacing(6)
         for label, name in (("등각", "iso"), ("정면", "front"), ("위", "top")):
             btn = QPushButton(label)
             btn.clicked.connect(lambda _=False, n=name: self.viewport.set_view(n))
@@ -220,6 +223,7 @@ class MainWindow(QMainWindow):
         centre_layout.addLayout(view_bar)
 
         view_bar = QHBoxLayout()
+        view_bar.setSpacing(6)
         view_bar.addWidget(QLabel("표시 필드"))
         self.field_combo = QComboBox()
         self.field_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
@@ -263,11 +267,19 @@ class MainWindow(QMainWindow):
         self.props_panel = QWidget()
         self.props_panel.setObjectName("propsPanel")
         self.props_layout = QVBoxLayout(self.props_panel)
+        self.props_layout.setContentsMargins(10, 10, 10, 10)
+        self.props_layout.setSpacing(10)
         self.props_title = QLabel("속성")
-        self.props_title.setStyleSheet("font-weight: bold;")
+        self.props_title.setObjectName("cardTitle")
+        self.props_title.setWordWrap(True)
         self.props_layout.addWidget(self.props_title)
-        self.props_form_holder = QWidget()
+        self.props_form_holder = QFrame()
+        self.props_form_holder.setObjectName("sectionCard")
         self.props_form = QFormLayout(self.props_form_holder)
+        self.props_form.setContentsMargins(10, 8, 10, 8)
+        self.props_form.setHorizontalSpacing(12)
+        self.props_form.setVerticalSpacing(6)
+        self.props_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.props_layout.addWidget(self.props_form_holder)
         self.props_hint = QLabel("트리에서 항목을 고르면 여기서 값을 확인할 수 있습니다.")
         self.props_hint.setObjectName("panelHint")
