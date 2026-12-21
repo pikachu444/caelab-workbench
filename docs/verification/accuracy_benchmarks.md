@@ -31,7 +31,7 @@ analytical solutions.
 | C1 | Cantilever tip Uy, mm | Roylance | −FL³/(3EI) | −0.36 | −0.36024 | 0.066667% | 0.5% | CCX 2.21 | 60×2 CPS8R | Pass |
 | C2 | Root top σxx, MPa | Roylance | FLh/(2I) | 12 | 12.01 | 0.083333% | 1% | CCX 2.21 | 60×2 CPS8R | Pass |
 | C3 | Root bottom σxx, MPa | Roylance | −FLh/(2I) | −12 | −12.01 | 0.083333% | 1% | CCX 2.21 | 60×2 CPS8R | Pass |
-| D | Simply supported plate f₁₁, Hz | Leissa §4.1 | (π/2)√[D/(ρh)](a⁻²+b⁻²) | 330.1004115247545 | 328.4945 | 0.486492% | 1% | CCX 2.21 | 12×9 S8R | Pass |
+| D | Simply supported plate f₁₁, Hz | Leissa §4.1 | (π/2)√[D/(ρh)]·(a⁻²+b⁻²) | 330.1004115247545 | 328.4945 | 0.486492% | 1% | CCX 2.21 | 12×9 S8R | Pass |
 | E | Euler column Pcr, N | MIT 1.050 | π²EI/(KL)² | 6853.891945200942 | 6882.583 | 0.418610% | 1% | CCX 2.21 | 20 B32R | Pass |
 | F1 | Maximum mass deviation, Mg | DEP §3.1 | max abs(M−m), scaled by m | 0 | 1.869775573757335e−14 | 0.000001169% | 0.0001% | OC 20261011 | 200 BRICK | Pass |
 | F2 | Incoming Px, N·s | DEP §3.1 | −mv | −0.008 | −0.00800000037997961 | 0.000004750% | 0.0001% | OC 20261011 | 200 BRICK | Pass |
