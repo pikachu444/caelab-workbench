@@ -43,7 +43,8 @@ def test_desktop_material_dispatch_and_environment_registry(tmp_path, monkeypatc
     beside_exe.touch()
     monkeypatch.setattr(desktop_entry.sys, "executable", str(exe))
     monkeypatch.setattr(desktop_entry, "__file__", str(entry))
-    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", "")
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY")
     calls = []
     monkeypatch.setattr(desktop_entry, "import_module", lambda name: SimpleNamespace(
         main=lambda argv: calls.append((name, argv, os.environ["CAELAB_INSTALL_REGISTRY"])) or 0))
