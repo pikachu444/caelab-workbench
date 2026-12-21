@@ -28,3 +28,4 @@ include = ["caelab*", "apps*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real_solver: runs installed native solver binaries on generated models"]
