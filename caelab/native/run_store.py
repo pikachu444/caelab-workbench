@@ -16,6 +16,7 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from caelab._file_io import atomic_write_bytes, io_path, resolve_path
+from .adapter import DEFAULT_SOLVER_ID
 
 ACTIVE_STATES = {"queued", "preparing", "running"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted"}
@@ -53,7 +54,7 @@ class NativeRun:
     id: str
     node_id: str
     workdir: Path
-    solver_id: str = "calculix"
+    solver_id: str = DEFAULT_SOLVER_ID
     state: str = "queued"
     parse_state: str = "unparsed"
     input_path: str = ""

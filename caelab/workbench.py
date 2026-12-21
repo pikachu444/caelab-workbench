@@ -17,6 +17,7 @@ from .model.schema import StructuralModel
 from .model.store import load_project, save_project, run_store_expected
 from .solvers import get_converter
 from .validate.checker import Issue, validate_model
+from .native.adapter import DEFAULT_SOLVER_ID, find_solver_adapter, primary_result_file, resolve_units
 from .native.run_store import NativeRun, RunStore
 from .native.input_snapshot import fingerprint
 from .native.operations import INPUT_SNAPSHOT, sha256_file, with_input_snapshot
@@ -85,7 +86,7 @@ class Workbench:
         return store
 
     def submit_model(self, model: StructuralModel, folder: str | Path,
-                     solver_id: str = 'calculix', timeout: float = 3600) -> NativeRun:
+                     solver_id: str = DEFAULT_SOLVER_ID, timeout: float = 3600) -> NativeRun:
         store = self._model_run_store(folder)
         if not store.expected:
             raise ValueError('보조 모델을 영구 프로젝트 폴더에 저장한 뒤 계산하세요.')
@@ -324,7 +325,7 @@ class Workbench:
             return "현재 선택 입력이 이 실행의 입력과 다릅니다."
         if reference.stale:
             return "상위 변경으로 현재 입력 덱이 오래되었습니다."
-        if reference.units != units or reference.unit_source != unit_source:
+        if resolve_units(solver_id, reference.units, reference.unit_source) != (units, unit_source):
             return "입력 단위 선언/출처가 변경되었습니다."
         try:
             if snapshot.get("applied_design"):
@@ -344,15 +345,7 @@ class Workbench:
         node = project.nodes[node_id]
         previous = node.files.get("output")
         outputs = run.snapshot.get("outputs", {})
-        from .native.adapter import get_solver_adapter
-        try:
-            expected = get_solver_adapter(run.solver_id).expected_output_names()
-        except ValueError:
-            expected = ("model.frd", "model.dat")
-        primary = run.result.get("primary_native_output")
-        if isinstance(primary, str) and primary in outputs:
-            expected = (primary, *expected)
-        name = next((name for name in expected if outputs.get(name)), None)
+        name = primary_result_file(run.solver_id, run.result, outputs)
         if run.state == "completed" and run.parse_state in {"readable", "partial"} and name:
             reference = FileReference(str(run.workdir / name), outputs[name], dict(run.units), run.unit_source, run.stale)
             if previous != reference:
@@ -455,7 +448,13 @@ class Workbench:
             raise ValueError('연결된 해석 노드에서 실행을 선택하세요.')
         target = project.nodes[node_id]
         program_id = target.program_id if target.kind == 'results' else 'paraview'
-        document = native_results_file(run, native_format='frd') if program_id == 'prepomax' else native_results_file(run)
+        formats = getattr(find_solver_adapter(run.solver_id), 'viewer_formats', {})
+        if program_id in formats:
+            document = native_results_file(run, native_format=formats[program_id][0])
+        elif program_id == 'paraview':
+            document = native_results_file(run)
+        else:
+            raise ValueError('선택한 솔버 결과를 이 후처리 형식으로 열 수 없습니다.')
         status = next((item for item in self.programs() if item.spec.id == program_id), None)
         if status is None:
             raise ValueError(f'{program_id} 후처리 프로그램을 찾을 수 없습니다.')
@@ -615,7 +614,7 @@ class Workbench:
 
         return program_statuses(self.registry_path)
 
-    def check(self, model: StructuralModel, solver_id: str = "calculix") -> list[Issue]:
+    def check(self, model: StructuralModel, solver_id: str = DEFAULT_SOLVER_ID) -> list[Issue]:
         issues = validate_model(model)
         issues.extend(get_converter(solver_id).validate(model))
         return issues

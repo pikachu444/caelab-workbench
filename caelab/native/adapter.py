@@ -8,11 +8,16 @@ or RunStore's state ownership.
 
 from __future__ import annotations
 
-from typing import Protocol, Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 import re
+from types import MappingProxyType
+from typing import Protocol
 
 from ..connections import ProgramStatus, LaunchRequest
+
+DEFAULT_SOLVER_ID = "calculix"
+REACTION_COMPONENTS = ("fx", "fy", "fz")
 
 
 class SolverAdapter(Protocol):
@@ -29,14 +34,83 @@ class SolverAdapter(Protocol):
         ...
 
     def expected_output_names(self) -> tuple[str, ...]:
-        """Candidate result output files in the run directory."""
+        """Native result paths in primary-first order, relative to the run."""
         ...
 
 
-class CalculiXAdapter:
-    solver_id = "calculix"
+class SolverDefaults:
+    """Optional metadata. Existing structural adapters need not subclass this."""
+
+    default_units: Mapping[str, str] = MappingProxyType({})
+    reaction_components = REACTION_COMPONENTS
+    # Viewer program -> (native format, relative artifact). Exchange files are separate.
+    viewer_formats: Mapping[str, tuple[str, str]] = MappingProxyType({})
+
+
+def model_units(unit_system: str | None) -> dict[str, str]:
+    """Labels for explicit StructuralModel declarations, never inferred from a deck."""
+    if unit_system == "si":
+        return {"length": "m", "force": "N"}
+    if unit_system in ("mm", "mm-t-s"):
+        return {"length": "mm", "force": "N"}
+    return {}
+
+
+def resolve_units(solver_id: str, units: Mapping[str, str] | None, source: str) -> tuple[dict, str]:
+    """A partial declaration also takes precedence over adapter defaults."""
+    if not units:
+        defaults = getattr(find_solver_adapter(solver_id), "default_units", None)
+        if defaults:
+            return dict(defaults), f"{solver_id}.default_units"
+    return dict(units or {}), source
+
+
+def result_files(adapter: SolverAdapter | None, result: dict) -> tuple[str, ...]:
+    """Include parser-selected names such as a run-specific animation or MED file."""
+    primary = result.get("primary_native_output")
+    names = [primary] if isinstance(primary, str) else []
+    if adapter is not None:
+        names.extend(adapter.expected_output_names())
+    names.extend(result.get("native_files", ()))
+    return tuple(dict.fromkeys(names))
+
+
+def primary_result_file(solver_id: str, result: dict, outputs: dict) -> str | None:
+    """Only recorded outputs qualify. Diagnostics in native_files are not primaries."""
+    primary = result.get("primary_native_output")
+    if isinstance(primary, str) and outputs.get(primary):
+        return primary
+    adapter = find_solver_adapter(solver_id)
+    if adapter is None:
+        return None
+    return next((name for name in adapter.expected_output_names() if outputs.get(name)), None)
+
+
+def evidence_candidates(adapter: SolverAdapter | None, result: dict) -> dict[str, str]:
+    """Map raw result filenames to evidence roles, including legacy frd/dat roles."""
+    candidates = getattr(adapter, "evidence_candidates", None)
+    if candidates:
+        return dict(candidates(result))
+    return {name: Path(name).suffix[1:].lower() or Path(name).name
+            for name in result_files(adapter, result)}
+
+
+def stage_input(adapter, input_path, workdir, check_cancelled):
+    from .input_snapshot import snapshot_single_file
+
+    snapshotter = getattr(adapter, "snapshot_input", None)
+    if snapshotter:
+        return snapshotter(input_path, workdir, check_cancelled)
+    return snapshot_single_file(input_path, workdir, check_cancelled, adapter.expected_output_names())
+
+
+class CalculiXAdapter(SolverDefaults):
+    solver_id = DEFAULT_SOLVER_ID
     name = "CalculiX"
     input_extensions = (".inp",)
+    _outputs = ("model.frd", "model.dat")
+    viewer_formats = {"prepomax": ("frd", _outputs[0])}
+    frame_label = "FRD"
 
     def snapshot_input(self, input_path, workdir, check_cancelled=lambda: None):
         from ..artifact_refs import canonical_json_bytes
@@ -66,10 +140,49 @@ class CalculiXAdapter:
         return collect_results(workdir, check_cancelled=check_cancelled)
 
     def expected_output_names(self) -> tuple[str, ...]:
-        return ("model.frd", "model.dat")
+        return self._outputs
+
+    def preserve_result(self, workdir, snapshot):
+        from .input_snapshot import fingerprint
+
+        frd = workdir / self._outputs[0]
+        if frd.is_file() and not frd.is_symlink():
+            snapshot["preserved_frd"] = fingerprint(frd)
+
+    def preservation_warning(self, snapshot):
+        from .evidence import PreservedFRD
+
+        if snapshot.get("preserved_frd") and self._outputs[0] not in snapshot["artifacts"]:
+            return PreservedFRD.warning
+
+    def preserved_reference(self, run, path, native_format):
+        from .evidence import PreservedFRD
+
+        preserved = run.snapshot.get("preserved_frd")
+        if (native_format == "frd" and path == (run.workdir / self._outputs[0]).resolve()
+                and run.parse_state == "failed" and run.returncode == 0
+                and run.state in ("completed", "cancelled") and isinstance(preserved, dict)
+                and all(type(preserved.get(key)) is int for key in ("st_size", "st_mtime_ns"))):
+            return PreservedFRD(str(path), (preserved["st_size"], preserved["st_mtime_ns"]),
+                                dict(run.units), run.unit_source, run.stale)
+
+    def collect_evidence(self, workdir):
+        return self.collect_results(workdir)
+
+    def model_text(self, asset_root, files):
+        from .evidence import _model_text
+        return _model_text(asset_root, files)
+
+    def collect_includes(self, evidence, asset_root, source, item):
+        from .evidence import _collect_inp_includes
+        _collect_inp_includes(evidence, asset_root, source, item)
+
+    def evidence_lines(self, evidence, result, encode):
+        from ..result_summary import _calculix_evidence_lines
+        return _calculix_evidence_lines(evidence, result, encode)
 
 
-class CodeAsterAdapter:
+class CodeAsterAdapter(SolverDefaults):
     solver_id = "codeaster"
     name = "Code_Aster"
     input_extensions = (".comm", ".export")
@@ -86,10 +199,26 @@ class CodeAsterAdapter:
         return ("model.rmed", "model.resu", "model.med")
 
 
-class OpenRadiossAdapter:
+class OpenRadiossAdapter(SolverDefaults):
     solver_id = "radioss"
     name = "OpenRadioss"
     input_extensions = (".rad",)
+    cancellable_artifact_scan = True
+
+    def validate_revision(self, snapshot, registered_revision):
+        if snapshot["input_revision"] != registered_revision:
+            raise ValueError("등록한 Starter 원본이 변경되었습니다. 입력 파일을 다시 등록한 뒤 실행하세요.")
+
+    def prepare_collection(self, workdir, snapshot, check, installation, run_batch):
+        from .operations import artifact_path, sha256_file
+        from .radioss import animation_paths
+
+        # Keep a manual retry possible even if conversion times out.
+        raw = snapshot.setdefault("artifacts", {})
+        for path in animation_paths(workdir):
+            check()
+            raw[path.name] = sha256_file(artifact_path(workdir, path.name), check)
+        return {"converter_installation": installation, "run_batch": run_batch}
 
     def snapshot_input(self, input_path, workdir, check_cancelled):
         from .input_snapshot import snapshot_radioss_input
@@ -154,7 +283,7 @@ class OpenRadiossAdapter:
         return ("A001", "model.h3d", "model.out")
 
 
-class LSDynaAdapter:
+class LSDynaAdapter(SolverDefaults):
     solver_id = "lsdyna"
     name = "LS-DYNA"
     input_extensions = (".k", ".key")
@@ -172,7 +301,7 @@ class LSDynaAdapter:
 
 
 _ADAPTERS: dict[str, SolverAdapter] = {
-    "calculix": CalculiXAdapter(),
+    DEFAULT_SOLVER_ID: CalculiXAdapter(),
     "codeaster": CodeAsterAdapter(),
     "radioss": OpenRadiossAdapter(),
     "openradioss": OpenRadiossAdapter(),
@@ -185,8 +314,13 @@ def register_solver_adapter(adapter: SolverAdapter) -> None:
     _ADAPTERS[adapter.solver_id] = adapter
 
 
+def find_solver_adapter(solver_id: str) -> SolverAdapter | None:
+    """Saved results and manual files can outlive their adapter registration."""
+    return _ADAPTERS.get(solver_id)
+
+
 def get_solver_adapter(solver_id: str) -> SolverAdapter:
-    adapter = _ADAPTERS.get(solver_id)
+    adapter = find_solver_adapter(solver_id)
     if adapter is None:
         raise ValueError(f"지원되지 않거나 등록되지 않은 솔버입니다: {solver_id}")
     return adapter

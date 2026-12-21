@@ -52,9 +52,10 @@ def _checkpoint(check_cancelled):
         check_cancelled()
 
 
-def _failed(message: str) -> dict:
+def _failed(message: str, native_files: list[str]) -> dict:
     return {
         "status": "failed",
+        "native_files": native_files,
         "frames": [],
         "exchange_files": [],
         "summary": {"solver_id": "codeaster"},
@@ -178,22 +179,23 @@ def collect_codeaster_results(workdir: Path, *, check_cancelled=None) -> dict:
     target.unlink(missing_ok=True)
     _checkpoint(check_cancelled)
     diagnostics = sorted((*workdir.glob("*.resu"), *workdir.glob("*.mess"))) if workdir.is_dir() else []
+    candidates = sorted(workdir.glob("*.rmed")) if workdir.is_dir() else []
+    native_files = [path.name for path in candidates + diagnostics]
     try:
         for path in diagnostics:
             _checkpoint(check_cancelled)
             text = path.read_text(encoding="utf-8", errors="replace")
             if _FATAL.search(text):
-                return _failed(f"Code_Aster 수렴 또는 치명 오류가 보고되었습니다: {path.name}")
-        candidates = sorted(workdir.glob("*.rmed")) if workdir.is_dir() else []
+                return _failed(f"Code_Aster 수렴 또는 치명 오류가 보고되었습니다: {path.name}", native_files)
         if not candidates:
             candidates = [path for path in diagnostics if path.suffix.lower() == ".resu"]
         if not candidates:
-            return _failed("Code_Aster 결과 파일(.rmed 또는 .resu)을 찾지 못했습니다.")
+            return _failed("Code_Aster 결과 파일(.rmed 또는 .resu)을 찾지 못했습니다.", native_files)
         data = _load_fixture(candidates[0], lambda: _checkpoint(check_cancelled))
         _checkpoint(check_cancelled)
         _write_vtu(target, data)
     except (OSError, TypeError, ValueError) as error:
-        return _failed(f"Code_Aster 결과를 판독하지 못했습니다: {error}")
+        return _failed(f"Code_Aster 결과를 판독하지 못했습니다: {error}", native_files)
 
     fields = {}
     displacement = data["displacement"]
@@ -208,6 +210,8 @@ def collect_codeaster_results(workdir: Path, *, check_cancelled=None) -> dict:
     status = "readable" if fields else "partial"
     return {
         "status": status,
+        "primary_native_output": candidates[0].name,
+        "native_files": native_files,
         "frames": [{"index": 0, "time": data["time"], "name": "Frame 0", "vtu": "results/frame-000000.vtu", "fields": fields}],
         "exchange_files": ["results/frame-000000.vtu"],
         "summary": {

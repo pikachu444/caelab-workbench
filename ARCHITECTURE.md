@@ -33,6 +33,30 @@ MDO 구현: 수치 API는 `caelab/mdo/`, 실행·저장·출처·현재 설계 �
 - PDE 라인: `caelab/pde` — FEniCSx(dolfinx) 실행 환경. 공통 모델 스키마에 넣지 않고 자체 형식을 유지한다.
 - GUI: PySide6 (`apps/workbench_qt`). 부모는 빈 프로젝트에서 사용자 파일과 여러 프로그램 상자를 등록·연결하는 화면입니다. `native_analysis`의 별도 프로세스에서 실제 INP를 읽기 전용으로 확인하고 비동기 계산·취소·실행 선택·로그·결과 프레임을 조회합니다. 현재 입력과 조회 중인 과거 실행은 구분하며 파일 선택이나 프로젝트 재열기로 계산하지 않습니다. `expert_window`는 별도 진입점과 대화 문서를 가지며 자료 미리보기와 질문 근거 선택을 분리합니다. MDO Studio(`apps/workbench_qt/mdo_studio/`)는 `--study`, `--project`/`--node`, `--read-only` 진입점을 제공합니다. Tree/Setup은 이름 있는 독, 중앙은 설계점 표와 Pareto·Parallel·Surface·Sensitivity·Convergence 탭입니다. 숫자 스냅샷과 ID 기반 프록시가 정렬·필터·선택을 연결하고, 계산·모델 학습·표면 예측은 작업 스레드에서 수행합니다. VTK를 사용할 수 없는 환경의 표면은 명시적인 2D 대체 표시이며 3D 검증 통과로 세지 않습니다.
 
+## 새 솔버 추가 체크리스트
+
+1. **실행 등록** — 이미 `ProgramStatus`가 있는 솔버라면 제품 코드의 최소 변경은 `caelab/native/adapter.py` 한 파일입니다. `solver_id`, `name`, `input_extensions`와 `build_run_request(status, workdir, input_path)`, `collect_results(workdir, *, check_cancelled)`, `expected_output_names()`를 구현하고 `_ADAPTERS`에 등록합니다. 외부 어댑터는 `register_solver_adapter(instance)`를 호출합니다. 새 프로그램의 설치 탐색·실행 명령이 필요할 때만 `caelab/connections.py`의 `ProgramSpec`과 명령을 추가합니다.
+2. **입출력** — 기본 입력은 원래 이름과 바이트를 유지한 단일 파일입니다. 의존 파일이 있으면 `snapshot_input`에서 실행 사본과 `execution_input`을 기록합니다. 출력은 실행 폴더 기준 상대 경로를 대표 파일 순서로 반환합니다. 판독기는 `status`, `frames`, `exchange_files`, `summary`, `warnings`를 반환하고 가변 파일명은 `primary_native_output`과 `native_files`로 알립니다. 별도 판독기는 `caelab/native/<solver>.py`에 둘 수 있습니다.
+3. **선택 기능** — `default_units`는 단위 선언이 없고 솔버 규약이 확정된 경우에만 씁니다. `reaction_components`의 기본값은 `("fx", "fy", "fz")`입니다. `viewer_formats`에 프로그램별 (형식, 파일명)을 지정하며 같은 형식은 한 파일만 가리켜야 합니다. 근거 역할은 기본적으로 확장자이며 `evidence_candidates(result)`로 바꿀 수 있습니다. 같은 역할이 여러 개면 수동 첨부는 파일명으로 하나를 식별해야 합니다. 복사본을 외부 실행 없이 읽는 `collect_evidence(workdir)`가 없으면 원본만 보존하고 판독은 `unsupported`로 남깁니다. 입력 발췌는 `model_text`로 바꿀 수 있습니다.
+4. **검사** — `tests/test_wb10_solver_abstraction.py`처럼 제출·재열기·선택 결과·해시 불일치·근거·단위를 확인합니다. 보조 구조 모델까지 지원할 때만 `caelab/solvers/<solver>.py`와 `caelab/solvers/__init__.py`의 `CONVERTERS`를 추가합니다. 어댑터 등록과 실제 솔버·GUI·MDO 지원은 별도로 검증합니다.
+
+## WB-10 공통 경로 점검 (#128)
+
+아래 경로는 `caelab/` 기준입니다. 기본 제공 네이티브 어댑터 4종은 단위를 가정하지 않습니다.
+
+| 구분 | 경로 | 변경 또는 유지 이유 |
+|---|---|---|
+| 공통 변경 | `native/adapter.py`, `native/run_store.py` | 결과 우선순위·근거 역할·뷰어·단위·반력 성분을 등록 정보로 조회합니다. 기존 API와 솔버 ID가 없는 과거 실행의 기본값은 `DEFAULT_SOLVER_ID`로 보존합니다. |
+| 공통 변경 | `jobs.py`, `native/input_snapshot.py` | 단일 파일에 INP 문법을 적용하지 않습니다. 실행 사본·출력·교환 파일을 어댑터와 판독 결과에서 얻고 실행 종료 시점의 원본 보존과 변환 준비를 훅으로 분리했습니다. |
+| 공통 변경 | `model_execution.py` | 보조 모델의 덱 작성 후 같은 어댑터로 입력을 보존합니다. 실행·판독은 기록한 덱을 사용하고 모델의 단위 선언을 기본값보다 우선합니다. |
+| 공통 변경 | `workbench.py`, `native/code_aster.py` | 판독기가 선택한 파일을 해시가 기록된 출력에서 우선 찾습니다. Code_Aster는 실제 선택한 파일명을 반환합니다. 미등록 솔버에 FRD/DAT를 대입하지 않습니다. |
+| 공통 변경 | `native/evidence.py`, `result_summary.py` | 근거 복사·판독·입력 발췌·뷰어 형식과 프레임 문구를 분리했습니다. 해시 불일치 파일은 판독에서 제외합니다. 구조 결과의 `reaction_totals`는 키를 유지하고 값이 있는 Fx·Fy·Fz만 0을 포함해 표시합니다. |
+| 전용 유지 | `native/adapter.py`의 각 구현, `native/input_snapshot.py`, `native/results.py`, `native/evidence.py`, `result_summary.py`의 전용 함수 | CalculiX의 INP/INCLUDE, FRD/DAT 원문·집합 의미, 기존 근거 대조 문구와 `preserved_frd` 복구는 해당 형식에만 유효합니다. Radioss의 Starter/Engine 종료 검사·변환과 Code_Aster·LS-DYNA 판독도 전용입니다. |
+| 전용 유지 | `solvers/calculix.py`, `solvers/__init__.py`, `solvers/pde_solver.py` | 보조 변환기는 덱·구속 조건을 알고 반력을 계산합니다. 원래 FORC/DAT 힘을 반력으로 간주하지 않습니다. 별도 PDE API의 같은 키는 절점 유속 합이므로 전용 요약을 씁니다. |
+| 전용 유지 | `workbench.py`의 Studio 진입점, `mdo/service.py`, `mdo/{inp_binder,native_endpoint,native_responses,calculix_evaluator,responses,__init__}.py` | Studio의 네이티브 연구는 CalculiX INP 치환, STA 종료 판정, FRD/DAT 응답과 재실행 출처를 검증합니다. Code_Aster·OpenRadioss MDO는 지원하지 않습니다. |
+| 전용 유지 | `native/result_adapters.py`, `assist/{experts,query_tools,dat_delivery,numeric_delivery,numeric_citations}.py` | 고정한 CalculiX 프레임·DAT 집합과 해시를 대조하는 수치 조회·인용·전달 계약입니다. 다른 형식에 같은 검증을 적용하지 않습니다. |
+| 전용 유지 | `connections.py`, `materials/adapters/linear_elastic.py`, `assist/{knowledge,query_language,rag,provider_steps}.py` | 각각 실행 파일 탐색·프로그램별 인자, 전용 재료 카드, 매뉴얼 검색·별칭·합성 연결 검사입니다. 공통 실행의 결과 선택에 쓰이지 않습니다. |
+
 ## MDO 입력·출처 경계
 
 - 연구는 사용자 CalculiX 덱의 명시적 토큰을 바인딩한다. 토큰 치환으로 외부 CAD가 갱신되거나 재메시된다고 가정하지 않는다.

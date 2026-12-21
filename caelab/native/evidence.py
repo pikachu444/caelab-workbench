@@ -11,8 +11,8 @@ import shutil
 import uuid
 from xml.etree import ElementTree as ET
 
+from .adapter import evidence_candidates, find_solver_adapter, resolve_units
 from .input_snapshot import fingerprint, snapshot_input
-from .results import collect_results
 from .run_store import TERMINAL_STATES, utc_now
 from ..result_summary import finite_summary, format_native_evidence
 
@@ -266,35 +266,62 @@ def _model_text(asset_root, items, limit=40000):
     return ''.join(parts) + footer
 
 
-def _finish(evidence, asset_root, frame_index):
-    scratch = asset_root / evidence['id'] / '_parse'
-    scratch.mkdir()
-    try:
-        for role in ('frd', 'dat'):
-            item = next((item for item in evidence['files'] if item['role'] == role and item['verification'] != 'mismatch'), None)
-            if item:
-                shutil.copyfile(_inside(asset_root, item['stored_path']), scratch / ('model.' + role))
-        if evidence['solver_id'] == 'calculix':
-            result = collect_results(scratch)
-        else:
-            result = {'status': 'unsupported', 'frames': [], 'warnings': [f"{evidence['solver_id']}: 파일 판독 미지원"], 'summary': {}}
-    finally:
-        shutil.rmtree(scratch)
+def _reader_inputs(evidence, candidates):
+    for item in evidence['files']:
+        if item['verification'] == 'mismatch':
+            continue
+        role = item['role']
+        if evidence['source_kind'] != 'manual':
+            name = item['stored_path'].removeprefix(f"{evidence['id']}/data/")
+            if candidates.get(name) == role:
+                yield name, item
+            continue
+        names = [name for name, kind in candidates.items() if kind == role]
+        if len(names) > 1:
+            # A single manual attachment must never populate two different frames.
+            basename = Path(item['source_path']).name
+            names = [name for name in names if Path(name).name == basename]
+            if len(names) != 1:
+                evidence['warnings'].append(f"{basename}: 결과 파일을 구분할 수 없어 원문만 보존합니다.")
+                continue
+        if names:
+            yield names[0], item
+
+
+def _finish(evidence, asset_root, frame_index, candidates):
+    adapter = find_solver_adapter(evidence['solver_id'])
+    reader = getattr(adapter, 'collect_evidence', None)
+    if reader:
+        # Only opt-in readers may reparse the copied bytes, never start a converter here.
+        scratch = asset_root / evidence['id'] / '_parse'
+        scratch.mkdir()
+        try:
+            for name, item in _reader_inputs(evidence, candidates):
+                target = _inside(scratch, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(_inside(asset_root, item['stored_path']), target)
+            result = reader(scratch)
+        finally:
+            shutil.rmtree(scratch)
+    else:
+        result = {'status': 'unsupported', 'frames': [], 'warnings': [f"{evidence['solver_id']}: 파일 판독 미지원"], 'summary': {}}
     evidence['parse_state'] = result['status']
     evidence['requested_frame_index'] = frame_index
     frames = result.get('frames', [])
     if frame_index is not None and (isinstance(frame_index, bool) or not isinstance(frame_index, int)):
         raise ValueError('frame_index는 정수 또는 None이어야 합니다.')
     if frame_index is not None and not any(frame['index'] == frame_index for frame in frames):
+        label = getattr(adapter, 'frame_label', '결과')
         if frames:
-            raise ValueError(f'선택 FRD 프레임이 없습니다: {frame_index}')
-        evidence['warnings'].append(f'요청 FRD 프레임 {frame_index}를 판독할 수 없습니다. 다른 프레임으로 대체하지 않습니다.')
+            raise ValueError(f'선택 {label} 프레임이 없습니다: {frame_index}')
+        evidence['warnings'].append(f'요청 {label} 프레임 {frame_index}를 판독할 수 없습니다. 다른 프레임으로 대체하지 않습니다.')
     else:
         evidence['frame_index'] = frame_index if frame_index is not None else frames[-1]['index'] if frames else None
     evidence['warnings'].extend(result.get('warnings', []))
     input_items = [item for item in evidence['files'] if item['role'] in
                    {'input', 'include', 'execution_input', 'execution_include'}]
-    evidence['model_text'] = (_model_text(asset_root, evidence['files']) if evidence['solver_id'] == 'calculix'
+    model_text = getattr(adapter, 'model_text', None)
+    evidence['model_text'] = (model_text(asset_root, evidence['files']) if model_text
                               else _text(asset_root, input_items, 40000))
     evidence['log_text'] = _text(asset_root, [item for item in evidence['files'] if item['role'] == 'log'], 24000, tail=True)
     evidence['summary_text'] = format_native_evidence(evidence, finite_summary(result))
@@ -333,22 +360,46 @@ def capture_run_evidence(run, asset_root: Path, *, frame_index: int | None = Non
             _copy_asset(evidence, asset_root, path, relative, role, source_path=record.get('source_path') if key == 'source_copy' else path,
                         expected=record.get(hash_key))
     artifacts = {**run.snapshot.get('outputs', {}), **run.snapshot.get('artifacts', {})}
-    candidates = [('model.frd', 'frd'), ('model.dat', 'dat'), ('job.log', 'log')]
-    candidates.extend((name, 'exchange') for name in run.result.get('exchange_files', []))
-    for relative, role in dict.fromkeys(candidates):
+    candidates = evidence_candidates(find_solver_adapter(run.solver_id), run.result)
+    files = {**candidates, 'job.log': 'log'}
+    for name in run.result.get('exchange_files', []):
+        files.setdefault(name, 'exchange')
+    for relative, role in files.items():
         try:
             path = _inside(run.workdir, relative)
         except ValueError as error:
             evidence['warnings'].append(str(error))
             continue
-        if role in {'frd', 'dat'} and not path.exists() and relative not in artifacts:
+        if relative in candidates and not path.exists() and relative not in artifacts:
             continue
         _copy_asset(evidence, asset_root, path, relative, role, expected=artifacts.get(relative))
-    return _finish(evidence, asset_root, frame_index)
+    return _finish(evidence, asset_root, frame_index, candidates)
+
+
+def _collect_inp_includes(evidence, asset_root, source, item):
+    # Collect complete INCLUDE provenance when possible; never reinterpret physics.
+    scratch = asset_root / evidence['id'] / '_input'
+    try:
+        manifest = snapshot_input(source, scratch)
+        if manifest['input_revision'] != item['sha256']:
+            raise ValueError('수집 중 입력 원본이 변경되었습니다.')
+        evidence['input_manifest'] = manifest
+        manifest['purpose'] = 'include_collection_only_not_execution'
+        for number, record in enumerate(manifest['files'][1:], 1):
+            _copy_asset(evidence, asset_root, scratch / record['source_copy'],
+                        f'manual/includes/{number:06d}.inp', 'include', source_path=record['source_path'],
+                        expected=record['original_sha256'])
+    except (OSError, ValueError) as error:
+        evidence['warnings'].append(f"INP/INCLUDE 전체 조건을 수집하지 못했습니다: {error}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def import_file_evidence(asset_root: Path, *, files: dict[str, Path], solver_id: str,
                          units: dict | None = None, unit_source: str = 'user', frame_index: int | None = None) -> dict:
+    adapter = find_solver_adapter(solver_id)
+    candidates = evidence_candidates(adapter, {})
+    units, unit_source = resolve_units(solver_id, units, unit_source)
     asset_root, evidence = _new(asset_root, source_kind='manual', solver_id=solver_id, units=units, unit_source=unit_source)
     evidence['warnings'].append('사용자 선택 자료, 동일 실행 대응 미확인')
     for index, (role, source) in enumerate(files.items()):
@@ -357,25 +408,12 @@ def import_file_evidence(asset_root: Path, *, files: dict[str, Path], solver_id:
         item = _copy_asset(evidence, asset_root, source, f'manual/{index:04d}-{source.name}', role)
         if item and role == 'input':
             evidence['input_revision'] = item['sha256']
-            # Collect complete INCLUDE provenance when possible; never reinterpret physics.
-            scratch = asset_root / evidence['id'] / '_input'
-            try:
-                manifest = snapshot_input(source, scratch)
-                if manifest['input_revision'] != item['sha256']:
-                    raise ValueError('수집 중 입력 원본이 변경되었습니다.')
-                evidence['input_manifest'] = manifest
-                manifest['purpose'] = 'include_collection_only_not_execution'
-                for number, record in enumerate(manifest['files'][1:], 1):
-                    _copy_asset(evidence, asset_root, scratch / record['source_copy'],
-                                f'manual/includes/{number:06d}.inp', 'include', source_path=record['source_path'],
-                                expected=record['original_sha256'])
-            except (OSError, ValueError) as error:
-                evidence['warnings'].append(f"INP/INCLUDE 전체 조건을 수집하지 못했습니다: {error}")
-            finally:
-                shutil.rmtree(scratch, ignore_errors=True)
-        elif role not in {'frd', 'dat', 'log'}:
+            collect_includes = getattr(adapter, 'collect_includes', None)
+            if collect_includes:
+                collect_includes(evidence, asset_root, source, item)
+        elif role != 'log' and role not in candidates.values():
             evidence['warnings'].append(f"{role}: 지원하지 않는 자료 형식/역할로 원문만 보존합니다: {source}")
-    return _finish(evidence, asset_root, frame_index)
+    return _finish(evidence, asset_root, frame_index, candidates)
 
 
 def verify_evidence(evidence: dict, asset_root: Path) -> list[str]:
@@ -417,16 +455,18 @@ def _result_name(run, native_format, frame_index):
         matches = [frame for frame in frames if frame['index'] == frame_index]
         if len(matches) != 1:
             raise ValueError('선택 실행에서 해당 결과 프레임을 확인할 수 없습니다.')
-        chosen = matches[0].get('vtu_file')
+        chosen = matches[0].get('vtu_file') or matches[0].get('vtu')
         if not isinstance(chosen, str) or not chosen.lower().endswith('.vtu') or chosen not in files:
             raise ValueError('선택 프레임의 VTU가 이 실행의 교환 파일에 기록되지 않았습니다.')
     else:
         chosen = next((name for name in files if name.lower().endswith('.pvd')), None)
         chosen = chosen or next((name for name in files if name.lower().endswith('.vtu')), None)
     if native_format is not None:
-        if native_format != 'frd' or run.solver_id != 'calculix':
+        formats = getattr(find_solver_adapter(run.solver_id), 'viewer_formats', {})
+        names = {name for fmt, name in formats.values() if fmt == native_format}
+        if len(names) != 1:
             raise ValueError('선택한 솔버 결과를 이 후처리 형식으로 열 수 없습니다.')
-        chosen = 'model.frd'
+        chosen = names.pop()
     if chosen is None:
         raise ValueError('선택 실행에 열 수 있는 PVD/VTU 결과 파일이 없습니다.')
     return chosen
@@ -453,12 +493,11 @@ class PreservedFRD:
 
 
 def _preserved_reference(run, path, native_format):
-    preserved = run.snapshot.get('preserved_frd')
-    if (native_format == 'frd' and run.parse_state == 'failed' and run.returncode == 0
-            and run.state in ('completed', 'cancelled') and isinstance(preserved, dict)
-            and all(type(preserved.get(key)) is int for key in ('st_size', 'st_mtime_ns'))):
-        return PreservedFRD(str(path), (preserved['st_size'], preserved['st_mtime_ns']),
-                            dict(run.units), run.unit_source, run.stale)
+    lookup = getattr(find_solver_adapter(run.solver_id), 'preserved_reference', None)
+    if lookup:
+        reference = lookup(run, path, native_format)
+        if reference is not None:
+            return reference
     raise ValueError('교환 파일 무결성을 확인할 수 없습니다. 새로 계산한 실행을 선택하세요.')
 
 
@@ -475,7 +514,7 @@ def recorded_result_reference(run, *, native_format=None):
 
 
 def native_results_file(run, *, native_format=None, frame_index=None) -> Path:
-    """Open verified exchange files or a preserved CalculiX FRD from the selected run."""
+    """Open a verified exchange file or an adapter-approved native artifact."""
     chosen = _result_name(run, native_format, frame_index)
     files = run.result.get('exchange_files', [])
     expected = run.snapshot.get('artifacts', {})
