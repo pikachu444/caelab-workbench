@@ -1,5 +1,11 @@
 # 현재 상태
 
+## WB-11 정확도 검증 묶음 (#129) — 2026-12-21 로컬 검증
+
+- `tests/test_wb11_accuracy_benchmarks.py`에서 입력 덱을 생성하고 WSL CalculiX 2.21로 원공 평판·두꺼운 원통·외팔보·단순지지 평판·기둥 좌굴을, Windows OpenCourant 20261011로 탄성봉 충돌을 계산했다. 여섯 문제 모두 [해석해와 허용 오차](docs/verification/accuracy_benchmarks.md)를 충족했다.
+- 원공 응력집중계수는 메시 세분화에 따라 2.77177 → 2.92285 → 2.97907로 수렴했다. 충돌 중 운동에너지와 내부에너지 합의 최대 상대 편차는 0.258814%였다. 벽 충격량과 봉의 운동량 변화는 원본 T01에서 각각 읽어 대조했다.
+- 기존 제품 CI의 두 실제 솔버 작업에 검사를 추가했다. 이 기록은 로컬 네이티브 계산과 결과 판독에 한정한다. 원격 CI 및 GUI 검증은 포함하지 않는다.
+
 ## Windows 번들 제3자 라이선스·Gmsh 소스 제공 보강 (`#141`) — 2026-12-21
 
 - **Gmsh 서면 소스 제공 파일 추가 (`scripts/windows_bundle_licenses.py`, `THIRD_PARTY.md`)**: `_internal/licenses/Gmsh/SOURCE_OFFER.txt`를 스테이징·검증하도록 추가하고, Apache-2.0 코드와 GPL-2.0-or-later Gmsh `4.15.2`의 결합 배포물을 Gmsh 결합 부분에 대해 GPL-3.0 조건으로 제공하는 점과 3년 서면 제공 조항·원본 아카이브 URL/SHA-256을 `_internal/THIRD_PARTY.md` 및 저장소 루트 `THIRD_PARTY.md`에 명시했습니다.

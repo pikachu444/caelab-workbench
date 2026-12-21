@@ -191,6 +191,8 @@ jobs:
           printf '%s\n' 'Scope: native affine solid results, DAT frames, direct/service execution, auxiliary cantilever and DAT reaction checks.'
       - name: Run actual native solver checks
         run: python -m pytest -q -ra tests/test_native_results.py tests/test_native_jobs.py -k actual_ccx
+      - name: Verify WB-11 analytical solutions with CalculiX
+        run: python -m pytest -q -s -m real_solver -k actual_ccx tests/test_wb11_accuracy_benchmarks.py
       - name: Check Prep mesh, support equilibrium and MDO rerun through Workbench
         env:
           CAELAB_PREP_SOURCE: ${{ github.workspace }}/.prep-ci
@@ -281,6 +283,8 @@ jobs:
           unzip -q opencourant.zip -d solver
           chmod +x solver/OpenCourant/exec/*
           echo "CAELAB_OPENCOURANT=$PWD/solver/OpenCourant" >> "$GITHUB_ENV"
+      - name: Verify WB-11 elastic impact with OpenCourant
+        run: python -m pytest -q -s -m real_solver -k actual_opencourant tests/test_wb11_accuracy_benchmarks.py
       - name: Run two actual input bundles through Workbench GUI and JobManager
         run: xvfb-run -a -s "-screen 0 1920x1080x24" python -m pytest -q -ra tests/test_radioss_runs.py tests/test_radioss_gui_runs.py -k actual_radioss --basetemp=opencourant-evidence
       - uses: actions/upload-artifact@v4

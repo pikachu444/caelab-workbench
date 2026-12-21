@@ -31,7 +31,8 @@ def test_prep_entry_defaults_to_gui_and_loads_registry(monkeypatch):
     fake_pkg = types.ModuleType("caelab_prep")
     monkeypatch.setitem(sys.modules, "caelab_prep", fake_pkg)
     monkeypatch.setitem(sys.modules, "caelab_prep.cli", fake_cli)
-    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", "")
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY")
     monkeypatch.setattr(desktop_entry, "_registry_candidates", lambda: (Path("/nonexistent/reg.json"), Path("/nonexistent/reg2.json")))
 
     assert prep_entry.main([]) == 0
@@ -61,7 +62,8 @@ def test_unified_install_registry_resolves_prep_from_korean_space_directory(tmp_
     other_cwd.mkdir()
     monkeypatch.chdir(other_cwd)
     monkeypatch.delenv("CAELAB_PREP", raising=False)
-    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", "")
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY")
     monkeypatch.setattr(connections.shutil, "which", lambda _cmd: None)
     monkeypatch.setattr(connections, "host_platform", lambda: "windows")
     fake_wb = install_dir / ("CAELabWorkbench.exe" if os.name == "nt" else "CAELabWorkbench")
@@ -313,7 +315,8 @@ def test_registry_check_fails_when_sibling_prep_missing(tmp_path, monkeypatch):
     fake_wb = install_dir / ("CAELabWorkbench.exe" if os.name == "nt" else "CAELabWorkbench")
     fake_wb.write_bytes(b"MZ")
     monkeypatch.setattr(desktop_entry.sys, "executable", str(fake_wb))
-    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY", raising=False)
+    monkeypatch.setenv("CAELAB_INSTALL_REGISTRY", "")
+    monkeypatch.delenv("CAELAB_INSTALL_REGISTRY")
     monkeypatch.delenv("CAELAB_PREP", raising=False)
     monkeypatch.setattr(connections, "host_platform", lambda: "windows")
 
