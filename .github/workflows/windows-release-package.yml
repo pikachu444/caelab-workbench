@@ -73,9 +73,18 @@ jobs:
           CAELAB_CI_RUNNER: ${{ runner.environment }}
         run: python -u -m scripts.verify_windows_install
 
+      - name: Stage Gmsh written source offer and license summary
+        working-directory: caelab-workbench
+        shell: pwsh
+        run: |
+          $releaseDir = Join-Path $env:RUNNER_TEMP "caelab_v1_out/release"
+          $portable = Join-Path $releaseDir "CAELab_v1.0_Portable.zip"
+          $offerOut = Join-Path $releaseDir "GMSH_SOURCE_OFFER.txt"
+          python -m scripts.windows_bundle_licenses --archive "$portable" --offer-out "$offerOut" --summary "$env:GITHUB_STEP_SUMMARY"
+
       - name: Upload Windows v1.0 Release Artifacts
-        # Binaries are not published until the bundles meet third-party license
-        # obligations (issue #141). The build and install checks above still run.
+        # Binaries are not published until a fresh CI Windows payload inspection
+        # is reviewed and approved for issue #141. The build and install checks above still run.
         if: false
         uses: actions/upload-artifact@v4
         with:
@@ -85,5 +94,6 @@ jobs:
             ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Portable.zip.sha256
             ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Setup.exe
             ${{ runner.temp }}/caelab_v1_out/release/CAELab_v1.0_Setup.exe.sha256
+            ${{ runner.temp }}/caelab_v1_out/release/GMSH_SOURCE_OFFER.txt
             ${{ runner.temp }}/caelab_v1_out/release/release-summary.json
           retention-days: 30
