@@ -266,8 +266,8 @@ def test_build_v1_release_orchestration_with_mocked_bundle_and_compiler(tmp_path
         names = set(zf.namelist())
         assert "CAELabWorkbench/CAELabPrep.exe" in names
         assert "CAELabWorkbench/caelab-install-registry.json" in names
-        for name in ("Prep/NOTICE", "Prep/LICENSE", "Gmsh/LICENSE.txt", "GPL-3.0-only.txt",
-                     "LGPL-3.0-only.txt", "VTK/LICENSE"):
+        for name in ("Prep/NOTICE", "Prep/LICENSE", "Gmsh/LICENSE.txt", "Gmsh/SOURCE_OFFER.txt",
+                     "GPL-3.0-only.txt", "LGPL-3.0-only.txt", "VTK/LICENSE"):
             payload = "_internal/licenses/" + name
             source = "candidate/dist/CAELabWorkbench" if compiled else "installer/payload"
             assert zf.read("CAELabWorkbench/" + payload) == (out_dir / source / payload).read_bytes()

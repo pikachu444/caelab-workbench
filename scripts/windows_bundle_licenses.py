@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 from importlib import metadata
 from pathlib import Path
+import zipfile
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -18,6 +20,47 @@ GMSH_SOURCE = f"https://gmsh.info/src/gmsh-{GMSH_VERSION}-source.tgz"
 GMSH_SOURCE_SHA256 = "be3f66f225d27ba9fa014f07e83169285da8a051b0e8ab7103d88066b39bdd3e"
 # LICENSE.txt in the source archive above, normalizing CRLF in the Windows wheel.
 GMSH_LICENSE_SHA256 = "32085d8c954e2e22dc667c089f360049e8f1af955f946fb0a18f29d70390276a"
+GMSH_SOURCE_OFFER_PATH = "licenses/Gmsh/SOURCE_OFFER.txt"
+WORKBENCH_REPO = "https://github.com/pikachu444/caelab-workbench"
+PREP_REPO = "https://github.com/pikachu444/caelab-prep"
+
+
+def gmsh_source_offer() -> str:
+    """Return the written GPLv3 source offer for the Gmsh-combined Windows bundle."""
+    return f"""Written Offer for Corresponding Source Code (Gmsh / Combined Work)
+
+This Windows bundle distributes CAELab Workbench and CAELab Prep together with
+Gmsh {GMSH_VERSION} (gmsh-4.15.dll).
+
+Licensing of the combined distributable work:
+- CAELab Workbench and CAELab Prep source code are independently licensed under
+  the Apache License, Version 2.0 (see LICENSE and licenses/Prep/LICENSE).
+- Gmsh {GMSH_VERSION} is licensed under the GNU General Public License,
+  version 2 or later, with an exception (see licenses/Gmsh/LICENSE.txt).
+- Because this bundle combines GPL-2.0-or-later Gmsh with Apache License,
+  Version 2.0 code, the combined distributable work incorporating Gmsh is
+  conveyed under the terms of the GNU General Public License, version 3
+  (GPL-3.0; see licenses/GPL-3.0-only.txt) for the Gmsh-combined part.
+
+Written offer (GPL-3.0 Section 6(b)):
+For at least three years from the date you received this binary distribution,
+and for as long as spare parts or customer support are offered for this version,
+the distributors offer to provide any third party who possesses the object code
+with a machine-readable copy of the Corresponding Source code (including Gmsh
+{GMSH_VERSION} source code and the corresponding CAELab build and packaging
+scripts) either:
+1. On a durable physical medium customarily used for software interchange, for a
+   charge no more than the reasonable cost of physically performing this
+   conveyance of source; or
+2. At no charge via network download from the locations below:
+   - Gmsh {GMSH_VERSION} source archive: {GMSH_SOURCE}
+     SHA-256: {GMSH_SOURCE_SHA256}
+   - CAELab Workbench source: {WORKBENCH_REPO}
+   - CAELab Prep source: {PREP_REPO}
+
+To request source code under this written offer, open a request at:
+{WORKBENCH_REPO}/issues
+"""
 
 
 def _owned_file(name: str, suffix: str) -> Path:
@@ -53,10 +96,15 @@ VTK {metadata.version("vtk")}: see licenses/VTK/LICENSE for copyright and terms.
         for name in ("LICENSE", "NOTICE"):
             files[f"licenses/Prep/{name}"] = _owned_file("caelab-prep", f".dist-info/licenses/{name}").read_bytes()
         files["licenses/Gmsh/LICENSE.txt"] = _owned_file("gmsh", "share/doc/gmsh/LICENSE.txt").read_bytes()
+        files[GMSH_SOURCE_OFFER_PATH] = gmsh_source_offer().encode("utf-8")
         guide += f"""
 CAELab Prep: see licenses/Prep/LICENSE and licenses/Prep/NOTICE.
 Gmsh {GMSH_VERSION}: GPL version 2 or later with an exception. See
 licenses/Gmsh/LICENSE.txt and licenses/GPL-3.0-only.txt for the terms.
+When combined with Apache License, Version 2.0 CAELab Workbench / Prep code,
+the combined distributable work incorporating Gmsh is conveyed under GPL-3.0
+terms for the Gmsh-combined part. See {GMSH_SOURCE_OFFER_PATH} for the written
+source offer (valid for at least three years under GPL-3.0 Section 6(b)).
 Matching upstream source archive: {GMSH_SOURCE}
 SHA-256: {GMSH_SOURCE_SHA256}
 """
@@ -107,6 +155,13 @@ def verify_notices(bundle: Path, *, compare_installed: bool = False) -> None:
             raise ValueError("Missing Gmsh DLL or incorrect Gmsh license")
         if GMSH_SOURCE not in guide or GMSH_SOURCE_SHA256 not in guide:
             raise ValueError("Missing Gmsh source location or checksum")
+        if GMSH_SOURCE_OFFER_PATH not in guide or "GPL-3.0" not in guide:
+            raise ValueError("Missing Gmsh GPL-3.0 combined-work notice or source offer reference")
+        offer = (internal / GMSH_SOURCE_OFFER_PATH).read_text(encoding="utf-8")
+        for required in (GMSH_VERSION, GMSH_SOURCE, GMSH_SOURCE_SHA256, "GPL-3.0",
+                         "Apache License, Version 2.0", "three years"):
+            if required not in offer:
+                raise ValueError(f"Incomplete Gmsh written source offer: missing {required}")
     if compare_installed:
         for name, data in _notices(prep).items():
             if (internal / name).read_bytes() != data:
@@ -120,3 +175,65 @@ def verify_notices(bundle: Path, *, compare_installed: bool = False) -> None:
             expected = sha256(source)
             if any(sha256(path) != expected for path in gmsh):
                 raise ValueError("Bundled Gmsh DLL differs from the installed wheel")
+
+
+def verify_archive_notices(
+    archive_path: Path,
+    *,
+    offer_out: Path | None = None,
+    summary_path: Path | None = None,
+) -> bytes:
+    """Verify required license files and Virtual Keyboard exclusion directly in a ZIP."""
+    prefix = "CAELabWorkbench/_internal/"
+    with zipfile.ZipFile(archive_path) as zipped:
+        names = zipped.namelist()
+        bad_vk = [name for name in names if "virtualkeyboard" in name.casefold()]
+        if bad_vk:
+            raise ValueError(f"Qt Virtual Keyboard must not be redistributed in archive: {bad_vk}")
+        required = [
+            f"{prefix}LICENSE",
+            f"{prefix}NOTICE",
+            f"{prefix}THIRD_PARTY.md",
+            f"{prefix}licenses/GPL-3.0-only.txt",
+            f"{prefix}licenses/LGPL-3.0-only.txt",
+            f"{prefix}licenses/VTK/LICENSE",
+            f"{prefix}licenses/Prep/LICENSE",
+            f"{prefix}licenses/Prep/NOTICE",
+            f"{prefix}licenses/Gmsh/LICENSE.txt",
+            f"{prefix}{GMSH_SOURCE_OFFER_PATH}",
+        ]
+        missing = [item for item in required if item not in names]
+        if missing:
+            raise ValueError(f"Missing required license artifacts in archive: {missing}")
+        guide = zipped.read(f"{prefix}THIRD_PARTY.md").decode("utf-8")
+        offer_bytes = zipped.read(f"{prefix}{GMSH_SOURCE_OFFER_PATH}")
+        offer_text = offer_bytes.decode("utf-8")
+        if GMSH_SOURCE_OFFER_PATH not in guide or "GPL-3.0" not in guide:
+            raise ValueError("Missing Gmsh GPL-3.0 combined-work notice or source offer reference")
+        for token in (GMSH_VERSION, GMSH_SOURCE, GMSH_SOURCE_SHA256, "GPL-3.0",
+                      "Apache License, Version 2.0", "three years"):
+            if token not in offer_text:
+                raise ValueError(f"Incomplete Gmsh written source offer in archive: missing {token}")
+    if offer_out is not None:
+        offer_out.parent.mkdir(parents=True, exist_ok=True)
+        offer_out.write_bytes(offer_bytes)
+    if summary_path is not None:
+        with summary_path.open("a", encoding="utf-8") as out:
+            out.write("## Third-Party License & Gmsh Source Offer Check\n\n")
+            out.write(f"Verified required license notices and excluded Qt Virtual Keyboard in `{archive_path.name}`.\n\n")
+            out.write("```text\n" + offer_text + "```\n")
+    return offer_bytes
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify bundled third-party licenses in a release ZIP.")
+    parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("--offer-out", type=Path, default=None)
+    parser.add_argument("--summary", type=Path, default=None)
+    args = parser.parse_args(argv)
+    verify_archive_notices(args.archive, offer_out=args.offer_out, summary_path=args.summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

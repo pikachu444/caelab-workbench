@@ -1,5 +1,11 @@
 # 현재 상태
 
+## Windows 번들 제3자 라이선스·Gmsh 소스 제공 보강 (`#141`) — 2026-12-21
+
+- **Gmsh 서면 소스 제공 파일 추가 (`scripts/windows_bundle_licenses.py`, `THIRD_PARTY.md`)**: `_internal/licenses/Gmsh/SOURCE_OFFER.txt`를 스테이징·검증하도록 추가하고, Apache-2.0 코드와 GPL-2.0-or-later Gmsh `4.15.2`의 결합 배포물을 Gmsh 결합 부분에 대해 GPL-3.0 조건으로 제공하는 점과 3년 서면 제공 조항·원본 아카이브 URL/SHA-256을 `_internal/THIRD_PARTY.md` 및 저장소 루트 `THIRD_PARTY.md`에 명시했습니다.
+- **Qt Virtual Keyboard 훅 필터 강화 (`scripts/pyi_hooks/hook-PySide6.QtGui.py`)**: `qtvirtualkeyboardplugin.dll`뿐 아니라 `binaries`/`datas`의 모든 `*virtualkeyboard*` 항목을 수집 단계에서 제외합니다.
+- **릴리스 워크플로 검증 (`windows-release-package.yml`)**: `caelab-prep` 핀(`cab52b4408f9ff574d208423759b9b7068d5ddf9`)은 이미 `LICENSE`·`NOTICE`를 포함하고 있음을 확인해 유지했고, `CAELab_v1.0_Portable.zip` 내 필수 고지·`SOURCE_OFFER.txt`·Virtual Keyboard 배제 검증 및 `GMSH_SOURCE_OFFER.txt` 요약 기록 단계를 추가했습니다. 공개 바이너리 업로드는 실제 Windows CI 추출물 검수 전까지 계속 비활성화(`if: false`)합니다.
+
 ## Phase UI-1/UI-2 엔지니어링 크롬 및 8모드 허브 리본 고도화 (`#154`) — 2026-12-16
 
 - **공용 2px 엔지니어링 Qt 크롬 (`apps/workbench_qt/theme.py`, `icons.py`)**: `caelab-prep`과 정합된 다크 기본(`#141920`/`#1d242e`/`#151b23` 입력창) + 라이트 전환 팔레트, `12px` 기본 폰트, `2px` 모서리(`0px` 플러시 뷰/탭 팬), `22–26px` 콤팩트 컨트롤, `1px` 포커스 테두리, SVG 캐시 체크박스·드롭다운·독 타이틀 아이콘, 24단위 테마 반응형 스트로크 아이콘(`new`, `open`, `save`, `connect`, `refresh`, `mdo`, `diagnostics`, `units`, `import`, `viewer`, `settings`, `theme`, `history` 등) 적용.
