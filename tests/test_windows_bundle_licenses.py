@@ -96,6 +96,25 @@ def test_extracted_notices_and_gmsh_must_match_build_inputs(unified, relative):
         notices.verify_notices(bundle, compare_installed=True)
 
 
+def _write_zip_from_bundle(bundle: Path, archive: Path, *, drop: set[str] | None = None,
+                           overrides: dict[str, bytes] | None = None) -> None:
+    import zipfile
+
+    drop = drop or set()
+    overrides = overrides or {}
+    with zipfile.ZipFile(archive, "w") as zf:
+        for item in sorted(bundle.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(bundle).as_posix()
+            if rel in drop:
+                continue
+            zf.writestr(f"CAELabWorkbench/{rel}", overrides.get(rel, item.read_bytes()))
+        for rel, data in overrides.items():
+            if rel not in drop and not (bundle / rel).is_file():
+                zf.writestr(f"CAELabWorkbench/{rel}", data)
+
+
 def test_source_offer_must_state_gplv3_terms_and_duration(unified):
     bundle, _ = unified
     offer = bundle / "_internal" / notices.GMSH_SOURCE_OFFER_PATH
@@ -106,41 +125,79 @@ def test_source_offer_must_state_gplv3_terms_and_duration(unified):
     offer.write_text(original.replace("GPL-3.0", "MIT"), encoding="utf-8")
     with pytest.raises(ValueError, match="GPL-3.0"):
         notices.verify_notices(bundle)
+    # Tampering body text while keeping all 6 required tokens must still fail.
+    offer.write_text(original + "\nAdditional restriction: no redistribution.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the expected text"):
+        notices.verify_notices(bundle)
+
+
+def test_virtual_keyboard_directory_is_forbidden(unified):
+    bundle, _ = unified
+    (bundle / "_internal/PySide6/qml/QtQuick/VirtualKeyboard").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Virtual Keyboard"):
+        notices.verify_notices(bundle)
 
 
 def test_verify_archive_notices_stages_offer_and_rejects_gaps(unified, tmp_path):
-    import zipfile
-
     bundle, _ = unified
     archive = tmp_path / "CAELab_v1.0_Portable.zip"
-    with zipfile.ZipFile(archive, "w") as zf:
-        for item in sorted(bundle.rglob("*")):
-            if item.is_file():
-                zf.write(item, f"CAELabWorkbench/{item.relative_to(bundle).as_posix()}")
+    _write_zip_from_bundle(bundle, archive)
     offer_out = tmp_path / "release/GMSH_SOURCE_OFFER.txt"
     summary = tmp_path / "step_summary.md"
     data = notices.verify_archive_notices(archive, offer_out=offer_out, summary_path=summary)
     assert offer_out.read_bytes() == data
-    assert "Third-Party License & Gmsh Source Offer Check" in summary.read_text(encoding="utf-8")
+    summary_text = summary.read_text(encoding="utf-8")
+    assert "Third-Party License & Gmsh Source Offer Check" in summary_text
+    assert "\n```\n" in summary_text
     assert "GPL-3.0" in data.decode("utf-8")
 
+    # Virtual Keyboard entry inside archive fails closed.
     bad_vk = tmp_path / "bad_vk.zip"
-    with zipfile.ZipFile(bad_vk, "w") as zf:
-        for item in sorted(bundle.rglob("*")):
-            if item.is_file():
-                zf.write(item, f"CAELabWorkbench/{item.relative_to(bundle).as_posix()}")
-        zf.writestr("CAELabWorkbench/_internal/PySide6/Qt6VirtualKeyboard.dll", b"MZ")
+    _write_zip_from_bundle(bundle, bad_vk, overrides={"_internal/PySide6/Qt6VirtualKeyboard.dll": b"MZ"})
     with pytest.raises(ValueError, match="Virtual Keyboard"):
         notices.verify_archive_notices(bad_vk)
 
+    # Missing SOURCE_OFFER.txt fails closed.
     missing_offer = tmp_path / "missing_offer.zip"
-    with zipfile.ZipFile(missing_offer, "w") as zf:
-        for item in sorted(bundle.rglob("*")):
-            rel = item.relative_to(bundle).as_posix()
-            if item.is_file() and rel != f"_internal/{notices.GMSH_SOURCE_OFFER_PATH}":
-                zf.write(item, f"CAELabWorkbench/{rel}")
+    _write_zip_from_bundle(bundle, missing_offer, drop={f"_internal/{notices.GMSH_SOURCE_OFFER_PATH}"})
     with pytest.raises(ValueError, match="SOURCE_OFFER.txt"):
         notices.verify_archive_notices(missing_offer)
+
+
+@pytest.mark.parametrize("rel,override,pattern", [
+    ("_internal/licenses/GPL-3.0-only.txt", b"", "Incorrect license text: GPL-3.0-only.txt"),
+    ("_internal/licenses/LGPL-3.0-only.txt", b"empty", "Incorrect license text: LGPL-3.0-only.txt"),
+    ("_internal/licenses/Gmsh/LICENSE.txt", b"", "incorrect Gmsh license"),
+    ("_internal/licenses/VTK/LICENSE", b"", "VTK copyright"),
+    ("_internal/LICENSE", b"", "CAELab Workbench license"),
+    ("_internal/NOTICE", b"wrong", "CAELab Workbench license or notice"),
+    ("_internal/licenses/Prep/LICENSE", b"", "CAELab Prep license"),
+    ("_internal/licenses/Prep/NOTICE", b"wrong", "CAELab Prep license or notice"),
+    ("_internal/THIRD_PARTY.md", f"{notices.GMSH_SOURCE_OFFER_PATH} GPL-3.0".encode("utf-8"), "Missing library notices"),
+    ("_internal/THIRD_PARTY.md", f"Qt / PySide6 licenses/VTK/LICENSE {notices.GMSH_SOURCE_OFFER_PATH} GPL-3.0".encode("utf-8"), "Gmsh source location"),
+    (f"_internal/{notices.GMSH_SOURCE_OFFER_PATH}", (notices.gmsh_source_offer() + "tampered\n").encode("utf-8"), "differs from the expected text"),
+])
+def test_verify_archive_notices_rejects_empty_or_tampered_content(unified, tmp_path, rel, override, pattern):
+    bundle, _ = unified
+    archive = tmp_path / "tampered.zip"
+    _write_zip_from_bundle(bundle, archive, overrides={rel: override})
+    with pytest.raises(ValueError, match=pattern):
+        notices.verify_archive_notices(archive)
+
+
+@pytest.mark.parametrize("drop_rel,pattern", [
+    ("_internal/PySide6/Qt6Core.dll", "Qt6Core.dll"),
+    ("_internal/PySide6/Qt6Gui.dll", "Qt6Gui.dll"),
+    ("_internal/PySide6/Qt6Widgets.dll", "Qt6Widgets.dll"),
+    ("_internal/gmsh-4.15.dll", "Missing Gmsh DLL"),
+    ("CAELabPrep.exe", "CAELabPrep.exe"),
+])
+def test_verify_archive_notices_rejects_missing_binaries(unified, tmp_path, drop_rel, pattern):
+    bundle, _ = unified
+    archive = tmp_path / "missing_bin.zip"
+    _write_zip_from_bundle(bundle, archive, drop={drop_rel})
+    with pytest.raises(ValueError, match=pattern):
+        notices.verify_archive_notices(archive)
 
 
 def test_qtgui_hook_filters_all_virtual_keyboard_binaries_and_datas(monkeypatch):
@@ -150,17 +207,17 @@ def test_qtgui_hook_filters_all_virtual_keyboard_binaries_and_datas(monkeypatch)
 
     fake_qt = types.ModuleType("PyInstaller.utils.hooks.qt")
     fake_qt.add_qt6_dependencies = lambda _file: (
-        [],
+        ["PySide6.QtGui", "PySide6.QtVirtualKeyboard"],
         [
-            ("C:/Qt/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms"),
-            ("C:/Qt/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll", "PySide6/plugins/platforminputcontexts"),
-            ("C:/Qt/bin/Qt6VirtualKeyboard.dll", "PySide6"),
-            ("C:/Qt/qml/QtQuick/VirtualKeyboard/Core/virtualkeyboardplugin.dll", "PySide6/qml/QtQuick/VirtualKeyboard/Core"),
+            ("C:/users/virtualkeyboard/venv/Lib/site-packages/PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms"),
+            ("C:/Qt/PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll", "PySide6/plugins/platforminputcontexts"),
+            ("C:/Qt/PySide6/Qt6VirtualKeyboard.dll", "PySide6"),
+            ("C:/Qt/PySide6/qml/QtQuick/VirtualKeyboard/Core/virtualkeyboardplugin.dll", "PySide6/qml/QtQuick/VirtualKeyboard/Core"),
         ],
         [
-            ("C:/Qt/translations/qt_ko.qm", "PySide6/translations"),
-            ("C:/Qt/qml/QtQuick/VirtualKeyboard/qmldir", "PySide6/qml/QtQuick/VirtualKeyboard"),
-            ("C:/Qt/metatypes/qt6virtualkeyboard_metatypes.json", "PySide6/metatypes"),
+            ("C:/users/virtualkeyboard/venv/Lib/site-packages/PySide6/translations/qt_ko.qm", "PySide6/translations"),
+            ("C:/Qt/PySide6/qml/QtQuick/VirtualKeyboard/qmldir", "PySide6/qml/QtQuick/VirtualKeyboard"),
+            ("C:/Qt/PySide6/metatypes/qt6virtualkeyboard_metatypes.json", "PySide6/metatypes"),
         ],
     )
     fake_pkg = types.ModuleType("PyInstaller")
@@ -175,8 +232,13 @@ def test_qtgui_hook_filters_all_virtual_keyboard_binaries_and_datas(monkeypatch)
     spec = importlib.util.spec_from_file_location("test_hook_qtgui", hook_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.binaries == [("C:/Qt/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms")]
-    assert mod.datas == [("C:/Qt/translations/qt_ko.qm", "PySide6/translations")]
+    assert mod.hiddenimports == ["PySide6.QtGui"]
+    assert mod.binaries == [
+        ("C:/users/virtualkeyboard/venv/Lib/site-packages/PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms")
+    ]
+    assert mod.datas == [
+        ("C:/users/virtualkeyboard/venv/Lib/site-packages/PySide6/translations/qt_ko.qm", "PySide6/translations")
+    ]
 
 
 def test_do_not_silently_offer_the_wrong_source(unified):
