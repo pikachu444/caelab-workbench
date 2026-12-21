@@ -1,4 +1,4 @@
-"""Preserve native INP bytes; rewrite only unambiguous INCLUDE filename tokens."""
+"""Preserve native input bytes and stage solver-specific file dependencies."""
 
 from __future__ import annotations
 
@@ -13,6 +13,33 @@ def fingerprint(path: str | Path) -> dict | None:
         return {key: getattr(stat, key) for key in ("st_size", "st_mtime_ns", "st_ctime_ns", "st_ino", "st_dev")}
     except OSError:
         return None
+
+
+def snapshot_single_file(input_path, run_dir, check_cancelled, output_names):
+    """Stage a standalone deck verbatim, without applying another solver's syntax."""
+    source = Path(input_path).resolve()
+    reserved = {"job.json", "job.log", "solver.log", ".start-solver", "source", "results",
+                "model-snapshot.json", "model-result.json"}
+    reserved.update(Path(name).parts[0].casefold() for name in output_names)
+    if source.name.casefold() in reserved:
+        raise ValueError(f"실행 기록 또는 솔버 출력과 입력이 충돌합니다: {source.name}")
+    before = fingerprint(source)
+    original = run_dir / "source" / source.name
+    original.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with source.open("rb") as incoming, original.open("xb") as saved, (run_dir / source.name).open("xb") as deck:
+        for chunk in iter(lambda: incoming.read(1024 * 1024), b""):
+            check_cancelled()
+            digest.update(chunk)
+            saved.write(chunk)
+            deck.write(chunk)
+    if before is None or fingerprint(source) != before:
+        raise ValueError(f"복사 중 원본 파일이 변경되었습니다: {source}")
+    revision = digest.hexdigest()
+    record = {"source_path": str(source), "stat": before, "source_copy": f"source/{source.name}",
+              "execution_path": source.name, "original_sha256": revision, "execution_sha256": revision}
+    return {"input_path": str(source), "solver_cwd": str(source.parent), "input_revision": revision,
+            "files": [record], "includes": [], "execution_input": source.name}
 
 
 def _includes(data: bytes, path: Path):

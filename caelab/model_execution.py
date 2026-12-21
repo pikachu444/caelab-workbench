@@ -10,8 +10,7 @@ from pathlib import Path
 
 from .model.schema import StructuralModel
 from .model.store import model_revision
-from .native.adapter import get_solver_adapter
-from .native.input_snapshot import snapshot_input as snapshot_native_input
+from .native.adapter import get_solver_adapter, model_units, resolve_units, stage_input
 from .native.run_store import NativeRun, atomic_json
 from .project import file_revision
 from .result_summary import summarize_result
@@ -34,6 +33,8 @@ class ModelRunAdapter:
         self.model = copy.deepcopy(model)
         self.converter = converter
         self.native = get_solver_adapter(converter.id)
+        self.units, self.unit_source = resolve_units(
+            converter.id, model_units(self.model.unit_system), 'StructuralModel.unit_system')
         self._input_snapshot = None
 
     def persist_input(self, workdir: Path) -> dict:
@@ -54,23 +55,28 @@ class ModelRunAdapter:
         deck = self.converter.write_input(self.model, converted)
         if not Path(deck).resolve().is_relative_to(converted.resolve()):
             raise ValueError('변환 입력이 소유 실행 폴더 밖을 가리킵니다.')
-        self._input_snapshot = snapshot_native_input(deck, Path(workdir), check_cancelled)
+        self._input_snapshot = stage_input(self.native, deck, Path(workdir), check_cancelled)
         return self._input_snapshot
 
     def build_run_request(self, status, workdir, input_path):
         if status.spec.id != self.converter.id:
             raise ValueError('보조 변환기와 선택한 솔버가 다릅니다.')
-        return self.native.build_run_request(status, workdir, Path(workdir) / 'model.inp')
+        return self.native.build_run_request(status, workdir, self._execution_input(workdir))
+
+    def _execution_input(self, workdir):
+        if self._input_snapshot is None:
+            raise ValueError('보조 모델의 실행 입력 사본이 없습니다.')
+        return _owned_path(Path(workdir), self._input_snapshot['execution_input'])
 
     def collect_results(self, workdir, *, check_cancelled=None) -> dict:
         check = check_cancelled or (lambda: None)
         check()
         workdir = Path(workdir)
-        if self._input_snapshot is None:
-            raise ValueError('보조 모델의 실행 입력 사본이 없습니다.')
+        deck = self._execution_input(workdir)
         _verify_input_files(workdir, self._input_snapshot, check)
-        result = self.converter.read_result(self.model, workdir / 'model.inp', workdir,
-                                            check_cancelled=check)
+        result = self.converter.read_result(self.model, deck, workdir, check_cancelled=check)
+        if result.success and not result.units:
+            result.units = dict(self.units)
         check()
         path = workdir / 'model-result.json'
         payload = {**asdict(result), 'log_path': 'job.log'}
@@ -81,7 +87,7 @@ class ModelRunAdapter:
                 'auxiliary_result': {'path': path.name, 'sha256': file_revision(path)}}
 
     def expected_output_names(self) -> tuple[str, ...]:
-        return ('model.frd', 'model.dat', 'job.log', 'model-snapshot.json', 'model-result.json')
+        return (*self.native.expected_output_names(), 'job.log', 'model-snapshot.json', 'model-result.json')
 
     def artifact_paths(self, workdir, snapshot) -> list[Path]:
         root = Path(workdir).resolve()

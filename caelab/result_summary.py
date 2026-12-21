@@ -12,12 +12,15 @@ from __future__ import annotations
 import json
 import math
 
+from .native.adapter import REACTION_COMPONENTS, find_solver_adapter, resolve_units
 from .solvers.base import ResultSet
 
 
 def summarize_result(result: ResultSet, solver: str | None = None) -> dict:
     """Preserve result provenance; the legacy solver argument cannot override it."""
     units = dict(getattr(result, "units", {}))
+    if result.success and not units:
+        units, _ = resolve_units(result.solver_id, units, "")
     displacement = result.max_displacement
     length = units.get("length")
     metres = (displacement if length == "m" else displacement / 1000.0
@@ -48,12 +51,21 @@ def format_summary_ko(summary: dict) -> str:
     length = units.get("length", "단위 미확인 — 사용자 선언 필요")
     displacement_text = (f"{displacement:.6g} {length}"
                          if displacement is not None else "미확인")
-    fy = summary["reaction_totals"].get("fy")
+    adapter = find_solver_adapter(summary.get("solver_id", summary["solver"]))
     force = units.get("force", "단위 미확인 — 사용자 선언 필요")
-    fy_text = f", 반력 합 Fy {fy:,.1f} {force}" if fy is not None else ""
+    reactions = []
+    for axis in getattr(adapter, "reaction_components", REACTION_COMPONENTS):
+        value = summary["reaction_totals"].get(axis)
+        if value is not None and math.isfinite(value):
+            # Keep the legacy decimal when it preserves five significant digits
+            # (e.g. 999.996 N), but never round a small nonzero force to zero.
+            compact = math.isclose(value, round(value, 1), rel_tol=1e-5)
+            number = f"{value:,.1f}" if compact else f"{value:,.6g}"
+            reactions.append(f"{axis.capitalize()} {number} {force}")
+    reaction_text = ", 반력 합 " + ", ".join(reactions) if reactions else ""
     return (
         f"{summary['solver']} 계산 완료. "
-        f"최대 변위 {displacement_text}{fy_text}. "
+        f"최대 변위 {displacement_text}{reaction_text}. "
         f"검증 상태: {summary['verification']}."
     )
 
@@ -71,7 +83,9 @@ def finite_summary(value):
 
 def format_native_evidence(evidence: dict, result: dict) -> str:
     """Compact numerical provenance, separated from native input and solver logs."""
-    encode = lambda value: json.dumps(finite_summary(value), ensure_ascii=False, allow_nan=False)
+    def encode(value):
+        return json.dumps(finite_summary(value), ensure_ascii=False, allow_nan=False)
+
     lines = [f"근거 {evidence['id']} / solver={evidence['solver_id']}",
              ("사용자 선택 자료, 동일 실행 대응 미확인" if evidence['source_kind'] == 'manual' else
               f"선택 실행 run={evidence['run_id']} / node={evidence['node_id']}"),
@@ -79,6 +93,23 @@ def format_native_evidence(evidence: dict, result: dict) -> str:
              f"process_state={evidence['process_state']} / parse_state={evidence['parse_state']}",
              f"단위 선언={encode(evidence['units']) or '{}'} / 단위 출처={evidence['unit_source'] or '미확인'}",
              "단위를 추정하지 않습니다. 솔버 종료·판독·유한성·공학적 적합성은 별도이며 공학적 검증은 미실시입니다."]
+    formatter = getattr(find_solver_adapter(evidence['solver_id']), 'evidence_lines', None)
+    if formatter:
+        lines.extend(formatter(evidence, result, encode))
+        return '\n'.join(lines)
+    frame = next((f for f in result.get('frames', []) if f['index'] == evidence['frame_index']), None)
+    if frame is not None:
+        lines.append(f"선택 프레임 {frame['index']}=" + encode(frame.get('summary', {})))
+    if result.get('summary'):
+        lines.append("실행 요약=" + encode(result['summary']))
+    for warning in dict.fromkeys([*evidence.get('warnings', []), *result.get('warnings', [])]):
+        lines.append("경고: " + str(warning))
+    return '\n'.join(lines)
+
+
+def _calculix_evidence_lines(evidence, result, encode):
+    """Preserve the exact FRD/DAT lines used to verify existing pinned evidence."""
+    lines = []
     frame = next((frame for frame in result.get('frames', []) if frame['index'] == evidence['frame_index']), None)
     if frame is not None:
         lines += ["FRD 선택 프레임=" + encode({key: frame.get(key) for key in
@@ -123,4 +154,4 @@ def format_native_evidence(evidence: dict, result: dict) -> str:
     lines.append("FORC·DAT 힘과 힘합은 원 출력이며 반력으로 바꾸지 않습니다.")
     for warning in dict.fromkeys([*evidence.get('warnings', []), *result.get('warnings', []), *dat.get('warnings', [])]):
         lines.append("경고: " + str(warning))
-    return '\n'.join(lines)
+    return lines

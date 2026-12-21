@@ -30,7 +30,7 @@ from .connections import LaunchRequest, ProgramStatus
 from .process_entry import external_environment, needs_external_gate, windows_gate_command
 from .solvers.base import ResultSet, SolverConverter
 from .validate.checker import validate_model
-from .native.input_snapshot import snapshot_input
+from .native.adapter import resolve_units, result_files, stage_input
 from .native.run_store import NativeRun, RunStore, TERMINAL_STATES, atomic_json, utc_now
 from .native.windows_gate import _CREATE_SUSPENDED, _WindowsRunGroup, _resume_owned_windows_process
 from .project import FileReference, file_revision
@@ -292,14 +292,8 @@ class JobManager:
                      status: ProgramStatus, timeout=3600) -> NativeRun:
         from .model_execution import MODEL_NODE_ID, ModelRunAdapter
         adapter = ModelRunAdapter(model, converter)
-        if model.unit_system == "si":
-            units = {"length": "m", "force": "N"}
-        elif model.unit_system in ("mm", "mm-t-s"):
-            units = {"length": "mm", "force": "N"}
-        else:
-            units = {}
-        reference = FileReference(str(store.root.parent / 'model.json'), units=units,
-                                  unit_source='StructuralModel.unit_system')
+        reference = FileReference(str(store.root.parent / 'model.json'), units=adapter.units,
+                                  unit_source=adapter.unit_source)
         return self._submit_owned(store, MODEL_NODE_ID, reference, status, timeout, adapter=adapter)
 
     def _submit_owned(self, store, node_id, reference, status, timeout=3600,
@@ -314,8 +308,9 @@ class JobManager:
             try:
                 store.recover_unlocked()
                 run_id = uuid.uuid4().hex
+                units, source = resolve_units(status.spec.id, reference.units, reference.unit_source)
                 run = NativeRun(run_id, node_id, store.root / run_id, solver_id=status.spec.id, input_path=reference.path,
-                                units=dict(reference.units), unit_source=reference.unit_source,
+                                units=units, unit_source=source,
                                 log_path=str(store.root / run_id / "job.log"))
                 if applied_design is not None:
                     run.snapshot["applied_design"] = applied_design.receipt()
@@ -382,13 +377,11 @@ class JobManager:
                     run.error += f' 실행 기록 저장 실패: {write_error}'
 
     def _run_native(self, run_id, status, timeout):
-        from .native.adapter import CalculiXAdapter, OpenRadiossAdapter
         from .result_readers import no_checkpoint
 
         with self._native_lock:
             run, control = self._native[run_id], self._controls[run_id]
         adapter = control['adapter']
-        is_radioss = isinstance(adapter, OpenRadiossAdapter)
         store = control["store"]
         current_stage = None
         stage_offset = 0
@@ -410,22 +403,25 @@ class JobManager:
                     setattr(run, key, copy.deepcopy(value))
                 store.write(run)
 
-        def record_artifacts(snapshot, check, *, include_outputs=False):
-            from .native.operations import sha256_file
+        def record_artifacts(snapshot, check, *, result=None):
+            from .native.operations import artifact_path, sha256_file
 
             check()
             artifact_paths = getattr(adapter, "artifact_paths", None)
             if artifact_paths:
                 paths = artifact_paths(run.workdir, snapshot)
-                outputs = set(paths) if include_outputs else set()
+                outputs = set(paths)
             else:
-                paths = [run.workdir / name for name in ("model.frd", "model.dat", "job.log")]
+                names = result_files(adapter, result or {})
+                paths = [artifact_path(run.workdir, name) for name in names]
+                outputs = set(paths)
+                paths.append(run.workdir / "job.log")
+                paths.extend(artifact_path(run.workdir, name) for name in (result or {}).get("exchange_files", ()))
                 paths.extend((run.workdir / "results").glob("*.pvd"))
                 paths.extend((run.workdir / "results").glob("*.vtu"))
-                outputs = {run.workdir / name for name in adapter.expected_output_names()} if include_outputs else set()
             root = run.workdir.resolve()
             digests = {}
-            for path in dict.fromkeys([*paths, *sorted(outputs)]):
+            for path in dict.fromkeys(paths):
                 check()
                 if path.is_file():
                     if not path.resolve().is_relative_to(root):
@@ -434,7 +430,7 @@ class JobManager:
                     digests[path] = snapshot.get("artifacts", {}).get(relative) or sha256_file(path, check)
             snapshot["artifacts"] = {path.relative_to(run.workdir).as_posix(): digests[path]
                                      for path in paths if path in digests}
-            if include_outputs:
+            if result is not None:
                 snapshot["outputs"] = {path.relative_to(run.workdir).as_posix(): digests[path]
                                        for path in digests if path in outputs}
 
@@ -457,8 +453,7 @@ class JobManager:
                 if file_revision(reference.path) != reference.revision or reference.stale or fingerprint(reference.path) != before:
                     raise ValueError(f"상위 파일이 변경/누락되어 입력 덱을 다시 작성·등록해야 합니다: {reference.path}")
                 lineage.append({"source_path": reference.path, "revision": reference.revision, "stat": before})
-            snapshotter = getattr(adapter, "snapshot_input", snapshot_input)
-            snapshot = snapshotter(run.input_path, run.workdir, check_cancelled)
+            snapshot = stage_input(adapter, run.input_path, run.workdir, check_cancelled)
             snapshot.update(initial_snapshot)
             snapshot["prerequisites"] = lineage
             update(snapshot=snapshot, input_revision=snapshot["input_revision"])
@@ -469,12 +464,17 @@ class JobManager:
                 if (len(sources) != len(snapshot["files"]) or sources != control["source_hashes"]
                         or snapshot["input_revision"] != control["registered_input_revision"]):
                     raise ValueError("Applied design input or INCLUDE changed before solver launch")
-            if status.spec.id in {"radioss", "openradioss", "opencourant"} and snapshot["input_revision"] != control["registered_input_revision"]:
-                raise ValueError("등록한 Starter 원본이 변경되었습니다. 입력 파일을 다시 등록한 뒤 실행하세요.")
+            validate_revision = getattr(adapter, "validate_revision", None)
+            if validate_revision:
+                validate_revision(snapshot, control["registered_input_revision"])
             check_cancelled()
             stage_builder = getattr(adapter, "build_run_stages", None)
-            stages = (stage_builder(status, run.workdir, snapshot) if stage_builder else
-                      [("solver", adapter.build_run_request(status, run.workdir, Path(run.input_path)))])
+            if stage_builder:
+                stages = stage_builder(status, run.workdir, snapshot)
+            else:
+                from .native.operations import artifact_path
+                deck = artifact_path(run.workdir, snapshot["execution_input"])
+                stages = [("solver", adapter.build_run_request(status, run.workdir, deck))]
             request = stages[0][1]
             snapshot["execution"] = {"argv": request.argv, "cwd": str(request.cwd), "executable": status.path,
                                      "discovery_source": status.source, "native_environment": status.execution_environment,
@@ -538,10 +538,9 @@ class JobManager:
                     check_cancelled()
                     if file_revision(run.workdir / item["execution_path"]) != item["execution_sha256"]:
                         raise ValueError(f"실행 중 보존 입력이 변경되었습니다: {item['execution_path']}")
-            if isinstance(adapter, CalculiXAdapter):
-                frd = run.workdir / "model.frd"
-                if frd.is_file() and not frd.is_symlink():
-                    snapshot["preserved_frd"] = fingerprint(frd)
+            preserve_result = getattr(adapter, "preserve_result", None)
+            if preserve_result:
+                preserve_result(run.workdir, snapshot)
             update(state="completed", parse_state="reading", snapshot=snapshot, error="")
             if run.state == "completed":
                 reading_results = True
@@ -556,23 +555,14 @@ class JobManager:
                                   for message in stage.get("diagnostics", {}).get("messages", [])]
                 try:
                     collect_options = {}
-                    if is_radioss:
-                        from .native.operations import artifact_path, sha256_file
-                        from .native.radioss import animation_paths
-
-                        # Save each closed animation's digest before conversion
-                        # so a later timeout can still leave a manual retry.
-                        raw_animations = snapshot.setdefault("artifacts", {})
-                        for path in animation_paths(run.workdir):
-                            check_conversion()
-                            raw_animations[path.name] = sha256_file(
-                                artifact_path(run.workdir, path.name), check_conversion)
+                    prepare_collection = getattr(adapter, "prepare_collection", None)
+                    if prepare_collection:
+                        collect_options = prepare_collection(
+                            run.workdir, snapshot, check_conversion, status.path,
+                            partial(self.run_radioss_conversion_batch, env=request.env, control=control))
                         update(snapshot=snapshot)
-                        collect_options = {
-                            "converter_installation": status.path,
-                            "run_batch": partial(self.run_radioss_conversion_batch, env=request.env, control=control),
-                        }
                     collect_error = None
+                    result = {}
                     try:
                         result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
                     except (_NativeCancelled, TimeoutError):
@@ -581,7 +571,7 @@ class JobManager:
                         if control["process"] is not None:
                             raise
                         collect_error = exc
-                    record_artifacts(snapshot, check_conversion, include_outputs=True)
+                    record_artifacts(snapshot, check_conversion, result=result)
                     if collect_error is not None:
                         raise collect_error
                     if stage_messages:
@@ -640,7 +630,8 @@ class JobManager:
             if not reading_results and "artifacts" not in run.snapshot and not control["cleanup_failed"]:
                 try:
                     failed_snapshot = run.snapshot.copy()
-                    record_artifacts(failed_snapshot, check_solver if is_radioss else no_checkpoint)
+                    check = check_solver if getattr(adapter, "cancellable_artifact_scan", False) else no_checkpoint
+                    record_artifacts(failed_snapshot, check)
                     if hasattr(adapter, "artifact_paths") and run.state == "completed":
                         failed_snapshot.setdefault("outputs", failed_snapshot["artifacts"].copy())
                     with self._native_lock:
@@ -657,10 +648,11 @@ class JobManager:
                         run.error += f' 실행 출력 해시 기록 실패: {exc}'
             with self._native_lock:
                 run.snapshot.setdefault("artifacts", {})
-                if (run.parse_state == "failed" and run.snapshot.get("preserved_frd")
-                        and "model.frd" not in run.snapshot["artifacts"]):
-                    run.result.setdefault("warnings", []).append(
-                        "보존된 원본 FRD를 PrePoMax에서 열 수 있습니다. SHA-256 무결성은 확인되지 않았습니다.")
+                warning = getattr(adapter, "preservation_warning", None)
+                if run.parse_state == "failed" and warning:
+                    message = warning(run.snapshot)
+                    if message:
+                        run.result.setdefault("warnings", []).append(message)
                 run.finished_at = utc_now()
                 for stage in run.snapshot.get('stages', []):
                     if stage.get('state') == 'pending':
