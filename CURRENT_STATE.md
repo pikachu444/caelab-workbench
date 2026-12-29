@@ -6,6 +6,7 @@
 - **번들 수집 보강 (`scripts/workbench_bundle.spec`)**: `caelab_prep` 포함 빌드 시 `caelab_mesher` 서브모듈·`pyz+py`·메타데이터를 안전하게 함께 수집하도록 추가했습니다.
 - **`#141` Actions 아티팩트 업로드 활성화 (`windows-release-package.yml`)**: `pull_request`와 `workflow_dispatch`에서 검수용 Actions 아티팩트(`CAELab_v1.0_Portable.zip`, `CAELab_v1.0_Setup.exe`, `GMSH_SOURCE_OFFER.txt` 등)를 업로드하도록 열었습니다. 공개 GitHub Release 게시와 `#141` 종료는 실제 CI 아티팩트 다운로드 및 깨끗한 Windows 설치·실화면·제거 육안 검수가 끝날 때까지 보류합니다.
 - **Gmsh 대응 소스 접근 확인 (`THIRD_PARTY.md`)**: `https://gmsh.info/src/gmsh-4.15.2-source.tgz`의 `HEAD HTTP 200`(`18,496,049` bytes) 직접 내려받기 가능 여부를 확인해 기록했습니다.
+- **`caelab-mesher` 핀 갱신 (`ffae5d0`)**: `caelab-mesher#27`(`gmsh>=4.13,<5` 상한 추가)과 `#26`(README Gmsh GPLv3 결합 의무·`Hex-Core` 실험 기능 표기) 병합분을 `compatibility-pins.json`에 반영했습니다. *(참고: `caelab-prep/pyproject.toml`은 아직 `c80320a` 고정)*
 
 ## 솔버별 실행·결과 처리 분리와 반력 3성분 요약 (`WB-10 #128`) — 2026-12-21
 
