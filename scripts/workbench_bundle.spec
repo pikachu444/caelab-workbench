@@ -67,6 +67,17 @@ if _has_prep:
             datas += copy_metadata(_dist)
         except importlib_metadata.PackageNotFoundError:
             pass
+    try:
+        import caelab_mesher  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        hiddenimports += collect_submodules("caelab_mesher")
+        collection_modes["caelab_mesher"] = "pyz+py"
+        try:
+            datas += copy_metadata("caelab-mesher")
+        except importlib_metadata.PackageNotFoundError:
+            pass
     _v3_dll = Path(_kb.__file__).with_name("caelab_v3_kernel.dll")
     if _v3_dll.is_file():
         binaries.append((str(_v3_dll), "caelab_prep/adapters/mesher_v3"))

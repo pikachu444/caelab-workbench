@@ -18,6 +18,27 @@ env:
   OMP_NUM_THREADS: "1"
 
 jobs:
+  resolve-pins:
+    name: Resolve compatibility pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      prep_repo: ${{ steps.pins.outputs.prep_repo }}
+      prep_ref: ${{ steps.pins.outputs.prep_ref }}
+      mesher_repo: ${{ steps.pins.outputs.mesher_repo }}
+      mesher_ref: ${{ steps.pins.outputs.mesher_ref }}
+    steps:
+      - name: Checkout compatibility pin manifest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            compatibility-pins.json
+            scripts/read_compatibility_pins.py
+          sparse-checkout-cone-mode: false
+      - name: Read compatibility pins
+        id: pins
+        run: python3 scripts/read_compatibility_pins.py --github-output "$GITHUB_OUTPUT"
+
   product:
     name: Product / Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
@@ -152,6 +173,7 @@ jobs:
 
   calculix:
     name: Actual CalculiX / Python 3.12
+    needs: resolve-pins
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -167,15 +189,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y calculix-ccx libegl1 libopengl0 libgl1 libglu1-mesa
-      - name: Check out Prep for the seven-part assembly
+      - name: Check out caelab-mesher (pinned)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: pikachu444/caelab-prep
-          ref: cab52b4408f9ff574d208423759b9b7068d5ddf9
+          repository: ${{ needs.resolve-pins.outputs.mesher_repo }}
+          ref: ${{ needs.resolve-pins.outputs.mesher_ref }}
+          path: .mesher-ci
+          persist-credentials: false
+      - name: Check out Prep for the seven-part assembly (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.resolve-pins.outputs.prep_repo }}
+          ref: ${{ needs.resolve-pins.outputs.prep_ref }}
           path: .prep-ci
           persist-credentials: false
       - name: Install product and test dependencies
-        run: python -m pip install -e ".[dev,gui,rag,mdo]" -e "./.prep-ci[cad]"
+        run: |
+          python -m pip install -e ".[dev,gui,rag,mdo]" -e "./.prep-ci[cad]"
+          python -m pip install --no-deps -e "./.mesher-ci"
       - name: Require actual solver and print scope
         run: |
           ccx_path="$(command -v ccx)"
@@ -214,6 +245,7 @@ jobs:
 
   prep-mesher-e2e:
     name: WB-12 Prep+Mesher+CalculiX E2E / Python 3.12
+    needs: resolve-pins
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -231,18 +263,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y calculix-ccx libglu1-mesa libegl1 libopengl0 libgl1 libxcursor1 libxft2 libxinerama1
-      - name: Check out caelab-mesher
+      - name: Check out caelab-mesher (pinned)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: pikachu444/caelab-mesher
-          ref: c801917aff7cf43b71629ebe113a37c9c0221000
+          repository: ${{ needs.resolve-pins.outputs.mesher_repo }}
+          ref: ${{ needs.resolve-pins.outputs.mesher_ref }}
           path: .mesher-ci
           persist-credentials: false
-      - name: Check out caelab-prep
+      - name: Check out caelab-prep (pinned)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: pikachu444/caelab-prep
-          ref: bdc1bcbff71ec35d83e4d1cc2f53146938031536
+          repository: ${{ needs.resolve-pins.outputs.prep_repo }}
+          ref: ${{ needs.resolve-pins.outputs.prep_ref }}
           path: .prep-ci
           persist-credentials: false
       - name: Install product and external dependencies
