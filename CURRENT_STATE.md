@@ -1,5 +1,12 @@
 # 현재 상태
 
+## Stage 1 단일 호환 버전 핀 통합 및 `#141` 아티팩트 검수 활성화 — 2026-12-29
+
+- **단일 버전 핀 (`compatibility-pins.json`, `scripts/read_compatibility_pins.py`)**: `windows-release-package.yml`과 `product-tests.yml`(`calculix`, `prep-mesher-e2e`)에 흩어져 있던 구버전 하드코딩 핀(`cab52b4`, `bdc1bcb`, `c801917`)을 제거하고, `resolve-pins` 잡이 `compatibility-pins.json`(`caelab-prep@48d99d5`, `caelab-mesher@c80320a`, `gmsh@4.15.2`) 하나만 읽도록 통합했습니다. 계약 테스트 `tests/test_compatibility_pins.py`를 추가했습니다.
+- **번들 수집 보강 (`scripts/workbench_bundle.spec`)**: `caelab_prep` 포함 빌드 시 `caelab_mesher` 서브모듈·`pyz+py`·메타데이터를 안전하게 함께 수집하도록 추가했습니다.
+- **`#141` Actions 아티팩트 업로드 활성화 (`windows-release-package.yml`)**: `pull_request`와 `workflow_dispatch`에서 검수용 Actions 아티팩트(`CAELab_v1.0_Portable.zip`, `CAELab_v1.0_Setup.exe`, `GMSH_SOURCE_OFFER.txt` 등)를 업로드하도록 열었습니다. 공개 GitHub Release 게시와 `#141` 종료는 실제 CI 아티팩트 다운로드 및 깨끗한 Windows 설치·실화면·제거 육안 검수가 끝날 때까지 보류합니다.
+- **Gmsh 대응 소스 접근 확인 (`THIRD_PARTY.md`)**: `https://gmsh.info/src/gmsh-4.15.2-source.tgz`의 `HEAD HTTP 200`(`18,496,049` bytes) 직접 내려받기 가능 여부를 확인해 기록했습니다.
+
 ## 솔버별 실행·결과 처리 분리와 반력 3성분 요약 (`WB-10 #128`) — 2026-12-21
 
 - **실행·결과·근거** — 입력 사본과 결과 파일, 뷰어 형식, 단위·반력 성분을 솔버 어댑터에서 조회합니다. [새 솔버 추가 체크리스트와 점검표](ARCHITECTURE.md#새-솔버-추가-체크리스트)에 공통 경로와 전용 처리를 구분했습니다.
