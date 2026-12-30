@@ -17,8 +17,12 @@ import re
 import struct
 import tempfile
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+from ..result_summary import (DEFAULT_NONFINITE_LOCATION_LIMIT, NonfiniteAudit, finite_summary,
+                              inspect_nonfinite, merge_nonfinite_audits)
 
 
 # FRD connectivity order, not INP order. Only these two topologies need a permutation.
@@ -295,13 +299,22 @@ def _field_metadata(result: _Field, nodes: dict, checkpoint) -> dict:
     unknown = sorted(result.values.keys() - nodes.keys())
     missing = sorted(nodes.keys() - result.values.keys())
     nonfinite = [node for node in _checked(nodes, checkpoint) if node in result.values and not all(map(math.isfinite, result.values[node]))]
+    audit = NonfiniteAudit()
+    stored = result.stored
+    # Unknown nodes stay outside mesh coverage, but their raw values still matter.
+    for node in _checked(chain(nonfinite, unknown), checkpoint):
+        for component, value in zip(stored, result.values[node]):
+            if not math.isfinite(value):
+                kind = "nan" if math.isnan(value) else "pos_inf" if value > 0 else "neg_inf"
+                audit.record(f"field[{result.name}].node[{node}].{component['name']}", kind,
+                             max_locations=DEFAULT_NONFINITE_LOCATION_LIMIT)
     warnings = list(result.warnings)
     if len(result.values) != result.declared_count:
         warnings.append(f"{result.name}: 레코드 수 {len(result.values)}가 선언 수 {result.declared_count}와 다릅니다.")
     if missing or unknown or nonfinite:
         warnings.append(f"{result.name}: 일부 geometry 절점의 결과가 없거나 대응·유한성을 확인할 수 없습니다.")
     ranges = []
-    for i, component in enumerate(result.stored):
+    for i, component in enumerate(stored):
         values = [result.values[node][i] for node in _checked(nodes, checkpoint) if node in result.values and math.isfinite(result.values[node][i])]
         ranges.append({"name": component["name"], "minimum": min(values) if values else None,
                        "maximum": max(values) if values else None, "finite_count": len(values),
@@ -312,7 +325,7 @@ def _field_metadata(result: _Field, nodes: dict, checkpoint) -> dict:
                          "mesh_node_count": len(nodes), "missing_node_ids": missing,
                          "unknown_node_ids": unknown, "nonfinite_node_ids": nonfinite},
             "summary": {"components": ranges}, "status": "partial" if warnings else "readable",
-            "warnings": warnings}
+            "warnings": warnings, "numerical_audit": audit.to_dict()}
 
 
 def _summary(frame: _Frame, nodes: dict, checkpoint) -> dict:
@@ -426,6 +439,7 @@ def collect_results(run_dir: Path, *, check_cancelled=None) -> dict:
         raise abort.error
     except OSError as error:
         return {"status": "failed", "frames": [], "exchange_files": [], "summary": {},
+                "numerical_audit": NonfiniteAudit().to_dict(),
                 "warnings": [f"원래 결과 파일을 읽지 못했습니다: {error}"]}
 
 
@@ -434,6 +448,7 @@ def _collect_dat(path, checkpoint, *, total_force_rows=None):
 
     answer = {"status": "missing", "frame": None, "selection": "final_frame",
               "sets": {}, "warnings": [], "max_displacement": None,
+              "numerical_audit": NonfiniteAudit().to_dict(),
               "displacement_node_count": 0, "units": {}, "unsupported_blocks": []}
     if not path.is_file() or path.stat().st_size == 0:
         return answer
@@ -456,17 +471,26 @@ def _collect_dat(path, checkpoint, *, total_force_rows=None):
                         (parsed.displacement_totals_by_set, "total_displacement")):
         for name, block in _checked(values.items(), checkpoint):
             answer["sets"].setdefault(name, {})[key] = block
+    dat_audit = merge_nonfinite_audits(
+        getattr(parsed, "numerical_audit", None),
+        inspect_nonfinite({"sets": answer["sets"], "max_displacement": parsed.max_displacement}, prefix="dat"),
+    )
+    answer["numerical_audit"] = dat_audit.to_dict()
+    if dat_audit.total_count:
+        answer["sets"] = finite_summary(answer["sets"])
     if answer["sets"]:
         answer["status"] = "partial" if parsed.errors or parsed.unsupported_blocks else "readable"
         answer["max_displacement"] = parsed.max_displacement
         answer["displacement_node_count"] = len(parsed.displacements)
-        if parsed.max_displacement is not None and not math.isfinite(parsed.max_displacement):
-            answer["status"] = "partial"
-            answer["max_displacement"] = None
-            answer["warnings"].append("DAT 변위 크기가 부동소수 표현 범위를 넘습니다.")
     else:
         answer["status"] = "failed" if parsed.errors else "unsupported"
         answer["warnings"].append("DAT의 알려진 전역 절점 변위·힘·합계만 판독합니다. 다른 필드는 원본에서 확인하세요.")
+    if parsed.max_displacement is not None and not math.isfinite(parsed.max_displacement):
+        if answer["sets"]:
+            answer["status"] = "partial"
+        answer["max_displacement"] = None
+        answer["warnings"].append("DAT 변위 크기에 NaN이 포함되어 있습니다." if math.isnan(parsed.max_displacement)
+                                  else "DAT 변위 크기가 부동소수 표현 범위를 넘습니다.")
     if total_force_rows is not None and answer["status"] == "readable":
         total_force_rows.update(parsed.total_force_rows)
     return answer
@@ -476,6 +500,9 @@ def _collect_results(run_dir, checkpoint):
     checkpoint()
     answer = {"status": "missing", "frames": [], "exchange_files": [], "warnings": [], "summary": {}}
     answer["dat"] = _collect_dat(run_dir / "model.dat", checkpoint)
+    # DAT is the only available audit on every early return, including failed FRD reads.
+    dat_audit = answer["dat"].get("numerical_audit") or NonfiniteAudit().to_dict()
+    answer["numerical_audit"] = dict(dat_audit)
 
     def dat_only():
         dat = answer["dat"]
@@ -491,11 +518,11 @@ def _collect_results(run_dir, checkpoint):
         return answer
 
     source = run_dir / "model.frd"
-    if not source.is_file() or source.stat().st_size == 0:
-        answer["warnings"].append("model.frd가 없거나 비어 있습니다. DAT 등 원래 출력 파일은 그대로 보존됩니다.")
-        return dat_only()
     reader, failure, unsupported = None, None, False
     try:
+        if not source.is_file() or source.stat().st_size == 0:
+            answer["warnings"].append("model.frd가 없거나 비어 있습니다. DAT 등 원래 출력 파일은 그대로 보존됩니다.")
+            return dat_only()
         with source.open(encoding="utf-8") as stream:
             reader = _Reader(stream, checkpoint)
             reader.read()
@@ -521,6 +548,7 @@ def _collect_results(run_dir, checkpoint):
     if ordinal:
         answer["warnings"].append("PVD의 좌표는 프레임 순번입니다. 원래 값·step·increment는 각 프레임에 보존됩니다.")
     output = run_dir / "results"
+    merged = NonfiniteAudit()
     try:
         output.mkdir(exist_ok=True)
         if not output.resolve().is_relative_to(run_dir):
@@ -530,6 +558,10 @@ def _collect_results(run_dir, checkpoint):
         for index, frame in enumerate(reader.frames):
             checkpoint()
             fields = [_field_metadata(result, reader.nodes, checkpoint) for result in frame.fields]
+            for item in fields:
+                audit = item["numerical_audit"]
+                locations = [{**loc, "path": f"frames[{index}].{loc['path']}"} for loc in audit["locations"]]
+                merged = merge_nonfinite_audits(merged, {**audit, "locations": locations})
             warnings = [message for result in fields for message in result["warnings"]]
             if warnings or not fields:
                 answer["status"] = "partial"
@@ -538,7 +570,9 @@ def _collect_results(run_dir, checkpoint):
             metadata = {**frame.metadata, "index": index, "fields": fields,
                         "summary": _summary(frame, reader.nodes, checkpoint), "vtu_file": f"results/{filename}",
                         "pvd_timestep": index if ordinal else frame.metadata["value"]}
-            if metadata["summary"]["displacement_norm_overflow_count"]:
+            overflow = metadata["summary"]["displacement_norm_overflow_count"]
+            if overflow:
+                merged.record(f"frames[{index}].summary.displacement_norm_overflow", "inf_overflow", count=overflow)
                 answer["status"] = "partial"
                 answer["warnings"].append(f"프레임 {index}: 일부 변위 크기가 부동소수 표현 범위를 넘습니다.")
             _write_vtu(reader, frame, index, output / filename)
@@ -558,4 +592,5 @@ def _collect_results(run_dir, checkpoint):
         answer["status"] = "failed"
         answer["exchange_files"] = []
         answer["warnings"].append(f"결과 교환 파일을 쓰지 못했습니다: {error}")
+    answer["numerical_audit"] = merge_nonfinite_audits(merged, dat_audit).to_dict()
     return answer

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..model.schema import StructuralModel
+from ..result_summary import DEFAULT_NONFINITE_LOCATION_LIMIT, NonfiniteAudit
 from ..validate.checker import Issue, validate_model
 from .base import ResultSet, SupportTable
 
@@ -583,6 +584,7 @@ class DatResults:
     errors: list[str] = field(default_factory=list)
     unsupported_blocks: list[dict] = field(default_factory=list)
     total_force_rows: dict = field(default_factory=dict)  # final set -> one-based lines and original axis tokens
+    numerical_audit: dict = field(default_factory=lambda: NonfiniteAudit().to_dict())
 
 
 _DAT_HEADER = re.compile(
@@ -594,6 +596,12 @@ _DAT_RESULT_HEADER = re.compile(
     r"^\s*(.+?)\s+for set\s+(\S+)(?:\s+and time\b(.*))?\s*$",
     re.IGNORECASE,
 )
+_DAT_SET_KEYS = {"displacements": "displacements", "forces": "nodal_forces",
+                 "total force": "total_force", "total displacement": "total_displacement"}
+
+
+def _is_nonfinite_token(token: str) -> bool:
+    return token.lower() in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 
 
 def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
@@ -602,6 +610,7 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
     # cannot read. Otherwise a later EL PRINT/thermal block leaves old U/RF final.
     # Keep the last contiguous frame occurrence, not a dictionary insertion order.
     blocks = {}
+    frame_audit = NonfiniteAudit()
     total_force_rows = {}
     header_line = 0
     unsupported_blocks = []
@@ -650,6 +659,7 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
             observed_frame = (step, increment, time)
             if observed_frame != frame:
                 blocks = {}
+                frame_audit = NonfiniteAudit()
                 total_force_rows = {}
                 unsupported_blocks = []
             frame = observed_frame
@@ -668,17 +678,28 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
         if current is None or not line.strip():
             continue
         parts = line.split()
-        if not parts or not (parts[0][0].isdigit() or parts[0][0] in "+-.*"):
+        total = current.startswith("total")
+        if not parts or not (parts[0][0].isdigit() or parts[0][0] in "+-.*"
+                             or (total and _is_nonfinite_token(parts[0]))):
             finish()
             current = None
             continue
         try:
-            total = current.startswith("total")
             if len(parts) != (3 if total else 4):
                 raise ValueError
             node = 0 if total else int(parts[0])
             values = [float(value) for value in (parts if total else parts[1:])]
-            if node in rows or not all(math.isfinite(value) for value in values):
+            if node in rows:
+                raise ValueError
+            if not all(math.isfinite(value) for value in values):
+                # Record rejected components before excluding the entire corrupted row.
+                base = f"dat.sets.{current_set}.{_DAT_SET_KEYS[current]}"
+                if not total:
+                    base += f"[{node}]"
+                for axis, value in zip(("x", "y", "z"), values):
+                    if not math.isfinite(value):
+                        kind = "nan" if math.isnan(value) else ("pos_inf" if value > 0 else "neg_inf")
+                        frame_audit.record(f"{base}.{axis}", kind, max_locations=DEFAULT_NONFINITE_LOCATION_LIMIT)
                 raise ValueError
             rows[node] = values
             if current == "total force":
@@ -690,7 +711,7 @@ def parse_dat(path: Path, *, check_cancelled=None) -> DatResults:
             errors.append(f"{path.name}:{line_number}: 손상되었거나 전역 좌표가 아닌 {current} 레코드입니다.")
     finish()
     out = DatResults(errors=errors, frame=frame, unsupported_blocks=unsupported_blocks,
-                     total_force_rows=total_force_rows)
+                     total_force_rows=total_force_rows, numerical_audit=frame_audit.to_dict())
     if frame is not None:
         for (kind, name), block in blocks.items():
             if kind == "displacements":

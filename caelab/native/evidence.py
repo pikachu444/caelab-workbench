@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 from .adapter import evidence_candidates, find_solver_adapter, resolve_units
 from .input_snapshot import fingerprint, snapshot_input
 from .run_store import TERMINAL_STATES, utc_now
-from ..result_summary import finite_summary, format_native_evidence
+from ..result_summary import NonfiniteAudit, classify_numerical_state, finite_summary, format_native_evidence
 
 
 def _inside(root: Path, relative: str) -> Path:
@@ -78,6 +78,8 @@ def _new(asset_root, *, source_kind, solver_id, units, unit_source):
     evidence = {'id': identifier, 'source_kind': source_kind, 'created_at': utc_now(), 'solver_id': solver_id,
                 'run_id': None, 'node_id': None, 'input_revision': None, 'input_manifest': {},
                 'units': dict(units or {}), 'unit_source': unit_source, 'process_state': 'unconfirmed',
+                'numerical_state': 'not_run', 'numerical_audit': NonfiniteAudit().to_dict(),
+                'physics_gate_state': 'not_run', 'approval_state': 'unapproved',
                 'parse_state': 'missing', 'frame_index': None, 'summary_text': '', 'model_text': '',
                 'log_text': '', 'files': [], 'warnings': []}
     return asset_root, evidence
@@ -324,6 +326,22 @@ def _finish(evidence, asset_root, frame_index, candidates):
     evidence['model_text'] = (model_text(asset_root, evidence['files']) if model_text
                               else _text(asset_root, input_items, 40000))
     evidence['log_text'] = _text(asset_root, [item for item in evidence['files'] if item['role'] == 'log'], 24000, tail=True)
+    numerical_state, audit = classify_numerical_state(
+        result, parse_state=result['status'], process_state=evidence['process_state'])
+    hash_mismatch = any(item.get('verification') == 'mismatch' for item in evidence['files'])
+    recorded_state = evidence.get('numerical_state')
+    preserve_audit = audit.total_count == 0 and (
+        (reader is None and recorded_state not in (None, 'not_run'))
+        or (hash_mismatch and recorded_state in ('invalid_nan', 'invalid_inf')))
+    if not preserve_audit:
+        evidence['numerical_state'] = numerical_state
+        evidence['numerical_audit'] = audit.to_dict()
+    final_audit = evidence.get('numerical_audit') or {}
+    nan_count, inf_count = final_audit.get('nan_count', 0), final_audit.get('inf_count', 0)
+    if nan_count or inf_count:
+        warning = f"비유한수 검출: nan_count={nan_count}, inf_count={inf_count}"
+        if warning not in evidence['warnings']:
+            evidence['warnings'].append(warning)
     evidence['summary_text'] = format_native_evidence(evidence, finite_summary(result))
     # Reject accidental non-JSON metadata before handing it to a saved discussion.
     json.dumps(evidence, ensure_ascii=False, allow_nan=False)
@@ -335,7 +353,9 @@ def capture_run_evidence(run, asset_root: Path, *, frame_index: int | None = Non
     asset_root, evidence = _new(asset_root, source_kind='native_run', solver_id=run.solver_id,
                                 units=run.units, unit_source=run.unit_source)
     evidence.update(run_id=run.id, node_id=run.node_id, input_revision=run.input_revision,
-                    input_manifest=copy.deepcopy(run.snapshot), process_state=run.state)
+                    input_manifest=copy.deepcopy(run.snapshot), process_state=run.state,
+                    numerical_state=run.numerical_state, numerical_audit=copy.deepcopy(run.numerical_audit),
+                    physics_gate_state=run.physics_gate_state, approval_state=run.effective_approval_state())
     if run.stale:
         evidence['warnings'].append('오래된 실행: ' + run.stale_reason)
     if run.error:

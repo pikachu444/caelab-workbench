@@ -31,9 +31,10 @@ from .process_entry import external_environment, needs_external_gate, windows_ga
 from .solvers.base import ResultSet, SolverConverter
 from .validate.checker import validate_model
 from .native.adapter import resolve_units, result_files, stage_input
-from .native.run_store import NativeRun, RunStore, TERMINAL_STATES, atomic_json, utc_now
+from .native.run_store import ACTIVE_STATES, NativeRun, RunStore, TERMINAL_STATES, atomic_json, utc_now
 from .native.windows_gate import _CREATE_SUSPENDED, _WindowsRunGroup, _resume_owned_windows_process
 from .project import FileReference, file_revision
+from .result_summary import NonfiniteAudit, classify_numerical_state, finite_summary
 
 JOB_STATES = ("queued", "preparing", "running", "succeeded", "failed", "cancelled")
 POST_CONVERSION_TIMEOUT = 120.0
@@ -399,6 +400,11 @@ class JobManager:
 
         def update(**values):
             with self._native_lock:
+                if control["cancel"].is_set():
+                    if values.get("state") == "completed":
+                        raise _NativeCancelled("사용자가 계산을 취소했습니다.")
+                    if values.get("state") in {"queued", "preparing", "running"}:
+                        values = {**values, "state": "cancel_requested"}
                 for key, value in values.items():
                     setattr(run, key, copy.deepcopy(value))
                 store.write(run)
@@ -538,6 +544,7 @@ class JobManager:
                     check_cancelled()
                     if file_revision(run.workdir / item["execution_path"]) != item["execution_sha256"]:
                         raise ValueError(f"실행 중 보존 입력이 변경되었습니다: {item['execution_path']}")
+            check_cancelled()
             preserve_result = getattr(adapter, "preserve_result", None)
             if preserve_result:
                 preserve_result(run.workdir, snapshot)
@@ -565,6 +572,9 @@ class JobManager:
                     result = {}
                     try:
                         result = adapter.collect_results(run.workdir, check_cancelled=check_conversion, **collect_options)
+                        numerical_state, audit = classify_numerical_state(
+                            result, parse_state=result.get("status", "failed"), process_state=run.state)
+                        sanitized_result = finite_summary(result)
                     except (_NativeCancelled, TimeoutError):
                         raise
                     except Exception as exc:
@@ -575,12 +585,14 @@ class JobManager:
                     if collect_error is not None:
                         raise collect_error
                     if stage_messages:
-                        result["warnings"] = list(dict.fromkeys([*result.get("warnings", []), *stage_messages]))
-                    conversion_errors = result.get("conversion_errors", [])
+                        sanitized_result["warnings"] = list(dict.fromkeys([*sanitized_result.get("warnings", []), *stage_messages]))
+                    conversion_errors = sanitized_result.get("conversion_errors", [])
                     error = f"결과 변환 실패: {'; '.join(conversion_errors)}" if conversion_errors else ""
                     with self._native_lock:
                         check_conversion()
-                        update(result=result, parse_state=result["status"], snapshot=snapshot, error=error)
+                        update(result=sanitized_result, parse_state=sanitized_result["status"],
+                               numerical_state=numerical_state, numerical_audit=audit.to_dict(),
+                               snapshot=snapshot, error=error)
                 except _NativeCancelled:
                     raise
                 except Exception as exc:
@@ -591,6 +603,7 @@ class JobManager:
                         check_cancelled()
                         update(parse_state="failed", result={"status": "failed", "frames": [], "exchange_files": [],
                                                              "warnings": [*stage_messages, str(exc)], "summary": {}},
+                               numerical_state="missing", numerical_audit=NonfiniteAudit().to_dict(),
                                snapshot=snapshot, error=error)
         except Exception as exc:
             cleanup_error = ""
@@ -689,6 +702,11 @@ class JobManager:
             if control is None or run is None or (run.state in TERMINAL_STATES and run.parse_state != "reading"):
                 return False
             control["cancel"].set()
+            if run.state in ACTIVE_STATES and run.state != "cancel_requested":
+                run.state = "cancel_requested"
+                # A transient receipt failure must never prevent process cancellation.
+                with suppress(Exception):
+                    control["store"].write(run)
             return True
 
     def submit_result_conversion(self, store: RunStore, plan: Mapping[str, Any], *,

@@ -11,13 +11,243 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from numbers import Integral, Real
+from typing import TYPE_CHECKING
 
-from .native.adapter import REACTION_COMPONENTS, find_solver_adapter, resolve_units
-from .solvers.base import ResultSet
+if TYPE_CHECKING:
+    from .solvers.base import ResultSet
+
+NUMERICAL_STATES = ("not_run", "valid", "invalid_nan", "invalid_inf", "missing")
+DEFAULT_NONFINITE_LOCATION_LIMIT = 64
+
+
+@dataclass
+class NonfiniteAudit:
+    nan_count: int = 0
+    inf_count: int = 0
+    locations: list[dict[str, str]] = field(default_factory=list)
+    truncated: bool = False
+
+    @property
+    def has_nan(self) -> bool:
+        return self.nan_count > 0
+
+    @property
+    def has_inf(self) -> bool:
+        return self.inf_count > 0
+
+    @property
+    def total_count(self) -> int:
+        return self.nan_count + self.inf_count
+
+    def record(self, path: str, kind: str, *, count: int = 1,
+               max_locations: int = DEFAULT_NONFINITE_LOCATION_LIMIT) -> None:
+        if kind in ("nan", "nonfinite_unknown"):
+            self.nan_count += count
+        else:
+            self.inf_count += count
+        if len(self.locations) < max_locations:
+            self.locations.append({"path": path or "$", "kind": kind})
+        else:
+            self.truncated = True
+
+    def to_dict(self) -> dict:
+        return {"nan_count": self.nan_count, "inf_count": self.inf_count,
+                "locations": [dict(item) for item in self.locations], "truncated": self.truncated}
+
+
+def _count(value) -> int:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def merge_nonfinite_audits(*audits, max_locations: int = DEFAULT_NONFINITE_LOCATION_LIMIT) -> NonfiniteAudit:
+    merged = NonfiniteAudit()
+    for source in audits:
+        if isinstance(source, NonfiniteAudit):
+            source = vars(source)
+        if not isinstance(source, Mapping):
+            continue
+        merged.nan_count += _count(source.get("nan_count"))
+        merged.inf_count += _count(source.get("inf_count"))
+        merged.truncated |= bool(source.get("truncated"))
+        locations = source.get("locations", [])
+        if not isinstance(locations, (list, tuple)):
+            continue
+        for item in locations:
+            if len(merged.locations) >= max_locations:
+                merged.truncated = True
+                break
+            if isinstance(item, Mapping) and isinstance(item.get("path"), str) and isinstance(item.get("kind"), str):
+                merged.locations.append({"path": item["path"], "kind": item["kind"]})
+            else:
+                merged.truncated = True
+    return merged
+
+
+def inspect_nonfinite(value, *, prefix: str = "",
+                      max_locations: int = DEFAULT_NONFINITE_LOCATION_LIMIT) -> NonfiniteAudit:
+    """Count raw numeric leaves before any JSON null substitution."""
+    audit = NonfiniteAudit()
+
+    def visit(item, path):
+        if isinstance(item, Mapping):
+            for key, child in item.items():
+                visit(child, f"{path}.{key}" if path else str(key))
+        elif isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                visit(child, f"{path}[{index}]")
+        elif not isinstance(item, bool) and type(item) is not int and isinstance(item, Real):
+            try:
+                number = float(item)
+            except OverflowError:
+                return  # a finite integer or ratio can exceed float range
+            if math.isnan(number):
+                audit.record(path, "nan", max_locations=max_locations)
+            elif math.isinf(number):
+                audit.record(path, "pos_inf" if number > 0 else "neg_inf", max_locations=max_locations)
+
+    visit(value, prefix)
+    return audit
+
+
+def extract_result_nonfinite_audit(raw_result, *,
+                                   max_locations: int = DEFAULT_NONFINITE_LOCATION_LIMIT) -> NonfiniteAudit:
+    direct = inspect_nonfinite(raw_result, max_locations=max_locations)
+    if not isinstance(raw_result, Mapping):
+        return direct
+    recorded = raw_result.get("numerical_audit")
+    dat = raw_result.get("dat")
+    if not isinstance(recorded, Mapping) and isinstance(dat, Mapping):
+        recorded = dat.get("numerical_audit")
+    if isinstance(recorded, Mapping):
+        # The root already includes DAT. Even an empty recorded audit supersedes legacy hints.
+        return merge_nonfinite_audits(direct, recorded, max_locations=max_locations)
+    if direct.total_count:
+        return direct
+
+    frames = raw_result.get("frames")
+    if not isinstance(frames, (list, tuple)):
+        return direct
+    for index, frame in enumerate(frames):
+        if not isinstance(frame, Mapping):
+            continue
+        summary = frame.get("summary")
+        overflow = _count(summary.get("displacement_norm_overflow_count")) if isinstance(summary, Mapping) else 0
+        if overflow:
+            direct.record(f"frames[{index}].summary.displacement_norm_overflow", "inf_overflow",
+                          count=overflow, max_locations=max_locations)
+        fields = frame.get("fields")
+        if not isinstance(fields, (list, tuple)):
+            continue
+        for item in fields:
+            coverage = item.get("coverage") if isinstance(item, Mapping) else None
+            nodes = coverage.get("nonfinite_node_ids") if isinstance(coverage, Mapping) else None
+            if isinstance(nodes, (list, tuple)) and nodes:
+                direct.record(f"frames[{index}].fields[{item.get('name', '?')}].nonfinite_node_ids",
+                              "nonfinite_unknown", count=len(nodes), max_locations=max_locations)
+    return direct
+
+
+def _result_path(value, path: str):
+    for part in re.sub(r"\[(\d+)\]", r".\1", path).split("."):
+        if isinstance(value, Mapping):
+            value = value.get(part)
+        elif isinstance(value, (list, tuple)) and part.isdecimal() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return None
+    return value
+
+
+def _has_measurement(value) -> bool:
+    if isinstance(value, Mapping):
+        return any(_has_measurement(item) for key, item in value.items()
+                   if key not in ("frame", "frame_index", "step", "increment", "analysis_type",
+                                  "kode", "pvd_timestep", "value", "units", "count")
+                   and not str(key).endswith("_count")
+                   and not str(key).startswith("num_"))
+    if isinstance(value, (list, tuple)):
+        return any(_has_measurement(item) for item in value)
+    # Nonfinite leaves have already been ruled out by the audit.
+    return isinstance(value, Real) and not isinstance(value, bool)
+
+
+def _frame_has_finite_data(frame) -> bool:
+    disp = _result_path(frame, "summary.max_displacement")
+    if isinstance(disp, Real) and not isinstance(disp, bool):
+        return True
+    fields = frame.get("fields")
+    if not isinstance(fields, (list, tuple)):
+        return False
+    for item in fields:
+        if not isinstance(item, Mapping):
+            continue
+        summary = item.get("summary")
+        components = summary.get("components") if isinstance(summary, Mapping) else None
+        if isinstance(components, (list, tuple)):
+            for component in components:
+                if not isinstance(component, Mapping):
+                    continue
+                if _count(component.get("finite_count")) > 0:
+                    return True
+                for bound in ("minimum", "maximum"):
+                    value = component.get(bound)
+                    if isinstance(value, Real) and not isinstance(value, bool):
+                        return True
+        elif _has_measurement(item):
+            return True
+    return False
+
+
+def classify_numerical_state(raw_result, *, parse_state: str, process_state: str | None = None,
+                             required_paths: Sequence[str] = (),
+                             max_locations: int = DEFAULT_NONFINITE_LOCATION_LIMIT) -> tuple[str, NonfiniteAudit]:
+    audit = extract_result_nonfinite_audit(raw_result, max_locations=max_locations)
+    if audit.has_nan:
+        return "invalid_nan", audit
+    if audit.has_inf:
+        return "invalid_inf", audit
+    if (process_state in {"queued", "preparing", "running", "cancel_requested"}
+            or parse_state in {"unparsed", "not_run", "reading"}):
+        return "not_run", audit
+    if (parse_state in {"missing", "failed", "parse_failed", "partial", "unsupported"}
+            or not isinstance(raw_result, Mapping) or not raw_result):
+        return "missing", audit
+    if required_paths:
+        if any(_result_path(raw_result, path) is None for path in required_paths):
+            return "missing", audit
+    else:
+        frames = raw_result.get("frames")
+        if frames:
+            last = frames[-1] if isinstance(frames, (list, tuple)) else None
+            if not isinstance(last, Mapping):
+                return "missing", audit
+            if not _frame_has_finite_data(last):
+                # Code_Aster (dict fields) and LS-DYNA (no frame fields/summary) store
+                # finite measurements in root summary rather than per-frame lists.
+                root_only_frame = not last.get("summary") and not isinstance(last.get("fields"), (list, tuple))
+                if not (root_only_frame and _has_measurement(raw_result.get("summary"))):
+                    return "missing", audit
+        elif not _result_path(raw_result, "dat.sets") and not _has_measurement(raw_result.get("summary")):
+            return "missing", audit
+    return "valid", audit
+
+
+def is_auto_adoptable(*, process_state: str, parse_state: str, numerical_state: str,
+                      physics_gate_state: str = "not_run", require_physics_pass: bool = False) -> bool:
+    """Auto-adoption inside a contract is NEVER engineering approval (approval_state)."""
+    return (process_state == "completed" and parse_state in {"readable", "parsed"}
+            and numerical_state == "valid" and physics_gate_state not in {"fail", "inconclusive"}
+            and (not require_physics_pass or physics_gate_state == "pass"))
 
 
 def summarize_result(result: ResultSet, solver: str | None = None) -> dict:
     """Preserve result provenance; the legacy solver argument cannot override it."""
+    from .native.adapter import resolve_units
+
     units = dict(getattr(result, "units", {}))
     if result.success and not units:
         units, _ = resolve_units(result.solver_id, units, "")
@@ -41,6 +271,8 @@ def summarize_result(result: ResultSet, solver: str | None = None) -> dict:
 
 def format_summary_ko(summary: dict) -> str:
     """One short paragraph a person (or an expert prompt) can read."""
+    from .native.adapter import REACTION_COMPONENTS, find_solver_adapter
+
     if not summary["success"]:
         return (
             f"{summary['solver']} 계산이 실패했습니다. "
@@ -72,9 +304,14 @@ def format_summary_ko(summary: dict) -> str:
 
 def finite_summary(value):
     """JSON summaries use null for nonfinite numbers; raw source bytes stay intact."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
+    if isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, Mapping):
         return {str(key): finite_summary(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [finite_summary(item) for item in value]
@@ -83,6 +320,8 @@ def finite_summary(value):
 
 def format_native_evidence(evidence: dict, result: dict) -> str:
     """Compact numerical provenance, separated from native input and solver logs."""
+    from .native.adapter import find_solver_adapter
+
     def encode(value):
         return json.dumps(finite_summary(value), ensure_ascii=False, allow_nan=False)
 
@@ -91,8 +330,12 @@ def format_native_evidence(evidence: dict, result: dict) -> str:
               f"선택 실행 run={evidence['run_id']} / node={evidence['node_id']}"),
              f"입력 SHA256={evidence['input_revision'] or '미확인'}",
              f"process_state={evidence['process_state']} / parse_state={evidence['parse_state']}",
-             f"단위 선언={encode(evidence['units']) or '{}'} / 단위 출처={evidence['unit_source'] or '미확인'}",
-             "단위를 추정하지 않습니다. 솔버 종료·판독·유한성·공학적 적합성은 별도이며 공학적 검증은 미실시입니다."]
+             f"numerical_state={evidence.get('numerical_state', 'not_run')} / physics_gate_state={evidence.get('physics_gate_state', 'not_run')} / approval_state={evidence.get('approval_state', 'unapproved')}"]
+    audit = evidence.get("numerical_audit")
+    if isinstance(audit, Mapping) and (_count(audit.get("nan_count")) or _count(audit.get("inf_count"))):
+        lines.append(f"비유한수 기록: nan_count={audit.get('nan_count', 0)}, inf_count={audit.get('inf_count', 0)}")
+    lines += [f"단위 선언={encode(evidence['units']) or '{}'} / 단위 출처={evidence['unit_source'] or '미확인'}",
+              "단위를 추정하지 않습니다. 솔버 종료·판독·유한성·공학적 적합성은 별도이며 공학적 검증은 미실시입니다."]
     formatter = getattr(find_solver_adapter(evidence['solver_id']), 'evidence_lines', None)
     if formatter:
         lines.extend(formatter(evidence, result, encode))
