@@ -5,25 +5,59 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import shutil
 import time
+from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 
 from caelab._file_io import atomic_write_bytes, io_path, resolve_path
+from ..result_summary import NUMERICAL_STATES as _NUMERICAL_STATES
 from .adapter import DEFAULT_SOLVER_ID
 
-ACTIVE_STATES = {"queued", "preparing", "running"}
+ACTIVE_STATES = {"queued", "preparing", "running", "cancel_requested"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted"}
+PARSE_STATES = {"unparsed", "reading", "readable", "partial", "failed", "missing", "unsupported",
+                "not_run", "parsed", "parse_failed"}
+NUMERICAL_STATES = set(_NUMERICAL_STATES)
+PHYSICS_GATE_STATES = {"not_run", "pass", "fail", "inconclusive"}
+APPROVAL_STATES = {"unapproved", "approved", "rejected"}
+LOOP_STATES = ("idle", "running", "paused", "awaiting_input", "stopped")
+_UNSET = object()
+
+
+def canonical_parse_state(parse_state: str) -> str:
+    if parse_state in ("unparsed", "reading", "not_run"):
+        return "not_run"
+    if parse_state in ("readable", "parsed"):
+        return "parsed"
+    if parse_state == "missing":
+        return "missing"
+    if parse_state in ("partial", "failed", "parse_failed", "unsupported"):
+        return "parse_failed"
+    raise ValueError(f"잘못된 parse_state: {parse_state!r}")
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _reject_nonfinite_json(token: str):
+    raise ValueError(f"JSON에 비유한수 상수({token})는 허용되지 않습니다.")
+
+
+def _finite_json_float(token: str) -> float:
+    # Exponents such as 1e999 overflow without invoking JSON's parse_constant.
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite_json(token)
+    return value
 
 
 def _retry_receipt_read(read):
@@ -71,10 +105,101 @@ class NativeRun:
     snapshot: dict = field(default_factory=dict)
     stale: bool = False
     stale_reason: str = ""
+    numerical_state: str = "not_run"
+    numerical_audit: dict = field(default_factory=dict)
+    physics_gate_state: str = "not_run"
+    approval_state: str = "unapproved"
+    approved_input_revision: str | None = None
 
     @property
     def run_id(self) -> str:
         return self.id
+
+    @property
+    def process_state(self) -> str:
+        return self.state
+
+    @process_state.setter
+    def process_state(self, value: str) -> None:
+        self.state = value
+
+    def effective_approval_state(self, current_input_revision: str | None | object = _UNSET) -> str:
+        if self.approval_state != "approved":
+            return self.approval_state
+        target = self.input_revision if current_input_revision is _UNSET else current_input_revision
+        if not self.approved_input_revision or not target or self.approved_input_revision != target:
+            return "unapproved"
+        return "approved"
+
+    def grant_approval(self, *, input_revision: str | None = None) -> None:
+        target = self.input_revision if input_revision is None else input_revision
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("승인할 입력 개정이 필요합니다.")
+        if self.input_revision and self.input_revision != target:
+            raise ValueError("승인할 입력 개정이 실행 입력과 다릅니다.")
+        self.approval_state = "approved"
+        self.approved_input_revision = target
+
+    def reject_approval(self) -> None:
+        self.approval_state = "rejected"
+        self.approved_input_revision = None
+
+    def invalidate_approval_if_revision_changed(self, new_input_revision: str | None) -> bool:
+        if self.approval_state == "approved" and (not new_input_revision or self.approved_input_revision != new_input_revision):
+            self.approval_state = "unapproved"
+            self.approved_input_revision = None
+            return True
+        return False
+
+    def five_state_summary(self, *, current_input_revision: str | None | object = _UNSET) -> dict[str, str]:
+        return {"process_state": self.process_state, "parse_state": self.parse_state,
+                "canonical_parse_state": canonical_parse_state(self.parse_state),
+                "numerical_state": self.numerical_state, "physics_gate_state": self.physics_gate_state,
+                "approval_state": self.effective_approval_state(current_input_revision)}
+
+
+def _validate_run_fields(data: Mapping, source: str) -> None:
+    for key, allowed, default in (
+        ("state", ACTIVE_STATES | TERMINAL_STATES, None),
+        ("parse_state", PARSE_STATES, "unparsed"),
+        ("numerical_state", NUMERICAL_STATES, "not_run"),
+        ("physics_gate_state", PHYSICS_GATE_STATES, "not_run"),
+        ("approval_state", APPROVAL_STATES, "unapproved"),
+    ):
+        value = data.get(key, default)
+        if not isinstance(value, str) or value not in allowed:
+            raise ValueError(f"잘못된 실행 상태 ({key}): {source}")
+    if not isinstance(data.get("numerical_audit", {}), dict):
+        raise ValueError(f"잘못된 numerical_audit: {source}")
+    revision = data.get("approved_input_revision")
+    if revision is not None and not isinstance(revision, str):
+        raise ValueError(f"잘못된 approved_input_revision: {source}")
+
+
+@dataclass
+class LoopStateRecord:
+    state: str = "idle"
+    updated_at: str = field(default_factory=utc_now)
+    active_run_id: str | None = None
+    iteration: int = 0
+    reason: str = ""
+    awaiting_prompt: str = ""
+
+
+def _validate_loop_state_fields(data: Mapping, source: str) -> None:
+    if not isinstance(data, Mapping) or data.get("state") not in LOOP_STATES:
+        raise ValueError(f"잘못된 루프 상태: {source}")
+    if not isinstance(data.get("updated_at"), str) or not data["updated_at"].strip():
+        raise ValueError(f"잘못된 updated_at: {source}")
+    iteration = data.get("iteration")
+    if not isinstance(iteration, int) or isinstance(iteration, bool) or iteration < 0:
+        raise ValueError(f"잘못된 iteration: {source}")
+    active = data.get("active_run_id")
+    if active is not None and not isinstance(active, str):
+        raise ValueError(f"잘못된 active_run_id: {source}")
+    for key in ("reason", "awaiting_prompt"):
+        if not isinstance(data.get(key), str):
+            raise ValueError(f"잘못된 {key}: {source}")
 
 
 class RunStore:
@@ -98,9 +223,11 @@ class RunStore:
         return lease
 
     def write(self, run: NativeRun):
+        path = run.workdir / "job.json"
+        _validate_run_fields(vars(run), str(path))
         data = asdict(run)
         data["workdir"] = str(run.workdir)
-        atomic_json(run.workdir / "job.json", data)
+        atomic_json(path, data)
 
     def read(self, path: Path) -> NativeRun:
         target = io_path(path)
@@ -118,19 +245,49 @@ class RunStore:
                 stat = os.fstat(stream.fileno())
                 # Windows path stat and handle fstat may disagree on ctime.
                 key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-                data = json.load(stream)
+                data = json.load(stream, parse_constant=_reject_nonfinite_json, parse_float=_finite_json_float)
             if not isinstance(data, dict):
                 raise ValueError(f'실행 기록 객체가 필요합니다: {path}')
             if data.get("id") != path.parent.name or len(path.parent.name) != 32 or any(c not in "0123456789abcdef" for c in path.parent.name):
                 raise ValueError(f"잘못된 실행 기록 ID: {path}")
-            if data.get("state") not in ACTIVE_STATES | TERMINAL_STATES:
-                raise ValueError(f"잘못된 실행 상태: {path}")
+            _validate_run_fields(data, str(path))
             data["workdir"] = path.parent
             data["log_path"] = str(path.parent / "job.log") if data.get('log_path') else ''
             run = NativeRun(**data)
             self._cache[path] = key, run
             return copy.deepcopy(run)
         return _retry_receipt_read(read_opened)
+
+    def loop_state_path(self) -> Path:
+        return self.root / "loop_state.json"
+
+    def read_loop_state(self) -> LoopStateRecord:
+        path = self.loop_state_path()
+
+        def read_opened():
+            with io_path(path).open(encoding="utf-8") as stream:
+                data = json.load(stream, parse_constant=_reject_nonfinite_json, parse_float=_finite_json_float)
+            _validate_loop_state_fields(data, str(path))
+            return LoopStateRecord(**data)
+
+        try:
+            return _retry_receipt_read(read_opened)
+        except FileNotFoundError:
+            return LoopStateRecord()
+
+    def write_loop_state(self, record: LoopStateRecord) -> LoopStateRecord:
+        path = self.loop_state_path()
+        _validate_loop_state_fields(vars(record), str(path))
+        updated = replace(record, updated_at=utc_now())
+        atomic_json(path, asdict(updated))
+        return updated
+
+    def set_loop_state(self, state: str, *, active_run_id: str | None = None, iteration: int | None = None,
+                       reason: str = "", awaiting_prompt: str = "") -> LoopStateRecord:
+        if iteration is None:
+            iteration = self.read_loop_state().iteration
+        return self.write_loop_state(LoopStateRecord(state=state, active_run_id=active_run_id,
+                                                     iteration=iteration, reason=reason, awaiting_prompt=awaiting_prompt))
 
     def runs(self, node_id=None) -> list[NativeRun]:
         issues = self.integrity_issues()
@@ -277,6 +434,11 @@ class RunStore:
                 run.parse_state = "failed"
                 run.error = "이전 결과 판독이 중단되었습니다. 솔버 종료와 판독 상태를 별도로 확인하세요."
                 self.write(run)
+        if io_path(self.loop_state_path()).is_file():
+            loop = self.read_loop_state()
+            if loop.state == "running":
+                self.set_loop_state("stopped", active_run_id=loop.active_run_id, iteration=loop.iteration,
+                                    reason="이전 자율 루프 제어가 중단되었습니다. 자동 재실행하지 않습니다.")
 
     def recover(self):
         if not self.root.exists():
